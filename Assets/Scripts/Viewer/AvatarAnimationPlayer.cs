@@ -64,6 +64,9 @@ namespace AgaViewer.Viewer
         public AnimationClip LoopClip { get; private set; }
         public AnimationClip ArmClip { get; private set; }
         public AnimationClip LegClip { get; private set; }
+        public string CurrentClipBundleFile { get; private set; }
+        public string CurrentClipAssetPath { get; private set; }
+        public IReadOnlyDictionary<int, float> BlendShapeOverrides => _blendShapeOverrides;
 
         public AnimationClip CurrentClip => _inSecondaryLoop && LoopClip != null ? LoopClip : PrimaryClip;
         public string CurrentClipName => PrimaryClip != null ? PrimaryClip.name : "(None)";
@@ -298,6 +301,8 @@ namespace AgaViewer.Viewer
             _mechaSync = assembler.CharacterRoot != null ? assembler.CharacterRoot.GetComponent<MechaBoneSync>() : null;
 
             PlayClips(assembler.Animator, primary, pairedLoop, armClip, legClip, bundles.MaskArm, bundles.MaskLeg);
+            CurrentClipBundleFile = bundleFile;
+            CurrentClipAssetPath = clipAssetPath;
 
             string rigTag = (assembler.Animator.avatar != null && assembler.Animator.avatar.isHuman) ? "Humanoid" : "Generic";
             if (pairedLoop != null)
@@ -486,6 +491,8 @@ namespace AgaViewer.Viewer
             LoopClip = null;
             ArmClip = null;
             LegClip = null;
+            CurrentClipBundleFile = null;
+            CurrentClipAssetPath = null;
         }
 
         public void ClearCache()

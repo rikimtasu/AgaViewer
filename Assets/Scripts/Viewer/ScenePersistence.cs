@@ -1,0 +1,154 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using UnityEngine;
+
+namespace AgaViewer.Viewer
+{
+    [Serializable]
+    public sealed class SavedBlendShape
+    {
+        public string name;
+        public float weight;
+    }
+
+    [Serializable]
+    public sealed class SavedActressSlot
+    {
+        public string bodyPartId;
+        public string facePartId;
+        public string hairPartId;
+        public string topGearPartId;
+        public string bottomGearPartId;
+        public string shotWeaponPartId;
+        public string meleeWeaponPartId;
+        public string accessoryPartId;
+
+        public int displayMode; // 0 = Home, 1 = Battle
+        public bool useBlendShapeFaceInBattle = true;
+        public bool showGearSkillProps;
+
+        public Vector3 position;
+        public Vector3 defaultPosition;
+        public float yaw;
+        public float defaultYaw;
+        public bool visible = true;
+        public bool lookAtEnabled;
+        public float lookAtWeight = 0.68f;
+        public int assignedSpotIndex = -1;
+
+        public string clipBundleFile;
+        public string clipAssetPath;
+        public bool clipLoop = true;
+        public float clipSpeed = 1f;
+        public bool clipPlaying = true;
+
+        public int activeFacePresetIdx;
+        public List<SavedBlendShape> blendShapes = new List<SavedBlendShape>();
+    }
+
+    [Serializable]
+    public sealed class SavedSceneState
+    {
+        public int version = 1;
+        public string assetDir;
+        public int activeSlotIdx;
+        public List<SavedActressSlot> slots = new List<SavedActressSlot>();
+
+        // 3D Stage & Backdrop
+        public string stageId;
+        public string skyBgId;
+        public Vector3 stageOffset;
+        public float stageYaw;
+        public float stageScale = 1f;
+        public bool studioFloorVisible = true;
+        public int bgPreset;
+
+        // Camera
+        public Vector3 camTarget = new Vector3(0f, 0.85f, 0f);
+        public float camDistance = 2.6f;
+        public float camYaw = 180f;
+        public float camPitch = 8f;
+        public float camRoll;
+        public float camFov = 35f;
+
+        // Lighting & Post-FX
+        public int lightPresetIdx;
+        public Color ambientColor = Color.white;
+        public float fillLight;
+        public float rimScale = 1f;
+        public float toonBrightness = 1f;
+        public float outlineScale = 1f;
+        public float cheekBlush;
+        public bool forceOpaqueGear = true;
+        public float lightYaw = 155f;
+        public float lightPitch = 38f;
+        public float lightIntensity = 1.15f;
+        public float sceneAmbient = 0.80f;
+
+        public int fxPresetIdx;
+        public float photoBrightness = 1f;
+        public float photoContrast = 1f;
+        public float photoSaturation = 1f;
+        public float photoVignette;
+        public Color photoTint = Color.white;
+
+        public bool physicsEnabled = true;
+        public bool specialGfxEnabled = true;
+        public float specialGfxScale = 1f;
+
+        // BGM selection (never auto-plays on launch)
+        public string bgmTrackId;
+        public float bgmVolume = 0.35f;
+        public bool bgmMuted;
+    }
+
+    public static class ScenePersistence
+    {
+        private static string SaveFilePath => Path.Combine(Application.persistentDataPath, "aga_autosave_scene.json");
+
+        public static bool Save(SavedSceneState state)
+        {
+            if (state == null) return false;
+            try
+            {
+                string dir = Path.GetDirectoryName(SaveFilePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(SaveFilePath, JsonUtility.ToJson(state, prettyPrint: true));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AgaViewer] Could not auto-save scene: {ex.Message}");
+                return false;
+            }
+        }
+
+        public static SavedSceneState Load()
+        {
+            try
+            {
+                if (!File.Exists(SaveFilePath)) return null;
+                string json = File.ReadAllText(SaveFilePath);
+                if (string.IsNullOrWhiteSpace(json)) return null;
+                var state = JsonUtility.FromJson<SavedSceneState>(json);
+                return (state != null && state.slots != null && state.slots.Count > 0) ? state : null;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AgaViewer] Could not load saved scene: {ex.Message}");
+                return null;
+            }
+        }
+
+        public static void Clear()
+        {
+            try
+            {
+                if (File.Exists(SaveFilePath))
+                    File.Delete(SaveFilePath);
+            }
+            catch { }
+        }
+    }
+}

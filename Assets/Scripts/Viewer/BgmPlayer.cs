@@ -132,6 +132,12 @@ namespace AgaViewer.Viewer
             if (idx >= 0) PlayIndex(idx);
         }
 
+        public void SelectTrackWithoutPlaying(int index)
+        {
+            if (Tracks == null || index < 0 || index >= Tracks.Count) return;
+            CurrentIndex = index;
+        }
+
         public void PlayIndex(int index)
         {
             if (Tracks == null || index < 0 || index >= Tracks.Count) return;
@@ -188,7 +194,9 @@ namespace AgaViewer.Viewer
             IsLoading = true;
             StatusMessage = $"Loading BGM: {track.displayName}...";
 
-            string cpkPath = Path.Combine(_assetDir ?? string.Empty, track.cpkFile);
+            string cpkPath = Path.IsPathRooted(track.cpkFile)
+                ? track.cpkFile
+                : Path.Combine(_assetDir ?? string.Empty, track.cpkFile);
             string vgmExe = Path.Combine(Application.streamingAssetsPath, "vgmstream", "vgmstream-cli.exe");
 
             if (!File.Exists(cpkPath))

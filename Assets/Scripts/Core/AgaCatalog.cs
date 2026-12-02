@@ -116,6 +116,7 @@ namespace AgaViewer.Core
     [Serializable]
     internal sealed class CatalogCacheFile
     {
+        public string assetDir;
         public string manifestFileName;
         public int cachedBundleCount;
         public List<IndexedPart> parts = new List<IndexedPart>();
@@ -178,24 +179,44 @@ namespace AgaViewer.Core
         {
             string assetDir = bundles.AssetDir;
             string commonManifest = ManifestReader.FindLatestManifestFile(assetDir, "common");
-            if (string.IsNullOrEmpty(commonManifest))
+            List<ManifestReader.ManifestEntry> cached;
+            string manifestName;
+
+            if (!string.IsNullOrEmpty(commonManifest))
             {
-                onProgress?.Invoke("No common.<rev> manifest found in game asset folder.", 1f);
+                onProgress?.Invoke($"Reading {Path.GetFileName(commonManifest)}...", 0.02f);
+                yield return null;
+
+                cached = ManifestReader.ParseCachedEntries(commonManifest, bundles);
+                manifestName = Path.GetFileName(commonManifest);
+            }
+            else if (bundles.DiscoveredBundles.Count > 0)
+            {
+                // Manifest-free custom folder or AGA Helper v0.625 decrypted subfolder layout (e.g. server_data/hd/avatar/parts/...)
+                onProgress?.Invoke($"No common.<rev> manifest; scanning {bundles.DiscoveredBundles.Count} decrypted bundles in subfolders...", 0.02f);
+                yield return null;
+
+                cached = BuildEntriesFromDiscoveredSubfolders(bundles);
+                manifestName = "direct_subfolders";
+            }
+            else
+            {
+                onProgress?.Invoke("No common.<rev> manifest or .unity3d bundles found in selected folder.", 1f);
                 yield break;
             }
 
-            onProgress?.Invoke($"Reading {Path.GetFileName(commonManifest)}...", 0.02f);
-            yield return null;
-
-            List<ManifestReader.ManifestEntry> cached = ManifestReader.ParseCachedEntries(commonManifest, assetDir);
-            string manifestName = Path.GetFileName(commonManifest);
-
             // Try fast disk cache first
-            if (TryLoadDiskCache(manifestName, cached.Count))
+            if (TryLoadDiskCache(assetDir, manifestName, cached.Count))
             {
                 RebuildLookups();
                 onProgress?.Invoke($"Loaded cached catalog ({AllParts.Count} parts, {ClipBundles.Count} clip packs, {Stages.Count} stages, {BgmTracks.Count} BGM).", 1f);
                 yield break;
+            }
+
+            // If manifest-free scan encountered loose .unity3d files outside standard hd/* subfolders, classify them by internal asset paths
+            if (string.IsNullOrEmpty(commonManifest))
+            {
+                yield return ClassifyUnmappedLooseBundlesAsync(bundles, cached, onProgress);
             }
 
             // Load MsgPack master tables for full official names
@@ -456,8 +477,8 @@ namespace AgaViewer.Core
                 }
             }
 
-            // Index all locally cached bgm*.cpk audio tracks with official Japanese/English titles
-            IndexLocalBgmTracks(assetDir, bank);
+            // Index all locally cached bgm*.cpk audio tracks (flat or in subfolders like server_data/sound/)
+            IndexLocalBgmTracks(bundles, bank);
 
             // Built-in 3D stages located inside rev.<rev>'s pageassets & globalassets bundles
             const string pageAssetsBundle = "c0f6272042ab73fb18c7c00385a91065.unity3d";
@@ -511,26 +532,128 @@ namespace AgaViewer.Core
             });
 
             RebuildLookups();
-            SaveDiskCache(manifestName, cached.Count);
+            SaveDiskCache(assetDir, manifestName, cached.Count);
             string summary = $"Indexed {AllParts.Count} parts, {ClipBundles.Count} clip packs, {Stages.Count} stages, {BgmTracks.Count} BGM, {Effects.Count} FX.";
             Debug.Log($"[AgaViewer] {summary}");
             onProgress?.Invoke(summary, 1f);
         }
 
-        private void IndexLocalBgmTracks(string assetDir, MasterNameBank bank)
+        private static List<ManifestReader.ManifestEntry> BuildEntriesFromDiscoveredSubfolders(AssetBundleManager bundles)
+        {
+            var list = new List<ManifestReader.ManifestEntry>(bundles.DiscoveredBundles.Count);
+            foreach (var b in bundles.DiscoveredBundles)
+            {
+                string dir = MapSubfolderToCatalogDir(b.RelativeDir);
+                list.Add(new ManifestReader.ManifestEntry
+                {
+                    Key = string.IsNullOrEmpty(dir) ? b.Key : $"{dir}/{b.FileName}",
+                    Directory = dir,
+                    FileName = b.Key
+                });
+            }
+            return list;
+        }
+
+        private static string MapSubfolderToCatalogDir(string relDir)
+        {
+            if (string.IsNullOrEmpty(relDir)) return string.Empty;
+            string d = relDir.ToLowerInvariant().Trim('/');
+            if (d == "hd/avatar/parts" || d.EndsWith("/avatar/parts") || d == "parts") return "hd/avatar/parts";
+            if (d == "hd/avatar/clips" || d.EndsWith("/avatar/clips") || d == "clips") return "hd/avatar/clips";
+            if (d == "hd/home/stage" || d.EndsWith("/home/stage")) return "hd/home/stage";
+            if (d == "hd/home/bg" || d.EndsWith("/home/bg")) return "hd/home/bg";
+            if (d == "hd/stage" || d.EndsWith("/stage")) return "hd/stage";
+            if (d == "hd/gacha" || d.EndsWith("/gacha")) return "hd/gacha";
+            if (d == "hd/quest/qmap" || d.EndsWith("/quest/qmap") || d == "qmap") return "hd/quest/qmap";
+            if (d == "hd/cutdemo" || d.EndsWith("/cutdemo")) return "hd/cutdemo";
+            if (d == "hd/avatar/dynamiceffect" || d.EndsWith("/dynamiceffect")) return "hd/avatar/dynamiceffect";
+            if (d == "hd/effect" || d.EndsWith("/effect")) return "hd/effect";
+            return string.Empty;
+        }
+
+        private static IEnumerator ClassifyUnmappedLooseBundlesAsync(
+            AssetBundleManager bundles,
+            List<ManifestReader.ManifestEntry> entries,
+            Action<string, float> onProgress)
+        {
+            int unmappedCount = 0;
+            for (int i = 0; i < entries.Count; i++)
+                if (string.IsNullOrEmpty(entries[i].Directory)) unmappedCount++;
+            if (unmappedCount == 0) yield break;
+
+            int checkedCount = 0;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var e = entries[i];
+                if (!string.IsNullOrEmpty(e.Directory)) continue;
+
+                // Skip known system bundles (shader/avatar/master tables)
+                if (string.Equals(e.FileName, AssetBundleManager.ShaderBundleFileName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(e.FileName, AssetBundleManager.SharedAvatarBundleFileName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(e.FileName, AssetBundleManager.MasterTableBundleFileName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string[] assets = bundles.PeekAssetNames(e.FileName);
+                if (assets != null && assets.Length > 0)
+                {
+                    string inferred = InferCatalogDirFromAssetPaths(assets);
+                    if (!string.IsNullOrEmpty(inferred))
+                    {
+                        e.Directory = inferred;
+                        entries[i] = e;
+                    }
+                }
+
+                checkedCount++;
+                if ((checkedCount & 15) == 0)
+                {
+                    onProgress?.Invoke($"Classifying decrypted bundles ({checkedCount}/{unmappedCount})...", 0.03f + 0.03f * ((float)checkedCount / Math.Max(1, unmappedCount)));
+                    yield return null;
+                }
+            }
+        }
+
+        private static string InferCatalogDirFromAssetPaths(string[] assetNames)
+        {
+            for (int i = 0; i < assetNames.Length; i++)
+            {
+                string a = assetNames[i].ToLowerInvariant();
+                if (a.Contains("/hd/avatar/parts/")) return "hd/avatar/parts";
+                if (a.Contains("/hd/avatar/clips/") || a.EndsWith(".anim")) return "hd/avatar/clips";
+                if (a.Contains("/hd/avatar/dynamiceffect/")) return "hd/avatar/dynamiceffect";
+                if (a.Contains("/hd/home/stage/")) return "hd/home/stage";
+                if (a.Contains("/hd/home/bg/")) return "hd/home/bg";
+                if (a.Contains("/hd/stage/")) return "hd/stage";
+                if (a.Contains("/hd/gacha/")) return "hd/gacha";
+                if (a.Contains("/hd/quest/qmap/")) return "hd/quest/qmap";
+                if (a.Contains("/hd/cutdemo/")) return "hd/cutdemo";
+                if (a.Contains("/hd/effect/")) return "hd/effect";
+            }
+            return string.Empty;
+        }
+
+        private void IndexLocalBgmTracks(AssetBundleManager bundles, MasterNameBank bank)
         {
             BgmTracks.Clear();
-            if (string.IsNullOrEmpty(assetDir) || !Directory.Exists(assetDir))
+            if (bundles == null || bundles.DiscoveredBgmFiles == null || bundles.DiscoveredBgmFiles.Count == 0)
                 return;
 
             try
             {
-                string[] cpkFiles = Directory.GetFiles(assetDir, "bgm*.cpk", SearchOption.TopDirectoryOnly);
-                foreach (string fullPath in cpkFiles)
+                string normRoot = Path.GetFullPath(bundles.AssetDir ?? string.Empty).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var seenStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (string fullPath in bundles.DiscoveredBgmFiles)
                 {
-                    string fileNameOnly = Path.GetFileName(fullPath);
                     string stem = Path.GetFileNameWithoutExtension(fullPath);
-                    if (string.IsNullOrEmpty(stem)) continue;
+                    if (string.IsNullOrEmpty(stem) || !seenStems.Add(stem)) continue;
+
+                    string storedPath = fullPath;
+                    if (!string.IsNullOrEmpty(normRoot) && fullPath.StartsWith(normRoot, StringComparison.OrdinalIgnoreCase) &&
+                        fullPath.Length > normRoot.Length + 1)
+                    {
+                        storedPath = fullPath.Substring(normRoot.Length + 1);
+                    }
 
                     string bgmId = stem;
                     string title = stem;
@@ -548,7 +671,7 @@ namespace AgaViewer.Core
                     {
                         bgmId = bgmId,
                         fileName = stem,
-                        cpkFile = fileNameOnly,
+                        cpkFile = storedPath,
                         displayName = display
                     });
                 }
@@ -1458,6 +1581,21 @@ namespace AgaViewer.Core
                     list.Add(ef);
                 }
             }
+
+            // Deduplicate identical stage entries (e.g. repeated bg_accessory prefabs across bundles)
+            if (Stages != null && Stages.Count > 1)
+            {
+                var seenStageIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var dedupStages = new List<IndexedStage>(Stages.Count);
+                for (int i = 0; i < Stages.Count; i++)
+                {
+                    var st = Stages[i];
+                    if (st == null || string.IsNullOrEmpty(st.stageId)) continue;
+                    if (seenStageIds.Add(st.stageId))
+                        dedupStages.Add(st);
+                }
+                Stages = dedupStages;
+            }
         }
 
         /// <summary>
@@ -1699,7 +1837,7 @@ namespace AgaViewer.Core
             return string.Empty;
         }
 
-        private bool TryLoadDiskCache(string manifestName, int cachedBundleCount)
+        private bool TryLoadDiskCache(string assetDir, string manifestName, int cachedBundleCount)
         {
             try
             {
@@ -1707,6 +1845,8 @@ namespace AgaViewer.Core
                 string json = File.ReadAllText(IndexCachePath);
                 var data = JsonUtility.FromJson<CatalogCacheFile>(json);
                 if (data == null || data.manifestFileName != manifestName || data.cachedBundleCount != cachedBundleCount)
+                    return false;
+                if (!string.IsNullOrEmpty(data.assetDir) && !string.Equals(data.assetDir, assetDir, StringComparison.OrdinalIgnoreCase))
                     return false;
                 if (data.parts == null || data.parts.Count == 0)
                     return false;
@@ -1726,12 +1866,13 @@ namespace AgaViewer.Core
             }
         }
 
-        private void SaveDiskCache(string manifestName, int cachedBundleCount)
+        private void SaveDiskCache(string assetDir, string manifestName, int cachedBundleCount)
         {
             try
             {
                 var data = new CatalogCacheFile
                 {
+                    assetDir = assetDir,
                     manifestFileName = manifestName,
                     cachedBundleCount = cachedBundleCount,
                     parts = AllParts,

@@ -60,20 +60,21 @@ namespace AgaViewer.Core
             }
             else
             {
-                // Auto-detect: in an unencrypted UnityFS bundle, bytes [offset+8..offset+11] are 00 00 00 06/07/08
+                // Auto-detect decrypted/unencrypted bundles (e.g. AGA Helper v0.625 CRC-stripped & decrypted or decompressed):
+                // In plain UnityFS/UnityRaw/UnityWeb bundles, bytes [offset+8..offset+11] are big-endian format version 00 00 00 06..0C
+                bool looksPlain = false;
                 if (read >= _offset + 12)
                 {
+                    bool isUnityRawOrWeb = probe[_offset] == 'U' && probe[_offset + 1] == 'n' && probe[_offset + 2] == 'i' &&
+                                           probe[_offset + 3] == 't' && probe[_offset + 4] == 'y' &&
+                                           (probe[_offset + 5] == 'R' || probe[_offset + 5] == 'W');
                     int b8 = probe[_offset + 8];
                     int b9 = probe[_offset + 9];
                     int b10 = probe[_offset + 10];
                     int b11 = probe[_offset + 11];
-                    bool looksPlain = (b8 == 0 && b9 == 0 && b10 == 0 && b11 >= 6 && b11 <= 10);
-                    _encrypted = !looksPlain;
+                    looksPlain = isUnityRawOrWeb || (b8 == 0 && b9 == 0 && b10 == 0 && b11 >= 6 && b11 <= 12);
                 }
-                else
-                {
-                    _encrypted = true;
-                }
+                _encrypted = !looksPlain;
             }
 
             _baseStream.Seek(_offset, SeekOrigin.Begin);

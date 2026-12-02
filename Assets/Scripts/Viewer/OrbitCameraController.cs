@@ -189,7 +189,7 @@ namespace AgaViewer.Viewer
                 ApplyTransform();
         }
 
-        private void ApplyTransform()
+        public void ApplyTransform()
         {
             Quaternion rot = Quaternion.Euler(Pitch, Yaw, 0f);
             Vector3 offset = rot * new Vector3(0f, 0f, -Distance);

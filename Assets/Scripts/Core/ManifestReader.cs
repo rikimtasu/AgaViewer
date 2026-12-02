@@ -54,17 +54,34 @@ namespace AgaViewer.Core
 
             string bestFile = null;
             int bestRev = -1;
-            foreach (string file in Directory.GetFiles(assetDir, prefix + ".*"))
+
+            // Check root plus AGA Helper v0.625 subfolders (e.g. server_data/, pc/)
+            var searchDirs = new List<string> { assetDir };
+            string serverData = Path.Combine(assetDir, "server_data");
+            if (Directory.Exists(serverData)) searchDirs.Add(serverData);
+            string pcDir = Path.Combine(assetDir, "pc");
+            if (Directory.Exists(pcDir)) searchDirs.Add(pcDir);
+            string serverPc = Path.Combine(serverData, "pc");
+            if (Directory.Exists(serverPc)) searchDirs.Add(serverPc);
+
+            foreach (string dir in searchDirs)
             {
-                string name = Path.GetFileName(file);
-                if (!name.StartsWith(prefix + ".", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                string ext = name.Substring(prefix.Length + 1);
-                if (int.TryParse(ext, out int rev) && rev > bestRev)
+                try
                 {
-                    bestRev = rev;
-                    bestFile = file;
+                    foreach (string file in Directory.GetFiles(dir, prefix + ".*"))
+                    {
+                        string name = Path.GetFileName(file);
+                        if (!name.StartsWith(prefix + ".", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string ext = name.Substring(prefix.Length + 1);
+                        if (int.TryParse(ext, out int rev) && rev > bestRev)
+                        {
+                            bestRev = rev;
+                            bestFile = file;
+                        }
+                    }
                 }
+                catch { }
             }
             return bestFile;
         }
@@ -76,6 +93,22 @@ namespace AgaViewer.Core
 
         public static string DecryptToJson(byte[] encrypted)
         {
+            // Support already-decrypted plain JSON manifests (e.g. saved by AGA Helper / custom tools)
+            if (encrypted != null && encrypted.Length > 2)
+            {
+                int start = (encrypted.Length >= 3 && encrypted[0] == 0xEF && encrypted[1] == 0xBB && encrypted[2] == 0xBF) ? 3 : 0;
+                if (encrypted[start] == '{')
+                    return Encoding.UTF8.GetString(encrypted, start, encrypted.Length - start);
+                // Plain GZip without AES wrapper
+                if (encrypted[0] == 0x1F && encrypted[1] == 0x8B)
+                {
+                    using (var ms = new MemoryStream(encrypted))
+                    using (var gz = new GZipStream(ms, CompressionMode.Decompress))
+                    using (var sr = new StreamReader(gz, Encoding.UTF8))
+                        return sr.ReadToEnd();
+                }
+            }
+
             byte[] gzBytes;
 
             using (var aes = Aes.Create())
@@ -104,10 +137,18 @@ namespace AgaViewer.Core
         public static List<ManifestEntry> ParseCachedEntries(string manifestPath, string assetDir)
         {
             var localFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string f in Directory.GetFiles(assetDir))
+            foreach (string f in Directory.EnumerateFiles(assetDir, "*", SearchOption.AllDirectories))
             {
                 localFiles.Add(Path.GetFileName(f));
             }
+            return ParseCachedEntriesFromJson(DecryptToJson(manifestPath), localFiles);
+        }
+
+        public static List<ManifestEntry> ParseCachedEntries(string manifestPath, AssetBundleManager bundles)
+        {
+            var localFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var b in bundles.DiscoveredBundles)
+                localFiles.Add(b.FileName);
             return ParseCachedEntriesFromJson(DecryptToJson(manifestPath), localFiles);
         }
 

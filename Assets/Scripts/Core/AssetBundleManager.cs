@@ -34,7 +34,18 @@ namespace AgaViewer.Core
             public bool Persistent;
         }
 
+        public struct DiscoveredBundleFile
+        {
+            public string Key;         // FileName or relative path used as bundleFile key
+            public string FileName;    // Basename e.g. ae786cd9...unity3d
+            public string RelativeDir; // Forward-slash directory e.g. hd/avatar/parts (stripped of server_data/)
+            public string FullPath;    // Full OS path on disk
+        }
+
         private readonly string _assetDir;
+        private readonly Dictionary<string, string> _filePathMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<DiscoveredBundleFile> _discoveredBundles = new List<DiscoveredBundleFile>();
+        private readonly List<string> _discoveredBgmFiles = new List<string>();
         private readonly Dictionary<string, LoadedBundle> _loaded = new Dictionary<string, LoadedBundle>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, PendingBundle> _inFlight = new Dictionary<string, PendingBundle>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Shader> _shaders = new Dictionary<string, Shader>(StringComparer.OrdinalIgnoreCase);
@@ -42,6 +53,9 @@ namespace AgaViewer.Core
         private long _lruClock;
 
         public string AssetDir => _assetDir;
+        public IReadOnlyList<DiscoveredBundleFile> DiscoveredBundles => _discoveredBundles;
+        public IReadOnlyList<string> DiscoveredBgmFiles => _discoveredBgmFiles;
+        public int TotalDiscoveredFileCount => _discoveredBundles.Count;
         public IReadOnlyDictionary<string, Shader> Shaders => _shaders;
         public Avatar HumanoidAvatar { get; private set; }
         public Avatar MaleHumanoidAvatar { get; private set; }
@@ -51,16 +65,95 @@ namespace AgaViewer.Core
         public AssetBundleManager(string assetDir)
         {
             _assetDir = assetDir;
+            ScanLocalFiles();
+        }
+
+        private void ScanLocalFiles()
+        {
+            _filePathMap.Clear();
+            _discoveredBundles.Clear();
+            _discoveredBgmFiles.Clear();
+            if (string.IsNullOrEmpty(_assetDir) || !Directory.Exists(_assetDir))
+                return;
+
+            try
+            {
+                string normRoot = Path.GetFullPath(_assetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                foreach (string fullPath in Directory.EnumerateFiles(normRoot, "*", SearchOption.AllDirectories))
+                {
+                    string fileName = Path.GetFileName(fullPath);
+                    if (string.IsNullOrEmpty(fileName)) continue;
+
+                    if (fileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string relPath = fullPath.Length > normRoot.Length + 1
+                            ? fullPath.Substring(normRoot.Length + 1).Replace('\\', '/')
+                            : fileName;
+                        int lastSlash = relPath.LastIndexOf('/');
+                        string relDir = lastSlash > 0 ? relPath.Substring(0, lastSlash) : string.Empty;
+
+                        // Normalize AGA Helper v0.625 "server_data/..." or "pc/..." prefix down to canonical "hd/..." or "jp/..."
+                        string canonicalDir = NormalizeSubfolderDir(relDir);
+
+                        // Prefer filename key for standard MD5 bundles; use relPath key only on filename collisions
+                        string key = !_filePathMap.ContainsKey(fileName) ? fileName : relPath;
+                        _filePathMap[key] = fullPath;
+                        if (!_filePathMap.ContainsKey(relPath))
+                            _filePathMap[relPath] = fullPath;
+
+                        _discoveredBundles.Add(new DiscoveredBundleFile
+                        {
+                            Key = key,
+                            FileName = fileName,
+                            RelativeDir = canonicalDir,
+                            FullPath = fullPath
+                        });
+                    }
+                    else if (fileName.StartsWith("bgm", StringComparison.OrdinalIgnoreCase) &&
+                             (fileName.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase) ||
+                              fileName.EndsWith(".awb", StringComparison.OrdinalIgnoreCase) ||
+                              fileName.EndsWith(".hca", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (!_filePathMap.ContainsKey(fileName))
+                            _filePathMap[fileName] = fullPath;
+                        _discoveredBgmFiles.Add(fullPath);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AgaViewer] Recursive file scan warning in {_assetDir}: {ex.Message}");
+            }
+        }
+
+        private static string NormalizeSubfolderDir(string relDir)
+        {
+            if (string.IsNullOrEmpty(relDir)) return string.Empty;
+            string lower = relDir.ToLowerInvariant();
+            int hdIdx = lower.IndexOf("hd/", StringComparison.Ordinal);
+            if (hdIdx >= 0) return lower.Substring(hdIdx);
+            if (lower == "hd") return "hd";
+            int jpIdx = lower.IndexOf("jp/", StringComparison.Ordinal);
+            if (jpIdx >= 0) return lower.Substring(jpIdx);
+            return lower;
         }
 
         public string GetFullPath(string fileName)
         {
+            if (string.IsNullOrEmpty(fileName))
+                return string.Empty;
+            if (Path.IsPathRooted(fileName))
+                return fileName;
+            if (_filePathMap.TryGetValue(fileName, out string mapped))
+                return mapped;
             return Path.Combine(_assetDir, fileName);
         }
 
         public bool Exists(string fileName)
         {
-            return !string.IsNullOrEmpty(fileName) && File.Exists(GetFullPath(fileName));
+            if (string.IsNullOrEmpty(fileName)) return false;
+            if (_filePathMap.ContainsKey(fileName)) return true;
+            return File.Exists(GetFullPath(fileName));
         }
 
         /// <summary>
