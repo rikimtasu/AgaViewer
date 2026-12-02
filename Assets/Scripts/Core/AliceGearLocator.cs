@@ -15,10 +15,38 @@ namespace AgaViewer.Core
 
         public static string FindAssetPath()
         {
+            // 1. Optional CLI override: AgaViewer.exe --asset-dir "D:\path\to\cache"
+            string[] args = Environment.GetCommandLineArgs();
+            for (int i = 0; i < args.Length - 1; i++)
+            {
+                if (string.Equals(args[i], "--asset-dir", StringComparison.OrdinalIgnoreCase))
+                {
+                    string cliPath = args[i + 1]?.Trim().Trim('"');
+                    if (!string.IsNullOrEmpty(cliPath) && Directory.Exists(cliPath))
+                        return cliPath;
+                }
+            }
+
+            // 2. Optional portable override file "asset_path.txt" placed next to AgaViewer.exe
+            try
+            {
+                string exeDir = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+                string cfgFile = Path.Combine(exeDir, "asset_path.txt");
+                if (File.Exists(cfgFile))
+                {
+                    string cfgPath = File.ReadAllText(cfgFile).Trim().Trim('"');
+                    if (!string.IsNullOrEmpty(cfgPath) && Directory.Exists(cfgPath))
+                        return cfgPath;
+                }
+            }
+            catch { }
+
+            // 3. Previously saved PlayerPrefs path
             string saved = PlayerPrefs.GetString(AssetPathPref, string.Empty);
             if (!string.IsNullOrEmpty(saved) && Directory.Exists(saved))
                 return saved;
 
+            // 4. Default Windows DMM PC installation path (%USERPROFILE%\AppData\LocalLow\COLOPL, Inc_\アリス・ギア・アイギス)
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string localLow = Path.GetFullPath(Path.Combine(localAppData, "..", "LocalLow"));
             string defaultAssetPath = Path.Combine(localLow, "COLOPL, Inc_", "アリス・ギア・アイギス");

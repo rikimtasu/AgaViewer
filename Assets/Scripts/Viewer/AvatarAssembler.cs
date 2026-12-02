@@ -28,6 +28,9 @@ namespace AgaViewer.Viewer
         private readonly Dictionary<PartCategory, List<GameObject>> _attachedParts = new Dictionary<PartCategory, List<GameObject>>();
         private readonly List<GameObject> _bodyArmMeshes = new List<GameObject>();
         private readonly List<GameObject> _bodyLegMeshes = new List<GameObject>();
+        private readonly List<GameObject> _gearSkillPropObjects = new List<GameObject>();
+        private bool _topGearHasArmMesh;
+        private bool _bottomGearHasLegMesh;
 
         public GameObject CharacterRoot { get; private set; }
         public AliceAvatar AliceAvatar { get; private set; }
@@ -41,6 +44,7 @@ namespace AgaViewer.Viewer
         public IReadOnlyList<GameObject> BattleFaceObjects => _btlFaceObjects;
         public AvatarDisplayMode DisplayMode { get; private set; } = AvatarDisplayMode.Home;
         public bool UseBlendShapeFaceInBattle { get; set; } = true;
+        public bool ShowGearSkillProps { get; set; } = false;
 
         public IndexedPart CurrentBody { get; private set; }
         public IndexedPart CurrentFace { get; private set; }
@@ -297,6 +301,7 @@ namespace AgaViewer.Viewer
                 case PartCategory.TopGear:
                 case PartCategory.BottomGear:
                     AttachGearPart(prefab, part, spawned);
+                    RebuildBoneMap();
                     if (opt != null)
                     {
                         GameObject optPrefab = null;
@@ -371,13 +376,20 @@ namespace AgaViewer.Viewer
                 foreach (var go in list)
                 {
                     if (go != null)
+                    {
+                        _gearSkillPropObjects.Remove(go);
                         UnityEngine.Object.Destroy(go);
+                    }
                 }
                 list.Clear();
                 _attachedParts.Remove(category);
             }
 
             SetCurrentSlot(category, null);
+            if (category == PartCategory.TopGear)
+                _topGearHasArmMesh = false;
+            else if (category == PartCategory.BottomGear)
+                _bottomGearHasLegMesh = false;
             if (category == PartCategory.Face)
             {
                 FaceRenderer = null;
@@ -535,16 +547,17 @@ namespace AgaViewer.Viewer
                 }
             }
 
-            // 4. Hide base body's arm/leg battle meshes when modular TopGear/BottomGear is equipped
-            bool hasTopGear = CurrentTopGear != null;
-            bool hasBottomGear = CurrentBottomGear != null;
+            // 4. Hide base body's arm/leg battle meshes ONLY when equipped TopGear/BottomGear actually provides replacement arm/leg meshes
+            // (30+ floating/shoulder Top Gears like arm1_277_01_001 have no arm replacement mesh and must keep the actress's arms visible!)
+            bool hideBodyArms = CurrentTopGear != null && _topGearHasArmMesh;
+            bool hideBodyLegs = CurrentBottomGear != null && _bottomGearHasLegMesh;
 
             if (!isHome)
             {
                 foreach (var go in _bodyArmMeshes)
-                    if (go != null) go.SetActive(!hasTopGear);
+                    if (go != null) go.SetActive(!hideBodyArms);
                 foreach (var go in _bodyLegMeshes)
-                    if (go != null) go.SetActive(!hasBottomGear);
+                    if (go != null) go.SetActive(!hideBodyLegs);
             }
             else
             {
@@ -561,6 +574,20 @@ namespace AgaViewer.Viewer
                     foreach (var g in tops) if (g != null) g.SetActive(true);
                 if (_attachedParts.TryGetValue(PartCategory.BottomGear, out var bots))
                     foreach (var g in bots) if (g != null) g.SetActive(true);
+            }
+
+            // 5. Keep skill-summoned hand weapons / temporary gear skill props (e.g. @opt_leg_hand_R, @opt_arm_hand,
+            // @opt_leg_ball, sp_eff) hidden by default so Bottom/Top Gear displays only the gear itself unless toggled on
+            for (int i = _gearSkillPropObjects.Count - 1; i >= 0; i--)
+            {
+                var prop = _gearSkillPropObjects[i];
+                if (prop == null)
+                {
+                    _gearSkillPropObjects.RemoveAt(i);
+                    continue;
+                }
+                if (!ShowGearSkillProps || isHome)
+                    prop.SetActive(false);
             }
         }
 
@@ -613,12 +640,19 @@ namespace AgaViewer.Viewer
             instance.transform.localRotation = Quaternion.identity;
             instance.transform.localScale = Vector3.one;
 
+            bool hasMainMesh = instance.GetComponentInChildren<Renderer>(true) != null;
+            if (part.category == PartCategory.TopGear)
+                _topGearHasArmMesh = hasMainMesh;
+            else if (part.category == PartCategory.BottomGear)
+                _bottomGearHasLegMesh = hasMainMesh;
+
             Transform gearCenter = instance.transform.Find("center");
             Transform charCenter = FindNode("center");
             if (gearCenter != null)
             {
-                // Capture exact rest-pose offset between Leg_L/R_2_shin and Leg_L/R_mecha_shin BEFORE merging
+                // Capture exact bind-pose offsets from the gear's own skeleton BEFORE merging into CharacterRoot
                 CaptureMechaShinRestOffsets(gearCenter);
+                CaptureGearUnitRestOffsets(gearCenter);
 
                 // Exact port of SkinMeshUtility.mergeSkeleton: recursively merge ALL missing bones & @opt_* sockets
                 if (charCenter != null)
@@ -630,6 +664,36 @@ namespace AgaViewer.Viewer
             }
 
             spawned.Add(instance);
+        }
+
+        private void CaptureGearUnitRestOffsets(Transform gearCenter)
+        {
+            var mechaSync = CharacterRoot.GetComponent<MechaBoneSync>();
+            if (mechaSync == null || gearCenter == null) return;
+
+            Transform gearBust = null, gearArmUnit = null;
+            Transform gearHip = null, gearLegUnit = null;
+            foreach (var tr in gearCenter.GetComponentsInChildren<Transform>(true))
+            {
+                if (tr.name == "Body_3_bust") gearBust = tr;
+                else if (tr.name == "arm_unit_root") gearArmUnit = tr;
+                else if (tr.name == "Body_1_hip") gearHip = tr;
+                else if (tr.name == "leg_unit_root") gearLegUnit = tr;
+            }
+
+            if (gearBust != null && gearArmUnit != null && !gearArmUnit.IsChildOf(gearBust))
+            {
+                Vector3 relPos = gearBust.InverseTransformPoint(gearArmUnit.position);
+                Quaternion relRot = Quaternion.Inverse(gearBust.rotation) * gearArmUnit.rotation;
+                mechaSync.SetArmUnitRestOffset(relPos, relRot);
+            }
+
+            if (gearHip != null && gearLegUnit != null && !gearLegUnit.IsChildOf(gearHip))
+            {
+                Vector3 relPos = gearHip.InverseTransformPoint(gearLegUnit.position);
+                Quaternion relRot = Quaternion.Inverse(gearHip.rotation) * gearLegUnit.rotation;
+                mechaSync.SetLegUnitRestOffset(relPos, relRot);
+            }
         }
 
         private void CaptureMechaShinRestOffsets(Transform gearCenter)
@@ -695,12 +759,27 @@ namespace AgaViewer.Viewer
             mechaSync.SetMechaShinRestOffsets(relPosL, relRotL, relPosR, relRotR);
         }
 
+        private static bool IsGearSkillPropSocket(string socketName)
+        {
+            if (string.IsNullOrEmpty(socketName)) return false;
+            string lower = socketName.ToLowerInvariant();
+            // Skill-summoned hand weapons / orbs / FX placeholders inside arm1_*_opt and leg1_*_opt
+            return lower.Contains("_hand") ||
+                   lower.EndsWith("_ball") ||
+                   lower == "sp_eff" ||
+                   lower.StartsWith("sp_eff_");
+        }
+
         private void AttachGearOptionPart(GameObject optPrefab, List<GameObject> spawned)
         {
             GameObject instance = UnityEngine.Object.Instantiate(optPrefab);
             instance.name = optPrefab.name;
 
-            // Each direct child is named like @opt_arm_L, @opt_arm_R, @opt_leg_back, @opt_leg_L, @opt_leg_R
+            // Apply shaders before reparenting children away from the prefab root
+            ApplyShaders(instance);
+
+            // Each direct child is named after its target socket (e.g. @opt_arm_L, @opt_arm_R, @opt_arm_L_arm,
+            // @opt_leg_back, @opt_leg_L_thigh, @opt_leg_R_thigh, @opt_leg_L_mecha_shin)
             var children = new List<Transform>();
             for (int i = 0; i < instance.transform.childCount; i++)
                 children.Add(instance.transform.GetChild(i));
@@ -708,14 +787,36 @@ namespace AgaViewer.Viewer
             bool reparentedAny = false;
             foreach (var ch in children)
             {
+                bool isSkillProp = IsGearSkillPropSocket(ch.name);
                 Transform target = FindNode(ch.name);
                 if (target != null)
                 {
-                    ch.SetParent(target, false);
-                    ch.localPosition = Vector3.zero;
-                    ch.localRotation = Quaternion.identity;
-                    ch.localScale = Vector3.one;
-                    spawned.Add(ch.gameObject);
+                    // Reparent children directly under the matching @opt_* socket (preserving exact local transforms
+                    // and avoiding double @opt_arm_L/@opt_arm_L wrappers or nested Animators!)
+                    if (ch.GetComponent<Renderer>() == null && ch.childCount > 0)
+                    {
+                        var grandChildren = new List<Transform>(ch.childCount);
+                        for (int c = 0; c < ch.childCount; c++)
+                            grandChildren.Add(ch.GetChild(c));
+                        foreach (var gc in grandChildren)
+                        {
+                            gc.SetParent(target, false);
+                            spawned.Add(gc.gameObject);
+                            if (isSkillProp)
+                                _gearSkillPropObjects.Add(gc.gameObject);
+                        }
+                        UnityEngine.Object.Destroy(ch.gameObject);
+                    }
+                    else
+                    {
+                        ch.SetParent(target, false);
+                        ch.localPosition = Vector3.zero;
+                        ch.localRotation = Quaternion.identity;
+                        ch.localScale = Vector3.one;
+                        spawned.Add(ch.gameObject);
+                        if (isSkillProp)
+                            _gearSkillPropObjects.Add(ch.gameObject);
+                    }
                     reparentedAny = true;
                 }
             }
@@ -726,8 +827,11 @@ namespace AgaViewer.Viewer
             }
             else
             {
-                Transform fallback = FindNode("arm_unit_root") ?? FindNode("leg_unit_root") ?? CharacterRoot.transform;
+                Transform fallback = CharacterRoot.transform;
                 instance.transform.SetParent(fallback, false);
+                instance.transform.localPosition = Vector3.zero;
+                instance.transform.localRotation = Quaternion.identity;
+                instance.transform.localScale = Vector3.one;
                 spawned.Add(instance);
             }
         }
@@ -839,8 +943,10 @@ namespace AgaViewer.Viewer
                 Transform dstChild = dstParent.Find(srcChild.name);
                 if (dstChild != null)
                 {
-                    // Update mecha_shin rest local transform when swapping between different bottom gears
-                    if (srcChild.name == "Leg_L_mecha_shin" || srcChild.name == "Leg_R_mecha_shin")
+                    // Update gear unit / mecha_shin / @opt_* socket rest local transforms when swapping between different gears
+                    if (srcChild.name == "Leg_L_mecha_shin" || srcChild.name == "Leg_R_mecha_shin" ||
+                        srcChild.name == "arm_unit_root" || srcChild.name == "leg_unit_root" ||
+                        srcChild.name.StartsWith("@opt_", StringComparison.OrdinalIgnoreCase))
                     {
                         dstChild.localPosition = srcChild.localPosition;
                         dstChild.localRotation = srcChild.localRotation;
@@ -861,7 +967,13 @@ namespace AgaViewer.Viewer
                     srcChild.localRotation = lr;
                     srcChild.localScale = ls;
 
-                    _boneMap[srcChild.name] = srcChild;
+                    // Register srcChild AND all of its descendant sockets (e.g. arm_unit_root/@opt_arm_L, @opt_arm_R)
+                    foreach (var desc in srcChild.GetComponentsInChildren<Transform>(true))
+                    {
+                        if (!_boneMap.ContainsKey(desc.name))
+                            _boneMap[desc.name] = desc;
+                    }
+
                     // Track newly added @opt_* and custom gear bones for cleanup on RemoveCategory
                     if (srcChild.name != "Leg_L_mecha_shin" && srcChild.name != "Leg_R_mecha_shin" &&
                         srcChild.name != "arm_unit_root" && srcChild.name != "leg_unit_root")
@@ -965,6 +1077,12 @@ namespace AgaViewer.Viewer
             if (string.IsNullOrEmpty(name)) return null;
             if (_boneMap.TryGetValue(name, out Transform tr) && tr != null)
                 return tr;
+            // Case-insensitive fallback (handles occasional prefab casing like @opt_Leg_L_mecha_shin vs @opt_leg_L_mecha_shin)
+            foreach (var kv in _boneMap)
+            {
+                if (kv.Value != null && string.Equals(kv.Key, name, StringComparison.OrdinalIgnoreCase))
+                    return kv.Value;
+            }
             return null;
         }
 
@@ -1053,6 +1171,9 @@ namespace AgaViewer.Viewer
             _attachedParts.Clear();
             _bodyArmMeshes.Clear();
             _bodyLegMeshes.Clear();
+            _gearSkillPropObjects.Clear();
+            _topGearHasArmMesh = false;
+            _bottomGearHasLegMesh = false;
             _boneMap.Clear();
 
             if (_dynamicGenericAvatar != null)

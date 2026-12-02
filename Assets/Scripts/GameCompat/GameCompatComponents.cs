@@ -619,6 +619,20 @@ namespace AgaViewer.Viewer
             _hasLegRRel = true;
         }
 
+        public void SetArmUnitRestOffset(Vector3 relPos, Quaternion relRot)
+        {
+            _armLocalOffset = relPos;
+            _armLocalRotOffset = relRot;
+            _hasArmOffset = true;
+        }
+
+        public void SetLegUnitRestOffset(Vector3 relPos, Quaternion relRot)
+        {
+            _legLocalOffset = relPos;
+            _legLocalRotOffset = relRot;
+            _hasLegOffset = true;
+        }
+
         public void Bind(Dictionary<string, Transform> boneMap)
         {
             boneMap.TryGetValue("Leg_L_2_shin", out _legLShin);

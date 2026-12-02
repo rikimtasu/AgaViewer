@@ -243,11 +243,14 @@ namespace AgaViewer.Viewer
         private bool _dragMovedSignificantly;
 
         // BGM list search & scroll state
+        private bool _bgmPickerOpen;
         private string _bgmSearch = string.Empty;
         private readonly List<int> _filteredBgmIndices = new List<int>();
         private bool _bgmListDirty = true;
         private Vector2 _bgmScroll;
+        private Vector2 _bgmPopupScroll;
         private int _bgmVisFirst, _bgmVisLast = -1;
+        private int _bgmPopupVisFirst, _bgmPopupVisLast = -1;
 
         private readonly List<IndexedPart> _filteredParts = new List<IndexedPart>();
         private readonly List<VirtualPartRow> _virtualPartRows = new List<VirtualPartRow>();
@@ -312,6 +315,7 @@ namespace AgaViewer.Viewer
         private Rect _drawerRect;
         private Rect _timelineRect;
         private Rect _moveBarRect;
+        private Rect _bgmPickerRect;
 
         private static readonly PartCategory[] BrowsableCategories =
         {
@@ -1501,6 +1505,7 @@ namespace AgaViewer.Viewer
             if (!_showUI || _hidingForScreenshot) return false;
             if (_drawerRect.Contains(guiPos)) return true;
             if (_actressMoveMode && _moveBarRect.Contains(guiPos)) return true;
+            if (_bgmPickerOpen && _bgmPickerRect.Contains(guiPos)) return true;
             if (_animPlayer != null && _animPlayer.CurrentClip != null && _timelineRect.Contains(guiPos)) return true;
             return false;
         }
@@ -1665,6 +1670,17 @@ namespace AgaViewer.Viewer
                 DrawActressMoveBar();
             }
 
+            if (_bgmPickerOpen && _bgmPlayer != null && _catalog != null && _catalog.BgmTracks != null && _catalog.BgmTracks.Count > 0)
+            {
+                float popX = _drawerRect.xMax + 14f;
+                float popY = _actressMoveMode ? 88f : 10f;
+                float popW = Mathf.Clamp(Screen.width - popX - 14f, 340f, 440f);
+                float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
+                float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 260f, 520f);
+                _bgmPickerRect = new Rect(popX, popY, popW, popH);
+                DrawBgmPickerPanel();
+            }
+
             if (_animPlayer != null && _animPlayer.CurrentClip != null)
             {
                 float barX = _drawerRect.xMax + 14f;
@@ -1683,22 +1699,119 @@ namespace AgaViewer.Viewer
             GUILayout.BeginHorizontal();
             string trackLabel = _bgmPlayer.CurrentTrack != null
                 ? _bgmPlayer.CurrentTrack.displayName
-                : "No BGM";
+                : "Select BGM...";
             if (_bgmPlayer.IsLoading) trackLabel = "Loading BGM...";
-            int maxChars = _wideDrawer ? 42 : 30;
+            int maxChars = _wideDrawer ? 36 : 24;
             if (trackLabel.Length > maxChars) trackLabel = trackLabel.Substring(0, maxChars) + "…";
-            GUILayout.Label($"♪ {trackLabel}", _smallLabelStyle);
 
-            if (GUILayout.Button("◀", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(22)))
+            var pickerStyle = _bgmPickerOpen ? _btnActiveStyle : _btnStyle;
+            pickerStyle.alignment = TextAnchor.MiddleLeft;
+            if (GUILayout.Button($"♪ {trackLabel} {(_bgmPickerOpen ? "▴" : "▾")}", pickerStyle, GUILayout.Height(23)))
+                _bgmPickerOpen = !_bgmPickerOpen;
+
+            if (GUILayout.Button("◀", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(23)))
                 _bgmPlayer.PrevTrack();
-            if (GUILayout.Button(_bgmPlayer.IsPlaying ? "⏸" : "▶", _bgmPlayer.IsPlaying ? _btnActiveStyle : _resetBtnStyle, GUILayout.Width(28), GUILayout.Height(22)))
+            if (GUILayout.Button(_bgmPlayer.IsPlaying ? "⏸" : "▶", _bgmPlayer.IsPlaying ? _btnActiveStyle : _resetBtnStyle, GUILayout.Width(28), GUILayout.Height(23)))
                 _bgmPlayer.TogglePlayPause();
-            if (GUILayout.Button("▶", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(22)))
+            if (GUILayout.Button("▶", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(23)))
                 _bgmPlayer.NextTrack();
-            if (GUILayout.Button(_bgmPlayer.Muted ? "Muted" : "Vol", _bgmPlayer.Muted ? _btnStyle : _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(22)))
+            if (GUILayout.Button(_bgmPlayer.Muted ? "Mute" : "Vol", _bgmPlayer.Muted ? _btnStyle : _resetBtnStyle, GUILayout.Width(44), GUILayout.Height(23)))
                 _bgmPlayer.Muted = !_bgmPlayer.Muted;
-            _bgmPlayer.Volume = GUILayout.HorizontalSlider(_bgmPlayer.Volume, 0f, 1f, GUILayout.Width(68));
+            _bgmPlayer.Volume = GUILayout.HorizontalSlider(_bgmPlayer.Volume, 0f, 1f, GUILayout.Width(60));
             GUILayout.EndHorizontal();
+        }
+
+        private void DrawBgmPickerPanel()
+        {
+            GUILayout.BeginArea(_bgmPickerRect, _panelStyle);
+
+            GUILayout.BeginHorizontal();
+            GUILayout.Label($"BGM Track List ({_catalog.BgmTracks.Count})", _headerStyle);
+            if (_bgmPlayer.IsPlaying && GUILayout.Button("Stop", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(22)))
+                _bgmPlayer.Stop();
+            if (GUILayout.Button("✕", _resetBtnStyle, GUILayout.Width(28), GUILayout.Height(22)))
+                _bgmPickerOpen = false;
+            GUILayout.EndHorizontal();
+
+            // Quick-pick favorite tracks
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Home (bgm01)", _btnStyle, GUILayout.Height(23))) _bgmPlayer.PlayById("bgm01");
+            if (GUILayout.Button("Hangar (bgm02)", _btnStyle, GUILayout.Height(23))) _bgmPlayer.PlayById("bgm02");
+            if (GUILayout.Button("Lounge (bgm03)", _btnStyle, GUILayout.Height(23))) _bgmPlayer.PlayById("bgm03");
+            GUILayout.EndHorizontal();
+
+            // Search box
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Search:", _smallLabelStyle, GUILayout.Width(54));
+            string nextSearch = GUILayout.TextField(_bgmSearch);
+            if (nextSearch != _bgmSearch)
+            {
+                _bgmSearch = nextSearch;
+                _bgmPopupScroll = Vector2.zero;
+                _bgmScroll = Vector2.zero;
+                _bgmListDirty = true;
+            }
+            if (!string.IsNullOrEmpty(_bgmSearch) && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(21)))
+            {
+                _bgmSearch = string.Empty;
+                _bgmPopupScroll = Vector2.zero;
+                _bgmScroll = Vector2.zero;
+                _bgmListDirty = true;
+            }
+            GUILayout.EndHorizontal();
+
+            if (_bgmListDirty && Event.current.type == EventType.Layout)
+                RebuildFilteredBgmList();
+
+            string statusLine = _bgmPlayer.IsLoading
+                ? "Decoding via vgmstream..."
+                : (_bgmPlayer.CurrentTrack != null
+                    ? $"{(_bgmPlayer.IsPlaying ? "Playing" : "Ready")}: {_bgmPlayer.CurrentTrack.displayName}  ({_filteredBgmIndices.Count} shown)"
+                    : $"Showing {_filteredBgmIndices.Count} tracks");
+            GUILayout.Label(statusLine, _smallLabelStyle);
+
+            const float rowH = 25f;
+            const float rowStride = 27f;
+            int total = _filteredBgmIndices.Count;
+            if (Event.current.type == EventType.Layout)
+            {
+                if (total > 0)
+                {
+                    float viewH = Mathf.Max(140f, _bgmPickerRect.height - 130f);
+                    _bgmPopupVisFirst = Mathf.Clamp(Mathf.FloorToInt(_bgmPopupScroll.y / rowStride) - 2, 0, total - 1);
+                    _bgmPopupVisLast = Mathf.Clamp(Mathf.CeilToInt((_bgmPopupScroll.y + viewH) / rowStride) + 3, 0, total - 1);
+                }
+                else
+                {
+                    _bgmPopupVisFirst = 0;
+                    _bgmPopupVisLast = -1;
+                }
+            }
+            int first = _bgmPopupVisFirst;
+            int last = Mathf.Min(_bgmPopupVisLast, total - 1);
+
+            _bgmPopupScroll = GUILayout.BeginScrollView(_bgmPopupScroll);
+            if (total > 0 && last >= first)
+            {
+                if (first > 0)
+                    GUILayout.Space(first * rowStride);
+                for (int i = first; i <= last; i++)
+                {
+                    int trackIdx = _filteredBgmIndices[i];
+                    var tr = _catalog.BgmTracks[trackIdx];
+                    bool isCurr = _bgmPlayer.CurrentIndex == trackIdx;
+                    var st = isCurr ? _btnActiveStyle : _btnStyle;
+                    st.alignment = TextAnchor.MiddleLeft;
+                    string prefix = (isCurr && _bgmPlayer.IsPlaying) ? "♪ " : "   ";
+                    if (GUILayout.Button(prefix + tr.displayName, st, GUILayout.Height(rowH)))
+                        _bgmPlayer.PlayIndex(trackIdx);
+                }
+                if (last < total - 1)
+                    GUILayout.Space((total - 1 - last) * rowStride);
+            }
+            GUILayout.EndScrollView();
+
+            GUILayout.EndArea();
         }
 
         private void DrawActressMoveBar()
@@ -1810,11 +1923,20 @@ namespace AgaViewer.Viewer
             GUILayout.BeginHorizontal();
             _autoPairFaceHair = GUILayout.Toggle(_autoPairFaceHair, " Auto Face/Hair");
             _autoPlayDefaultHomePose = GUILayout.Toggle(_autoPlayDefaultHomePose, " Auto Home Pose");
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal();
             bool nextOpaque = GUILayout.Toggle(_forceOpaqueGear, " Solid Gear");
             if (nextOpaque != _forceOpaqueGear)
             {
                 _forceOpaqueGear = nextOpaque;
                 ApplyLighting();
+            }
+            bool nextSkillProps = GUILayout.Toggle(_assembler.ShowGearSkillProps, " Gear Skill Props");
+            if (nextSkillProps != _assembler.ShowGearSkillProps)
+            {
+                _assembler.ShowGearSkillProps = nextSkillProps;
+                _assembler.SetDisplayMode(_assembler.DisplayMode);
             }
             GUILayout.EndHorizontal();
 
@@ -1840,7 +1962,7 @@ namespace AgaViewer.Viewer
             }
 
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"Search ({_selectedCategory}):", _smallLabelStyle, GUILayout.Width(114));
+            GUILayout.Label("Search:", _smallLabelStyle, GUILayout.Width(54));
             string nextSearch = GUILayout.TextField(_partSearch);
             if (nextSearch != _partSearch)
             {
