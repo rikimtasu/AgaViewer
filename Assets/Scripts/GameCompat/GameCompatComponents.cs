@@ -184,6 +184,7 @@ namespace Common.Avatar
 
 namespace PhysBone
 {
+    [DefaultExecutionOrder(50)]
     public class Body : MonoBehaviour
     {
         public float k = 300f;
@@ -195,7 +196,7 @@ namespace PhysBone
         [SerializeField] private bool isAutoSetup_;
         [SerializeField] private SkirtPenetrationBlocker skirtPenetBlocker_;
 
-        public static bool GlobalPhysicsEnabled = false;
+        public static bool GlobalPhysicsEnabled = true;
 
         private struct ChainNode
         {
@@ -206,42 +207,201 @@ namespace PhysBone
             public float BoneLength;
             public Vector3 CurrTipWorld;
             public Vector3 PrevTipWorld;
+            public Vector3 PrevRootWorld;
             public float PhysRate;
             public float GravityRate;
+            public float NodeRadius;
+            public float MaxAngleDeg;
+            public bool IsSkirt;
+            public ulong IgnoredColliderMask;
+        }
+
+        private struct BodyCollider
+        {
+            public Transform Tr;
+            public float Radius;
+            public bool IsSkirtOnly;
         }
 
         private readonly List<ChainNode> _nodes = new List<ChainNode>();
+        private readonly List<BodyCollider> _colliders = new List<BodyCollider>();
         private bool _initialized;
+        private bool _wasPhysicsActive;
+
+        private static int GetHierarchyDepth(Transform tr)
+        {
+            int d = 0;
+            while (tr != null)
+            {
+                d++;
+                tr = tr.parent;
+            }
+            return d;
+        }
+
+        public void RefreshChains()
+        {
+            // Restore existing nodes to their captured rest rotations before re-scanning
+            // so newly attached parts or re-scans never capture a mid-swing pose as InitLocalRot.
+            RestoreRestPose();
+            _initialized = false;
+            InitChains();
+        }
+
+        public void RestoreRestPose()
+        {
+            for (int i = 0; i < _nodes.Count; i++)
+            {
+                var n = _nodes[i];
+                if (n.Tr != null)
+                    n.Tr.localRotation = n.InitLocalRot;
+            }
+        }
 
         private void InitChains()
         {
             _nodes.Clear();
-            var physNodes = GetComponentsInChildren<Node>(true);
+            _colliders.Clear();
+
+            Transform scanRoot = transform;
+
+            // 1. Collect all body colliders (PhysBone.Collision on Transforms that are NOT PhysBone.Node chains)
+            var allCollisions = scanRoot.GetComponentsInChildren<Collision>(true);
+            var seenColliderTr = new HashSet<Transform>();
+            foreach (var col in allCollisions)
+            {
+                if (col == null || col.Radius <= 0.001f) continue;
+                if (col.GetComponent<Node>() != null) continue;
+                if (!seenColliderTr.Add(col.transform)) continue;
+                _colliders.Add(new BodyCollider
+                {
+                    Tr = col.transform,
+                    Radius = col.Radius,
+                    IsSkirtOnly = false
+                });
+            }
+
+            // Include SkirtPenetrationBlocker knee colliders if serialized on this prefab
+            if (skirtPenetBlocker_ == null)
+                skirtPenetBlocker_ = scanRoot.GetComponentInChildren<SkirtPenetrationBlocker>(true);
+            if (skirtPenetBlocker_ != null && skirtPenetBlocker_.KneeTransforms != null)
+            {
+                float r = skirtPenetBlocker_.CollisionRadius > 0.005f ? skirtPenetBlocker_.CollisionRadius : 0.065f;
+                foreach (var kt in skirtPenetBlocker_.KneeTransforms)
+                {
+                    if (kt == null || !seenColliderTr.Add(kt)) continue;
+                    _colliders.Add(new BodyCollider
+                    {
+                        Tr = kt,
+                        Radius = r,
+                        IsSkirtOnly = true
+                    });
+                }
+            }
+
+            // 2. Collect all PhysBone.Node transforms sorted top-down by ancestor depth
+            var physNodes = scanRoot.GetComponentsInChildren<Node>(true);
+            System.Array.Sort(physNodes, (a, b) =>
+            {
+                if (a == null && b == null) return 0;
+                if (a == null) return 1;
+                if (b == null) return -1;
+                return GetHierarchyDepth(a.transform).CompareTo(GetHierarchyDepth(b.transform));
+            });
+
             foreach (var pn in physNodes)
             {
                 if (pn == null || pn.transform.parent == null || pn.transform.childCount == 0)
                     continue;
-                Transform child = pn.transform.GetChild(0);
-                Vector3 localDir = child.localPosition;
-                float len = localDir.magnitude;
-                if (len < 0.001f)
+
+                // Choose the best child to define the bone's rest axis (prefer a child Node or longest local offset)
+                Transform bestChild = null;
+                float bestLen = 0f;
+                bool bestIsNode = false;
+                for (int c = 0; c < pn.transform.childCount; c++)
+                {
+                    Transform ch = pn.transform.GetChild(c);
+                    float len = ch.localPosition.magnitude;
+                    if (len < 0.002f) continue;
+                    bool isNode = ch.GetComponent<Node>() != null;
+                    if (bestChild == null || (isNode && !bestIsNode) || (isNode == bestIsNode && len > bestLen))
+                    {
+                        bestChild = ch;
+                        bestLen = len;
+                        bestIsNode = isNode;
+                    }
+                }
+                if (bestChild == null || bestLen < 0.002f)
                     continue;
 
-                Vector3 tip = child.position;
+                float nodeRadius = 0.018f;
+                var childCol = bestChild.GetComponent<Collision>();
+                var selfCol = pn.GetComponent<Collision>();
+                if (childCol != null && childCol.Radius > 0.001f)
+                    nodeRadius = Mathf.Clamp(childCol.Radius, 0.005f, 0.07f);
+                else if (selfCol != null && selfCol.Radius > 0.001f)
+                    nodeRadius = Mathf.Clamp(selfCol.Radius, 0.005f, 0.07f);
+
+                string lowerName = pn.name.ToLowerInvariant();
+                bool isSkirt = lowerName.Contains("skirt") || lowerName.Contains("cloth") || lowerName.Contains("ribbon") || lowerName.Contains("cape");
+
+                Vector3 tipWorld = bestChild.position;
+                Vector3 rootWorld = pn.transform.position;
+
+                // Pre-compute bitmask of body colliders that already overlap this bone at bind pose
+                // so bangs/hair resting against the forehead or chest never pop outward unnaturally.
+                ulong ignoreMask = 0UL;
+                for (int ci = 0; ci < _colliders.Count && ci < 64; ci++)
+                {
+                    var bc = _colliders[ci];
+                    if (bc.Tr == null || bc.Tr == pn.transform || bc.Tr.IsChildOf(pn.transform))
+                    {
+                        ignoreMask |= (1UL << ci);
+                        continue;
+                    }
+                    if (bc.IsSkirtOnly && !isSkirt)
+                    {
+                        ignoreMask |= (1UL << ci);
+                        continue;
+                    }
+                    float colWorldR = bc.Radius * GetUniformScale(bc.Tr);
+                    float nodeWorldR = nodeRadius * GetUniformScale(pn.transform);
+                    float minDist = colWorldR + nodeWorldR;
+                    float restDist = Vector3.Distance(tipWorld, bc.Tr.position);
+                    if (restDist < minDist * 0.98f)
+                        ignoreMask |= (1UL << ci);
+                }
+
+                float physRate = pn.physRate > 0.001f ? Mathf.Clamp(pn.physRate, 0.15f, 1f) : 0.65f;
+                float gRate = pn.gRate > 0.001f ? Mathf.Clamp(pn.gRate, 0.05f, 2f) : 0.45f;
+
                 _nodes.Add(new ChainNode
                 {
                     Tr = pn.transform,
                     Parent = pn.transform.parent,
                     InitLocalRot = pn.transform.localRotation,
-                    LocalAxis = localDir.normalized,
-                    BoneLength = len,
-                    CurrTipWorld = tip,
-                    PrevTipWorld = tip,
-                    PhysRate = Mathf.Clamp01(pn.physRate > 0f ? pn.physRate : 0.6f),
-                    GravityRate = pn.gRate > 0f ? pn.gRate : 0.4f
+                    LocalAxis = bestChild.localPosition.normalized,
+                    BoneLength = bestLen,
+                    CurrTipWorld = tipWorld,
+                    PrevTipWorld = tipWorld,
+                    PrevRootWorld = rootWorld,
+                    PhysRate = physRate,
+                    GravityRate = gRate,
+                    NodeRadius = nodeRadius,
+                    MaxAngleDeg = isSkirt ? 60f : 50f,
+                    IsSkirt = isSkirt,
+                    IgnoredColliderMask = ignoreMask
                 });
             }
             _initialized = true;
+        }
+
+        private static float GetUniformScale(Transform tr)
+        {
+            if (tr == null) return 1f;
+            Vector3 s = tr.lossyScale;
+            float avg = (Mathf.Abs(s.x) + Mathf.Abs(s.y) + Mathf.Abs(s.z)) / 3f;
+            return avg > 0.001f ? avg : 1f;
         }
 
         public void ResetPhysics()
@@ -249,11 +409,13 @@ namespace PhysBone
             for (int i = 0; i < _nodes.Count; i++)
             {
                 var n = _nodes[i];
-                if (n.Tr == null) continue;
+                if (n.Tr == null || n.Parent == null) continue;
                 n.Tr.localRotation = n.InitLocalRot;
-                Vector3 tip = n.Tr.TransformPoint(n.LocalAxis * n.BoneLength);
+                float worldLen = n.BoneLength * GetUniformScale(n.Tr);
+                Vector3 tip = n.Tr.position + (n.Tr.rotation * n.LocalAxis) * worldLen;
                 n.CurrTipWorld = tip;
                 n.PrevTipWorld = tip;
+                n.PrevRootWorld = n.Tr.position;
                 _nodes[i] = n;
             }
         }
@@ -261,48 +423,106 @@ namespace PhysBone
         private void LateUpdate()
         {
             if (!GlobalPhysicsEnabled)
+            {
+                if (_wasPhysicsActive && _initialized && _nodes.Count > 0)
+                    RestoreRestPose();
+                _wasPhysicsActive = false;
                 return;
+            }
+            _wasPhysicsActive = true;
             if (!_initialized)
                 InitChains();
+            if (_nodes.Count == 0)
+                return;
 
-            float dt = Mathf.Min(Time.deltaTime, maxDeltaT_ > 0f ? maxDeltaT_ : 0.03f);
+            float dt = Mathf.Min(Time.deltaTime, maxDeltaT_ > 0.001f ? maxDeltaT_ : 0.03f);
             if (dt <= 0.0001f) return;
 
-            float stiffness = Mathf.Clamp(k * 0.0015f, 0.05f, 0.85f);
-            float drag = 0.35f;
+            // Framerate-independent spring & damping tuned for natural AGA hair & skirt sway
+            float springRate = Mathf.Clamp(k * 0.05f, 8f, 24f);
+            float springFactor = 1f - Mathf.Exp(-springRate * dt);
+            float dampFactor = Mathf.Exp(-6.5f * dt);
+            Vector3 gravVec = g.sqrMagnitude > 0.01f ? g : new Vector3(0f, -6f, 0f);
+            float resetDist = forceResetLength_ > 0.1f ? Mathf.Min(forceResetLength_, 0.6f) : 0.45f;
+            float resetDistSq = resetDist * resetDist;
 
             for (int i = 0; i < _nodes.Count; i++)
             {
                 var n = _nodes[i];
-                if (n.Tr == null || !n.Tr.gameObject.activeInHierarchy) continue;
+                if (n.Tr == null || n.Parent == null || !n.Tr.gameObject.activeInHierarchy) continue;
 
+                float scale = GetUniformScale(n.Tr);
+                float worldLen = n.BoneLength * scale;
                 Vector3 rootPos = n.Tr.position;
                 Quaternion restWorldRot = n.Parent.rotation * n.InitLocalRot;
-                Vector3 restTip = rootPos + (restWorldRot * n.LocalAxis) * n.BoneLength;
+                Vector3 restDir = (restWorldRot * n.LocalAxis).normalized;
+                Vector3 restTip = rootPos + restDir * worldLen;
 
-                Vector3 vel = (n.CurrTipWorld - n.PrevTipWorld) * (1f - drag);
+                // Teleport / animation-switch velocity guard prevents hair/skirt snapping or stretching
+                if ((rootPos - n.PrevRootWorld).sqrMagnitude > resetDistSq)
+                {
+                    n.CurrTipWorld = restTip;
+                    n.PrevTipWorld = restTip;
+                    n.PrevRootWorld = rootPos;
+                    n.Tr.rotation = restWorldRot;
+                    _nodes[i] = n;
+                    continue;
+                }
+
+                // Verlet integration + spring restoration + subtle gravity
+                Vector3 vel = (n.CurrTipWorld - n.PrevTipWorld) * dampFactor;
                 Vector3 nextTip = n.CurrTipWorld + vel;
-                nextTip += (restTip - nextTip) * stiffness;
-                nextTip += g * (n.GravityRate * 0.15f * dt * dt);
+                nextTip += (restTip - nextTip) * springFactor;
+                nextTip += gravVec * (n.GravityRate * 0.35f * dt * dt * scale);
 
+                // Length constraint
                 Vector3 dir = nextTip - rootPos;
-                if (dir.sqrMagnitude > 0.000001f)
+                float sqrMag = dir.sqrMagnitude;
+                nextTip = sqrMag > 1e-6f ? rootPos + (dir / Mathf.Sqrt(sqrMag)) * worldLen : restTip;
+
+                // Sphere-vs-sphere body collision pushout (thighs, shins, knees, chest, head)
+                bool collided = false;
+                float nodeWorldR = n.NodeRadius * scale;
+                for (int ci = 0; ci < _colliders.Count; ci++)
                 {
-                    nextTip = rootPos + dir.normalized * n.BoneLength;
-                }
-                else
-                {
-                    nextTip = restTip;
+                    if (ci < 64 && ((n.IgnoredColliderMask & (1UL << ci)) != 0UL))
+                        continue;
+                    var bc = _colliders[ci];
+                    if (bc.Tr == null || !bc.Tr.gameObject.activeInHierarchy) continue;
+
+                    Vector3 cPos = bc.Tr.position;
+                    float minDist = bc.Radius * GetUniformScale(bc.Tr) + nodeWorldR;
+                    Vector3 diff = nextTip - cPos;
+                    float distSq = diff.sqrMagnitude;
+                    if (distSq < minDist * minDist && distSq > 1e-8f)
+                    {
+                        float dist = Mathf.Sqrt(distSq);
+                        nextTip = cPos + (diff / dist) * minDist;
+                        collided = true;
+                    }
                 }
 
-                n.PrevTipWorld = n.CurrTipWorld;
-                n.CurrTipWorld = nextTip;
+                if (collided)
+                {
+                    Vector3 cDir = nextTip - rootPos;
+                    float cSqr = cDir.sqrMagnitude;
+                    nextTip = cSqr > 1e-6f ? rootPos + (cDir / Mathf.Sqrt(cSqr)) * worldLen : restTip;
+                }
 
-                Vector3 restDir = (restTip - rootPos).normalized;
+                // Max angular deflection clamp so hair/skirts never flip inside-out
                 Vector3 currDir = (nextTip - rootPos).normalized;
                 Quaternion delta = Quaternion.FromToRotation(restDir, currDir);
-                n.Tr.rotation = Quaternion.Slerp(restWorldRot, delta * restWorldRot, n.PhysRate);
+                float maxAng = collided ? Mathf.Max(n.MaxAngleDeg, 72f) : n.MaxAngleDeg;
+                delta = Quaternion.RotateTowards(Quaternion.identity, delta, maxAng);
 
+                Quaternion finalRot = Quaternion.Slerp(restWorldRot, delta * restWorldRot, n.PhysRate);
+                n.Tr.rotation = finalRot;
+
+                // Store clamped world tip for next frame's velocity
+                Vector3 finalTip = rootPos + (finalRot * n.LocalAxis).normalized * worldLen;
+                n.PrevTipWorld = n.CurrTipWorld;
+                n.CurrTipWorld = finalTip;
+                n.PrevRootWorld = rootPos;
                 _nodes[i] = n;
             }
         }
@@ -333,6 +553,9 @@ namespace PhysBone
         public float coliR;
         [SerializeField] private BonePenetrationBlocker[] bpBlockers_;
         [SerializeField] private Transform hipTrans_;
+
+        public Transform[] KneeTransforms => kneeTrans_;
+        public float CollisionRadius => coliR;
     }
 }
 

@@ -36,6 +36,9 @@ namespace AgaViewer.Viewer
         public Avatar HumanoidAvatar => _bundles.HumanoidAvatar;
         private Avatar _dynamicGenericAvatar;
         public SkinnedMeshRenderer FaceRenderer { get; private set; }
+        public GameObject HomeFaceObject { get; private set; }
+        private readonly List<GameObject> _btlFaceObjects = new List<GameObject>();
+        public IReadOnlyList<GameObject> BattleFaceObjects => _btlFaceObjects;
         public AvatarDisplayMode DisplayMode { get; private set; } = AvatarDisplayMode.Home;
         public bool UseBlendShapeFaceInBattle { get; set; } = true;
 
@@ -65,6 +68,14 @@ namespace AgaViewer.Viewer
             CurrentBody = bodyPart;
 
             onStatus?.Invoke($"Loading body: {bodyPart.displayName}...");
+
+            // Kick off Body + Face + Hair bundle streaming concurrently across Unity's worker threads
+            IndexedPart bestFace = autoLoadFaceAndHair ? _catalog.FindBestFaceForBody(bodyPart) : null;
+            IndexedPart bestHair = autoLoadFaceAndHair ? _catalog.FindBestHairForBody(bodyPart) : null;
+            _bundles.PrefetchBundle(bodyPart.bundleFile);
+            if (bestFace != null) _bundles.PrefetchBundle(bestFace.bundleFile);
+            if (bestHair != null) _bundles.PrefetchBundle(bestHair.bundleFile);
+
             GameObject prefab = null;
             yield return LoadPrefabAsync(bodyPart, p => prefab = p);
             if (prefab == null)
@@ -98,7 +109,6 @@ namespace AgaViewer.Viewer
             var mechaSync = CharacterRoot.GetComponent<MechaBoneSync>();
             if (mechaSync == null)
                 mechaSync = CharacterRoot.AddComponent<MechaBoneSync>();
-            mechaSync.Bind(_boneMap);
 
             // Rebind body's own RelocatedSkinMeshObj components
             foreach (var rsm in CharacterRoot.GetComponentsInChildren<RelocatedSkinMeshObj>(true))
@@ -118,23 +128,65 @@ namespace AgaViewer.Viewer
                     _bodyLegMeshes.Add(smr.gameObject);
             }
 
-            if (autoLoadFaceAndHair)
-            {
-                var bestFace = _catalog.FindBestFaceForBody(bodyPart);
-                if (bestFace != null)
-                    yield return AttachPartAsync(bestFace, onStatus);
+            // Defer bone/avatar finalization until Body + Face + Hair are all attached (single-pass rebuild!)
+            if (bestFace != null)
+                yield return AttachPartInternalAsync(bestFace, deferFinalize: true, onStatus);
+            if (bestHair != null)
+                yield return AttachPartInternalAsync(bestHair, deferFinalize: true, onStatus);
 
-                var bestHair = _catalog.FindBestHairForBody(bodyPart);
-                if (bestHair != null)
-                    yield return AttachPartAsync(bestHair, onStatus);
-            }
-
+            RebuildBoneMap();
+            mechaSync.Bind(_boneMap);
             ApplyDisplayMode(DisplayMode);
             RefreshFaceRenderer();
             RebuildGenericAvatar();
             EnsureAvatarRig(DisplayMode == AvatarDisplayMode.Home);
+            RefreshPhysics();
             OnAvatarChanged?.Invoke();
             onStatus?.Invoke($"Loaded {bodyPart.displayName}");
+        }
+
+        public void RefreshPhysics()
+        {
+            if (CharacterRoot == null) return;
+            var bodies = CharacterRoot.GetComponentsInChildren<PhysBone.Body>(true);
+            if (bodies == null || bodies.Length == 0)
+            {
+                Transform host = (_boneMap != null && _boneMap.TryGetValue("center", out Transform centerTr) && centerTr != null)
+                    ? centerTr
+                    : CharacterRoot.transform;
+                var added = host.gameObject.AddComponent<PhysBone.Body>();
+                added.RefreshChains();
+                return;
+            }
+            foreach (var b in bodies)
+            {
+                if (b != null)
+                    b.RefreshChains();
+            }
+        }
+
+        public void ResetPhysics()
+        {
+            if (CharacterRoot == null) return;
+            foreach (var b in CharacterRoot.GetComponentsInChildren<PhysBone.Body>(true))
+            {
+                if (b != null)
+                    b.ResetPhysics();
+            }
+        }
+
+        public Transform FindBone(string boneName)
+        {
+            if (string.IsNullOrEmpty(boneName)) return CharacterRoot != null ? CharacterRoot.transform : null;
+            if (_boneMap != null && _boneMap.TryGetValue(boneName, out Transform hit) && hit != null)
+                return hit;
+            if (CharacterRoot == null) return null;
+            foreach (var t in CharacterRoot.GetComponentsInChildren<Transform>(true))
+            {
+                if (string.Equals(t.name, boneName, StringComparison.OrdinalIgnoreCase))
+                    return t;
+            }
+            return CharacterRoot.transform;
         }
 
         /// <summary>
@@ -198,15 +250,29 @@ namespace AgaViewer.Viewer
 
         public IEnumerator AttachPartAsync(IndexedPart part, Action<string> onStatus = null)
         {
+            return AttachPartInternalAsync(part, deferFinalize: false, onStatus);
+        }
+
+        private IEnumerator AttachPartInternalAsync(IndexedPart part, bool deferFinalize, Action<string> onStatus)
+        {
             if (CharacterRoot == null)
                 yield break;
 
             if (part == null)
                 yield break;
 
-            RemoveCategory(part.category);
+            if (!deferFinalize)
+                RemoveCategory(part.category);
 
             onStatus?.Invoke($"Attaching {part.category}: {part.partId}...");
+
+            // Prefetch optional companion bundle concurrently for Top/Bottom gear
+            IndexedPart opt = (part.category == PartCategory.TopGear || part.category == PartCategory.BottomGear)
+                ? _catalog.FindOptionalPart(part)
+                : null;
+            _bundles.PrefetchBundle(part.bundleFile);
+            if (opt != null) _bundles.PrefetchBundle(opt.bundleFile);
+
             GameObject prefab = null;
             yield return LoadPrefabAsync(part, p => prefab = p);
             if (prefab == null)
@@ -231,8 +297,6 @@ namespace AgaViewer.Viewer
                 case PartCategory.TopGear:
                 case PartCategory.BottomGear:
                     AttachGearPart(prefab, part, spawned);
-                    // Also auto-load matching *_opt companion prefab if present in the same/catalog bundle
-                    var opt = _catalog.FindOptionalPart(part);
                     if (opt != null)
                     {
                         GameObject optPrefab = null;
@@ -242,24 +306,25 @@ namespace AgaViewer.Viewer
                     }
                     break;
                 case PartCategory.ShotWeapon:
-                    AttachWeaponPart(prefab, "wep_R", spawned);
+                    AttachMultiSocketPart(prefab, "wep_R", spawned);
                     break;
                 case PartCategory.MeleeWeapon:
-                    AttachWeaponPart(prefab, "wep_L", spawned);
+                    AttachMultiSocketPart(prefab, "wep_R", spawned);
                     break;
                 case PartCategory.Accessory:
-                    AttachAccessoryPart(prefab, spawned);
+                    AttachMultiSocketPart(prefab, "acs_top", spawned);
+                    break;
+                case PartCategory.SpGear:
+                case PartCategory.Vernier:
+                    AttachMultiSocketPart(prefab, "center", spawned);
                     break;
                 default:
                     AttachSimpleToNode(prefab, "center", spawned, applyFaceScale: false);
                     break;
             }
 
-            RebuildBoneMap();
-
-            var mechaSync = CharacterRoot.GetComponent<MechaBoneSync>();
-            if (mechaSync != null)
-                mechaSync.Bind(_boneMap);
+            if (!deferFinalize)
+                RebuildBoneMap();
 
             // Rebind all RelocatedSkinMeshObj components on newly attached objects
             foreach (var go in spawned)
@@ -272,6 +337,13 @@ namespace AgaViewer.Viewer
                     rsm.RebindTo(_boneMap, CharacterRoot.transform);
                 }
             }
+
+            if (deferFinalize)
+                yield break;
+
+            var mechaSync = CharacterRoot.GetComponent<MechaBoneSync>();
+            if (mechaSync != null)
+                mechaSync.Bind(_boneMap);
 
             // If user equips TopGear/BottomGear while in Home mode, automatically switch to Battle mode so gear is visible!
             if ((part.category == PartCategory.TopGear || part.category == PartCategory.BottomGear) && DisplayMode == AvatarDisplayMode.Home)
@@ -287,8 +359,9 @@ namespace AgaViewer.Viewer
                 bool keepHuman = Animator.avatar != null && Animator.avatar.isHuman;
                 EnsureAvatarRig(keepHuman);
             }
+            RefreshPhysics();
             OnAvatarChanged?.Invoke();
-            onStatus?.Invoke($"Attached {part.partId}");
+            onStatus?.Invoke($"Attached {part.displayName}");
         }
 
         public void RemoveCategory(PartCategory category)
@@ -306,11 +379,16 @@ namespace AgaViewer.Viewer
 
             SetCurrentSlot(category, null);
             if (category == PartCategory.Face)
+            {
                 FaceRenderer = null;
+                HomeFaceObject = null;
+                _btlFaceObjects.Clear();
+            }
 
             if (CharacterRoot != null)
             {
                 ApplyDisplayMode(DisplayMode);
+                RefreshPhysics();
                 OnAvatarChanged?.Invoke();
             }
         }
@@ -326,6 +404,72 @@ namespace AgaViewer.Viewer
             }
         }
 
+        /// <summary>
+        /// Switches only the face mesh rig between the 19-BlendShape Home face (mesh_face_hom)
+        /// and the native low-poly Battle swap faces (mesh_face_01_btl / 02_btl / 03_btl).
+        /// When using mesh_face_hom in Battle Mode, keeps _btl face GameObjects alive with Renderer.enabled=false
+        /// so Battle AnimationClips' m_IsActive curves can still be sampled as live expression signals!
+        /// </summary>
+        public void SetFaceRigMode(bool useHomeBlendShapeFace)
+        {
+            if (CharacterRoot == null) return;
+            RefreshFaceRenderer();
+
+            if (HomeFaceObject != null)
+            {
+                HomeFaceObject.SetActive(useHomeBlendShapeFace);
+                var hr = HomeFaceObject.GetComponent<Renderer>();
+                if (hr != null) hr.enabled = useHomeBlendShapeFace;
+            }
+
+            for (int i = 0; i < _btlFaceObjects.Count; i++)
+            {
+                var go = _btlFaceObjects[i];
+                if (go == null) continue;
+                var r = go.GetComponent<Renderer>();
+                if (useHomeBlendShapeFace)
+                {
+                    // Keep Renderer disabled (zero z-fighting!) while allowing Battle AnimationClips to toggle activeSelf
+                    if (r != null) r.enabled = false;
+                    go.SetActive(false);
+                }
+                else
+                {
+                    if (r != null) r.enabled = true;
+                    string lower = go.name.ToLowerInvariant();
+                    go.SetActive(lower.StartsWith("mesh_face_01") || (_btlFaceObjects.Count == 1));
+                }
+            }
+        }
+
+        /// <summary>
+        /// When both a Shot Weapon and a Melee Weapon are equipped simultaneously (sharing wep_R/wep_L),
+        /// toggles visibility to match the active combat animation (Shot vs Melee). If only one weapon
+        /// is equipped, it always stays visible.
+        /// </summary>
+        public void SyncWeaponVisibilityForClip(bool isShotClip, bool isMeleeClip)
+        {
+            bool hasShot = _attachedParts.TryGetValue(PartCategory.ShotWeapon, out var shotList) && shotList.Count > 0;
+            bool hasMelee = _attachedParts.TryGetValue(PartCategory.MeleeWeapon, out var meleeList) && meleeList.Count > 0;
+            if (!hasShot || !hasMelee)
+            {
+                if (hasShot) foreach (var g in shotList) if (g != null) g.SetActive(true);
+                if (hasMelee) foreach (var g in meleeList) if (g != null) g.SetActive(true);
+                return;
+            }
+
+            if (isMeleeClip && !isShotClip)
+            {
+                foreach (var g in shotList) if (g != null) g.SetActive(false);
+                foreach (var g in meleeList) if (g != null) g.SetActive(true);
+            }
+            else if (isShotClip && !isMeleeClip)
+            {
+                foreach (var g in shotList) if (g != null) g.SetActive(true);
+                foreach (var g in meleeList) if (g != null) g.SetActive(false);
+            }
+        }
+
         private void ApplyDisplayMode(AvatarDisplayMode mode)
         {
             if (CharacterRoot == null) return;
@@ -336,7 +480,10 @@ namespace AgaViewer.Viewer
             foreach (var r in CharacterRoot.GetComponentsInChildren<Renderer>(true))
             {
                 if (r != null)
+                {
+                    r.enabled = true;
                     r.gameObject.SetActive(true);
+                }
             }
 
             // 2. Apply AliceAvatar's native homeDisableObj_ / battleDisableObj_
@@ -365,14 +512,17 @@ namespace AgaViewer.Viewer
                 }
                 else
                 {
-                    // Optionally keep high-detail mesh_face_hom active in Battle Mode so all 19 facial BlendShapes work!
+                    // Keep high-detail mesh_face_hom active in Battle Mode so all 19 facial BlendShapes work
+                    // while muting _btl face renderers (zero z-fighting, still allowing Battle clips to drive activeSelf)
                     if (UseBlendShapeFaceInBattle && lower == "mesh_face_hom")
                     {
+                        r.enabled = true;
                         r.gameObject.SetActive(true);
                         continue;
                     }
                     if (UseBlendShapeFaceInBattle && lower.StartsWith("mesh_face_") && lower.EndsWith("_btl"))
                     {
+                        r.enabled = false;
                         r.gameObject.SetActive(false);
                         continue;
                     }
@@ -582,70 +732,89 @@ namespace AgaViewer.Viewer
             }
         }
 
-        private void AttachWeaponPart(GameObject prefab, string preferredNode, List<GameObject> spawned)
+        /// <summary>
+        /// Universal multi-socket attachment matching Alice Gear Aegis's native prefab layout:
+        /// Every direct child of a Weapon (shw1/fiw1), Accessory (acs1), SP Gear (spa1), or Vernier (ver1)
+        /// prefab is named after its target skeleton socket (e.g. wep_R, wep_L, acs_top, acs_front, acs_hip,
+        /// Arm_L_4_hand, Arm_R_4_hand, @opt_leg_L, @ver_01). Attaches ALL sockets properly — fixing right-hand
+        /// 2H Swords/Hammers/Lances, dual-hand Pistols & Sword+Shield weapons, and multi-socket Accessories!
+        /// </summary>
+        private void AttachMultiSocketPart(GameObject prefab, string fallbackNodeName, List<GameObject> spawned)
         {
             GameObject instance = UnityEngine.Object.Instantiate(prefab);
             instance.name = prefab.name;
             ApplyShaders(instance);
 
-            Transform srcNode = instance.transform.Find("wep_R") ?? instance.transform.Find("wep_L");
-            Transform dstNode = FindNode(preferredNode) ?? FindNode("wep_R") ?? FindNode("wep_L") ?? FindNode("Arm_R_4_hand") ?? CharacterRoot.transform;
-
-            if (srcNode != null)
+            if (instance.transform.childCount == 0)
             {
-                GameObject holder = new GameObject(prefab.name);
-                holder.transform.SetParent(dstNode, false);
-                holder.transform.localPosition = Vector3.zero;
-                holder.transform.localRotation = Quaternion.identity;
-                holder.transform.localScale = Vector3.one;
-
-                var children = new List<Transform>();
-                for (int i = 0; i < srcNode.childCount; i++)
-                    children.Add(srcNode.GetChild(i));
-                foreach (var ch in children)
-                    ch.SetParent(holder.transform, false);
-
-                UnityEngine.Object.Destroy(instance);
-                spawned.Add(holder);
-            }
-            else
-            {
-                instance.transform.SetParent(dstNode, false);
+                Transform fb = FindNode(fallbackNodeName) ?? FindNode("wep_R") ?? FindNode("Face_root") ?? CharacterRoot.transform;
+                instance.transform.SetParent(fb, false);
+                instance.transform.localPosition = Vector3.zero;
+                instance.transform.localRotation = Quaternion.identity;
+                instance.transform.localScale = Vector3.one;
                 spawned.Add(instance);
+                return;
             }
-        }
 
-        private void AttachAccessoryPart(GameObject prefab, List<GameObject> spawned)
-        {
-            GameObject instance = UnityEngine.Object.Instantiate(prefab);
-            instance.name = prefab.name;
-            ApplyShaders(instance);
+            var socketChildren = new List<Transform>(instance.transform.childCount);
+            for (int i = 0; i < instance.transform.childCount; i++)
+                socketChildren.Add(instance.transform.GetChild(i));
 
-            // Accessory prefab's first child is named after its target socket (e.g. acs_front, acs_top, acs_side_L, acs_side_R, Face_root, Body_3_bust)
-            if (instance.transform.childCount > 0)
+            bool attachedAny = false;
+            for (int s = 0; s < socketChildren.Count; s++)
             {
-                Transform socketChild = instance.transform.GetChild(0);
-                Transform dstNode = FindNode(socketChild.name) ?? FindNode("acs_top") ?? FindNode("Face_root") ?? CharacterRoot.transform;
+                Transform socketChild = socketChildren[s];
+                if (socketChild == null) continue;
 
-                GameObject holder = new GameObject(prefab.name);
+                string sockName = socketChild.name;
+                bool hasRenderers = socketChild.GetComponentInChildren<Renderer>(true) != null;
+
+                // Skip empty non-visual helper sockets (e.g. ui, sp_eff, empty forearm stubs) when no child meshes exist
+                if (socketChild.childCount == 0 && !hasRenderers)
+                    continue;
+
+                Transform dstNode = FindNode(sockName);
+                if (dstNode == null)
+                {
+                    if (string.Equals(sockName, "wep_R", StringComparison.OrdinalIgnoreCase))
+                        dstNode = FindNode("Arm_R_4_hand");
+                    else if (string.Equals(sockName, "wep_L", StringComparison.OrdinalIgnoreCase))
+                        dstNode = FindNode("Arm_L_4_hand");
+                }
+                if (dstNode == null)
+                {
+                    // Don't dump unknown marker nodes like "sp_eff" or "ui" onto fallback if they have no renderers
+                    if (!hasRenderers) continue;
+                    dstNode = FindNode(fallbackNodeName) ?? FindNode("wep_R") ?? FindNode("Face_root") ?? CharacterRoot.transform;
+                }
+
+                GameObject holder = new GameObject($"{prefab.name}_{sockName}");
                 holder.transform.SetParent(dstNode, false);
                 holder.transform.localPosition = Vector3.zero;
                 holder.transform.localRotation = Quaternion.identity;
                 holder.transform.localScale = Vector3.one;
 
-                var children = new List<Transform>();
-                for (int i = 0; i < socketChild.childCount; i++)
-                    children.Add(socketChild.GetChild(i));
-                foreach (var ch in children)
-                    ch.SetParent(holder.transform, false);
+                var grandChildren = new List<Transform>(socketChild.childCount);
+                for (int c = 0; c < socketChild.childCount; c++)
+                    grandChildren.Add(socketChild.GetChild(c));
+                for (int c = 0; c < grandChildren.Count; c++)
+                    grandChildren[c].SetParent(holder.transform, false);
 
-                UnityEngine.Object.Destroy(instance);
                 spawned.Add(holder);
+                attachedAny = true;
+            }
+
+            if (attachedAny)
+            {
+                UnityEngine.Object.Destroy(instance);
             }
             else
             {
-                Transform dstNode = FindNode("Face_root") ?? CharacterRoot.transform;
-                instance.transform.SetParent(dstNode, false);
+                Transform fb = FindNode(fallbackNodeName) ?? FindNode("wep_R") ?? FindNode("Face_root") ?? CharacterRoot.transform;
+                instance.transform.SetParent(fb, false);
+                instance.transform.localPosition = Vector3.zero;
+                instance.transform.localRotation = Quaternion.identity;
+                instance.transform.localScale = Vector3.one;
                 spawned.Add(instance);
             }
         }
@@ -812,9 +981,23 @@ namespace AgaViewer.Viewer
         private void RefreshFaceRenderer()
         {
             FaceRenderer = null;
+            HomeFaceObject = null;
+            _btlFaceObjects.Clear();
             if (CharacterRoot == null) return;
 
-            // Prefer the active SkinnedMeshRenderer with the most blendshapes (mesh_face_hom has 19)
+            // Collect native Home face (mesh_face_hom) and Battle swap faces (mesh_face_01/02/03_btl)
+            foreach (var r in CharacterRoot.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                string lower = r.gameObject.name.ToLowerInvariant();
+                if (lower == "mesh_face_hom")
+                    HomeFaceObject = r.gameObject;
+                else if (lower.StartsWith("mesh_face_") && lower.EndsWith("_btl"))
+                    _btlFaceObjects.Add(r.gameObject);
+            }
+            _btlFaceObjects.Sort((a, b) => string.Compare(a.name, b.name, StringComparison.OrdinalIgnoreCase));
+
+            // Prefer the SkinnedMeshRenderer with the most blendshapes (mesh_face_hom has 19)
             int bestScore = -1;
             foreach (var smr in CharacterRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true))
             {
@@ -887,6 +1070,8 @@ namespace AgaViewer.Viewer
             AliceAvatar = null;
             Animator = null;
             FaceRenderer = null;
+            HomeFaceObject = null;
+            _btlFaceObjects.Clear();
             CurrentBody = CurrentFace = CurrentHair = CurrentTopGear = CurrentBottomGear = CurrentShotWeapon = CurrentMeleeWeapon = CurrentAccessory = null;
         }
     }

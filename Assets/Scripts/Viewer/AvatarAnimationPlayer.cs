@@ -43,6 +43,22 @@ namespace AgaViewer.Viewer
         private readonly Dictionary<string, AnimationClip> _clipCache = new Dictionary<string, AnimationClip>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<int, float> _blendShapeOverrides = new Dictionary<int, float>();
         private SkinnedMeshRenderer _faceRenderer;
+        private GameObject _homeFaceObject;
+        private IReadOnlyList<GameObject> _btlFaceObjects;
+        private GameObject _btlFace02;
+        private GameObject _btlFace03;
+        private bool _usingNativeLowPolyBattleFace;
+
+        // Cached BlendShape indices on mesh_face_hom for O(1) per-frame auto expression animation
+        private int _bsBrowJoy = -1, _bsBrowSad = -1, _bsBrowAngry = -1, _bsBrowHuh = -1;
+        private int _bsEyesPati = -1, _bsEyesJoy = -1, _bsEyesSurprised = -1, _bsEyesHuh = -1, _bsEyesWobbly = -1;
+        private int _bsMouthSmile = -1, _bsMouthJoy = -1, _bsMouthSad = -1, _bsMouthSurprised = -1, _bsMouthPaku1 = -1, _bsMouthPaku2 = -1;
+        private float[] _autoWeights;
+        private float[] _autoTargets;
+        private float _blinkTimer;
+        private float _nextBlinkInterval = 3.2f;
+
+        public string ActiveAutoExpressionLabel { get; private set; } = "Neutral";
 
         public AnimationClip PrimaryClip { get; private set; }
         public AnimationClip LoopClip { get; private set; }
@@ -51,6 +67,9 @@ namespace AgaViewer.Viewer
 
         public AnimationClip CurrentClip => _inSecondaryLoop && LoopClip != null ? LoopClip : PrimaryClip;
         public string CurrentClipName => PrimaryClip != null ? PrimaryClip.name : "(None)";
+        public bool IsInSecondaryLoop => _inSecondaryLoop;
+        public ClipLabelInfo PrimaryClipInfo { get; private set; }
+        public ClipLabelInfo ActiveClipInfo => _inSecondaryLoop && LoopClip != null ? AnimationLabeler.Describe(LoopClip.name) : PrimaryClipInfo;
 
         public string ActiveStageLabel
         {
@@ -70,6 +89,7 @@ namespace AgaViewer.Viewer
         public bool Loop { get; set; } = true;
         public bool AutoChainEntryToLoop { get; set; } = true;
         public bool SyncGearTracks { get; set; } = true;
+        public bool AutoPairedFaceExpression { get; set; } = true;
         public float PlaybackSpeed { get; set; } = 1.0f;
 
         public float Duration
@@ -101,10 +121,58 @@ namespace AgaViewer.Viewer
             }
         }
 
-        public void BindFaceRenderer(SkinnedMeshRenderer face)
+        public void BindFaceRenderer(SkinnedMeshRenderer face, GameObject homeFace = null, IReadOnlyList<GameObject> btlFaces = null)
         {
             _faceRenderer = face;
+            _homeFaceObject = homeFace != null ? homeFace : (face != null ? face.gameObject : null);
+            _btlFaceObjects = btlFaces;
+            _btlFace02 = null;
+            _btlFace03 = null;
+            if (btlFaces != null)
+            {
+                for (int i = 0; i < btlFaces.Count; i++)
+                {
+                    if (btlFaces[i] == null) continue;
+                    string n = btlFaces[i].name.ToLowerInvariant();
+                    if (n.StartsWith("mesh_face_02")) _btlFace02 = btlFaces[i];
+                    else if (n.StartsWith("mesh_face_03")) _btlFace03 = btlFaces[i];
+                }
+            }
+            CacheBlendShapeIndices();
             _blendShapeOverrides.Clear();
+        }
+
+        private void CacheBlendShapeIndices()
+        {
+            _bsBrowJoy = _bsBrowSad = _bsBrowAngry = _bsBrowHuh = -1;
+            _bsEyesPati = _bsEyesJoy = _bsEyesSurprised = _bsEyesHuh = _bsEyesWobbly = -1;
+            _bsMouthSmile = _bsMouthJoy = _bsMouthSad = _bsMouthSurprised = _bsMouthPaku1 = _bsMouthPaku2 = -1;
+            _autoWeights = null;
+            _autoTargets = null;
+
+            if (_faceRenderer == null || _faceRenderer.sharedMesh == null) return;
+            var mesh = _faceRenderer.sharedMesh;
+            int cnt = mesh.blendShapeCount;
+            if (cnt <= 0) return;
+
+            _autoWeights = new float[cnt];
+            _autoTargets = new float[cnt];
+
+            _bsBrowJoy = mesh.GetBlendShapeIndex("brow_joy");
+            _bsBrowSad = mesh.GetBlendShapeIndex("brow_sad");
+            _bsBrowAngry = mesh.GetBlendShapeIndex("brow_angry");
+            _bsBrowHuh = mesh.GetBlendShapeIndex("brow_huh");
+            _bsEyesPati = mesh.GetBlendShapeIndex("eyes_pati");
+            _bsEyesJoy = mesh.GetBlendShapeIndex("eyes_joy");
+            _bsEyesSurprised = mesh.GetBlendShapeIndex("eyes_surprised");
+            _bsEyesHuh = mesh.GetBlendShapeIndex("eyes_huh");
+            _bsEyesWobbly = mesh.GetBlendShapeIndex("eyes_wobbly");
+            _bsMouthSmile = mesh.GetBlendShapeIndex("mouth_smile");
+            _bsMouthJoy = mesh.GetBlendShapeIndex("mouth_joy");
+            _bsMouthSad = mesh.GetBlendShapeIndex("mouth_sad");
+            _bsMouthSurprised = mesh.GetBlendShapeIndex("mouth_surprised");
+            _bsMouthPaku1 = mesh.GetBlendShapeIndex("mouth_paku1");
+            _bsMouthPaku2 = mesh.GetBlendShapeIndex("mouth_paku2");
         }
 
         public void SetBlendShapeOverride(int index, float weight)
@@ -147,15 +215,24 @@ namespace AgaViewer.Viewer
                 yield break;
             }
 
-            bool needsHumanoid = primary.isHumanMotion || AnimationLabeler.Describe(primary.name).IsHomeHumanoid;
+            if (primary.empty)
+            {
+                onStatus?.Invoke($"Empty placeholder clip in game files (0 curves): {primary.name}");
+                yield break;
+            }
 
-            // 1. For Home Entry clips (anim_nXX / anim_pXX), auto-load paired seamless Loop clip (anim_oXX / anim_qXX)
+            // Use Unity's exact native motion type (covers all 17,995 clips accurately, including non-humanoid _hom stubs)
+            bool needsHumanoid = primary.isHumanMotion;
+
+            // 1. Auto-load paired seamless Loop clip for Home Entry (nXX->oXX, pXX->qXX) AND Battle Win Entry (b27->b32, b28->b33, b29->b34)
             AnimationClip pairedLoop = null;
-            if (needsHumanoid && AutoChainEntryToLoop && catalog != null)
+            if (AutoChainEntryToLoop && catalog != null)
             {
                 if (catalog.TryFindPairedLoopClip(clipAssetPath, out string loopBundle, out string loopPath))
                 {
                     yield return LoadClipCachedAsync(bundles, loopBundle, loopPath, c => pairedLoop = c, null);
+                    if (pairedLoop != null && pairedLoop.empty)
+                        pairedLoop = null;
                 }
             }
 
@@ -166,16 +243,55 @@ namespace AgaViewer.Viewer
             {
                 catalog.FindCompanionGearClips(clipAssetPath, out string armBundle, out string armPath, out string legBundle, out string legPath);
                 if (!string.IsNullOrEmpty(armPath))
+                {
                     yield return LoadClipCachedAsync(bundles, armBundle, armPath, c => armClip = c, null);
+                    if (armClip != null && armClip.empty) armClip = null;
+                }
                 if (!string.IsNullOrEmpty(legPath))
+                {
                     yield return LoadClipCachedAsync(bundles, legBundle, legPath, c => legClip = c, null);
+                    if (legClip != null && legClip.empty) legClip = null;
+                }
             }
 
-            // 3. Auto-switch mesh to Battle Mode for Battle _chr_ clips so _btl skirt/sleeves animate properly
+            // 3. Auto-switch DisplayMode cleanly:
+            //    - Battle/Generic clips switch Home -> Battle so _btl skirt/sleeves/gear animate properly
+            //    - Home Humanoid clips switch Battle -> Home when no Top/Bottom Gear is equipped
             if (!needsHumanoid && assembler.DisplayMode == AvatarDisplayMode.Home)
             {
                 assembler.SetDisplayMode(AvatarDisplayMode.Battle);
             }
+            else if (needsHumanoid && assembler.DisplayMode == AvatarDisplayMode.Battle &&
+                     assembler.CurrentTopGear == null && assembler.CurrentBottomGear == null)
+            {
+                assembler.SetDisplayMode(AvatarDisplayMode.Home);
+            }
+
+            // 3b. Auto-pair facial expression rig with the animation clip:
+            //     - Home Humanoid clips (_hom) drive 19 BlendShapes directly on mesh_face_hom
+            //     - Battle / Hangar / Intro / Win / Skill clips (_chr_) drive smooth matched 19-BlendShape expressions
+            //       on mesh_face_hom synced to the clip's live f01/f02/f03 m_IsActive signals + clip action mood!
+            if (AutoPairedFaceExpression)
+            {
+                ClearBlendShapeOverrides();
+                bool useHomRig = needsHumanoid || assembler.UseBlendShapeFaceInBattle;
+                assembler.SetFaceRigMode(useHomeBlendShapeFace: useHomRig);
+                BindFaceRenderer(assembler.FaceRenderer, assembler.HomeFaceObject, assembler.BattleFaceObjects);
+                _usingNativeLowPolyBattleFace = !needsHumanoid && !useHomRig && _btlFaceObjects != null && _btlFaceObjects.Count > 0;
+                _blinkTimer = 0f;
+            }
+            else
+            {
+                _usingNativeLowPolyBattleFace = !needsHumanoid && !assembler.UseBlendShapeFaceInBattle && _btlFaceObjects != null && _btlFaceObjects.Count > 0;
+            }
+
+            // 3c. Auto-toggle overlapping Shot vs Melee weapon visibility when both are equipped simultaneously
+            ClipLabelInfo primaryInfo = AnimationLabeler.Describe(primary.name);
+            string pCode = primaryInfo.Code ?? string.Empty;
+            bool isShotAnim = pCode.StartsWith("a") || pCode.StartsWith("y") ||
+                              (pCode.StartsWith("b") && !primaryInfo.IsBattleIntro && !primaryInfo.IsBattleWin);
+            bool isMeleeAnim = pCode.StartsWith("c") || pCode.StartsWith("d") || pCode.StartsWith("x");
+            assembler.SyncWeaponVisibilityForClip(isShotAnim, isMeleeAnim);
 
             // 4. Switch Animator rig (Humanoid for Home clips, dynamic Generic Avatar for Battle clips) & Rebind
             assembler.EnsureAvatarRig(needsHumanoid);
@@ -238,6 +354,7 @@ namespace AgaViewer.Viewer
                 return;
 
             PrimaryClip = primary;
+            PrimaryClipInfo = AnimationLabeler.Describe(primary.name);
             LoopClip = pairedLoop;
             ArmClip = armClip;
             LegClip = legClip;
@@ -249,11 +366,14 @@ namespace AgaViewer.Viewer
             _inSecondaryLoop = false;
             _blendElapsed = 0f;
 
-            // Yield MechaBoneSync to _arm_/_leg_ clips when they are actively driving gear bones
+            // Yield MechaBoneSync to _arm_/_leg_ clips both on companion layers AND standalone gear skill clips
             if (_mechaSync != null)
             {
-                _mechaSync.YieldToArmClip = _hasArmLayer;
-                _mechaSync.YieldToLegClip = _hasLegLayer;
+                string pLower = primary.name.ToLowerInvariant();
+                bool primaryIsArm = pLower.Contains("_arm_") || pLower.EndsWith("_arm");
+                bool primaryIsLeg = pLower.Contains("_leg_") || pLower.EndsWith("_leg");
+                _mechaSync.YieldToArmClip = _hasArmLayer || primaryIsArm;
+                _mechaSync.YieldToLegClip = _hasLegLayer || primaryIsLeg;
             }
 
             _graph = PlayableGraph.Create("AgaViewerAnimGraph");
@@ -360,6 +480,8 @@ namespace AgaViewer.Viewer
             _hasLegLayer = false;
             _isBlendingToSecondary = false;
             _inSecondaryLoop = false;
+            _usingNativeLowPolyBattleFace = false;
+            ActiveAutoExpressionLabel = "Neutral";
             PrimaryClip = null;
             LoopClip = null;
             ArmClip = null;
@@ -481,15 +603,240 @@ namespace AgaViewer.Viewer
 
         private void LateUpdate()
         {
-            if (_faceRenderer != null && _faceRenderer.sharedMesh != null && _blendShapeOverrides.Count > 0)
+            if (_blendShapeOverrides.Count > 0)
             {
-                int count = _faceRenderer.sharedMesh.blendShapeCount;
-                foreach (var kv in _blendShapeOverrides)
+                // Manual Face tab preset/slider overrides take priority
+                if (_homeFaceObject != null && !_homeFaceObject.activeSelf)
+                    _homeFaceObject.SetActive(true);
+                if (_btlFaceObjects != null)
                 {
-                    if (kv.Key >= 0 && kv.Key < count)
-                        _faceRenderer.SetBlendShapeWeight(kv.Key, kv.Value);
+                    for (int i = 0; i < _btlFaceObjects.Count; i++)
+                    {
+                        if (_btlFaceObjects[i] != null && _btlFaceObjects[i].activeSelf)
+                            _btlFaceObjects[i].SetActive(false);
+                    }
+                }
+
+                if (_faceRenderer != null && _faceRenderer.sharedMesh != null)
+                {
+                    int count = _faceRenderer.sharedMesh.blendShapeCount;
+                    foreach (var kv in _blendShapeOverrides)
+                    {
+                        if (kv.Key >= 0 && kv.Key < count)
+                            _faceRenderer.SetBlendShapeWeight(kv.Key, kv.Value);
+                    }
+                }
+                ActiveAutoExpressionLabel = "Manual Override";
+                return;
+            }
+
+            if (!_graphValid || PrimaryClip == null)
+                return;
+
+            if (PrimaryClip.isHumanMotion)
+            {
+                // Home Humanoid clips natively animate all 19 BlendShapes directly via PlayableGraph
+                ActiveAutoExpressionLabel = "Native Home BlendShapes";
+                return;
+            }
+
+            if (_usingNativeLowPolyBattleFace && _btlFaceObjects != null && _btlFaceObjects.Count > 0)
+            {
+                // Raw low-poly native _btl face swap mode (optional)
+                if (_homeFaceObject != null && _homeFaceObject.activeSelf)
+                    _homeFaceObject.SetActive(false);
+
+                bool anyActive = false;
+                for (int i = 0; i < _btlFaceObjects.Count; i++)
+                {
+                    if (_btlFaceObjects[i] != null && _btlFaceObjects[i].activeSelf)
+                    {
+                        anyActive = true;
+                        break;
+                    }
+                }
+                if (!anyActive && _btlFaceObjects[0] != null)
+                    _btlFaceObjects[0].SetActive(true);
+                ActiveAutoExpressionLabel = "Native Battle Swap Mesh";
+                return;
+            }
+
+            if (AutoPairedFaceExpression && _faceRenderer != null && _autoWeights != null && _autoTargets != null)
+            {
+                UpdateAutoBattleBlendShapeExpression();
+            }
+        }
+
+        private void UpdateAutoBattleBlendShapeExpression()
+        {
+            Array.Clear(_autoTargets, 0, _autoTargets.Length);
+
+            ClipLabelInfo info = ActiveClipInfo;
+            string code = info.Code ?? string.Empty;
+            float normT = Duration > 0.08f ? Mathf.Clamp01(CurrentTime / Duration) : 0.5f;
+
+            // Live frame-by-frame expression signals baked into Battle clips (mesh_face_02_btl / mesh_face_03_btl m_IsActive)
+            bool f02Active = _btlFace02 != null && _btlFace02.activeSelf;
+            bool f03Active = _btlFace03 != null && _btlFace03.activeSelf;
+
+            bool allowBlink = false;
+
+            if (info.IsBattleWin || code == "b31" || code == "b32" || code == "b33" || code == "b34" || code == "u02")
+            {
+                // Battle Win & Victory Result Loops: joyful victory smile (extra bright when f03 smile track triggers!)
+                if (f03Active || code == "b31")
+                {
+                    SetAutoTarget(_bsBrowJoy, 70f);
+                    SetAutoTarget(_bsEyesJoy, 85f);
+                    SetAutoTarget(_bsMouthJoy, 80f);
+                    ActiveAutoExpressionLabel = "Victory Joy (Synced)";
+                }
+                else if (f02Active && (code == "b28" || code == "b29" || code == "b30"))
+                {
+                    SetAutoTarget(_bsBrowJoy, 45f);
+                    SetAutoTarget(_bsMouthSmile, 75f);
+                    allowBlink = true;
+                    ActiveAutoExpressionLabel = "Victory Smile (Wing)";
+                }
+                else
+                {
+                    SetAutoTarget(_bsBrowJoy, 55f);
+                    SetAutoTarget(_bsEyesJoy, 30f);
+                    SetAutoTarget(_bsMouthSmile, 85f);
+                    allowBlink = true;
+                    ActiveAutoExpressionLabel = "Victory Smile";
                 }
             }
+            else if (info.IsBattleIntro || code == "u01" || code == "u101")
+            {
+                // Battle Intro (Stage Start): confident determined launch look
+                SetAutoTarget(_bsBrowAngry, f02Active ? 60f : 40f);
+                SetAutoTarget(_bsMouthSmile, f02Active ? 20f : 35f);
+                allowBlink = !f02Active;
+                ActiveAutoExpressionLabel = "Battle Intro (Determined)";
+            }
+            else if (code == "b19" || code == "b22" || code == "b35")
+            {
+                // Stagger / Hit / Knockback: wince expression
+                SetAutoTarget(_bsBrowSad, 90f);
+                SetAutoTarget(_bsEyesPati, 80f);
+                SetAutoTarget(_bsMouthSad, 70f);
+                SetAutoTarget(_bsMouthPaku1, 30f);
+                ActiveAutoExpressionLabel = "Hit / Wince";
+            }
+            else if (code.StartsWith("d") || code.StartsWith("x"))
+            {
+                // Melee Combo Slashes & SP Melee: intense battle shout peaking mid-swing!
+                float peak = Mathf.Sin(normT * Mathf.PI);
+                SetAutoTarget(_bsBrowAngry, 90f);
+                SetAutoTarget(_bsEyesSurprised, 20f * peak);
+                SetAutoTarget(_bsMouthPaku2, 85f * peak);
+                SetAutoTarget(_bsMouthSad, 35f * (1f - peak));
+                ActiveAutoExpressionLabel = "Melee Battle Shout";
+            }
+            else if (code == "b11" || code == "b12" || code.StartsWith("y"))
+            {
+                // Charge Shot / SP Shot: intense focus + firing shout
+                float peak = Mathf.Sin(normT * Mathf.PI);
+                SetAutoTarget(_bsBrowAngry, 85f);
+                SetAutoTarget(_bsMouthPaku2, 70f * peak);
+                SetAutoTarget(_bsMouthPaku1, 25f);
+                ActiveAutoExpressionLabel = "Charge Shot Shout";
+            }
+            else if (code.StartsWith("e") || code.StartsWith("s") || code.StartsWith("r") || code.StartsWith("v") || code.StartsWith("w"))
+            {
+                // SP / Active Skills: honor live f02/f03 keyframes with dramatic skill shout!
+                if (f03Active)
+                {
+                    SetAutoTarget(_bsBrowAngry, 95f);
+                    SetAutoTarget(_bsEyesSurprised, 35f);
+                    SetAutoTarget(_bsMouthPaku2, 95f);
+                    ActiveAutoExpressionLabel = "SP Skill Climax (Synced)";
+                }
+                else if (f02Active)
+                {
+                    SetAutoTarget(_bsBrowAngry, 85f);
+                    SetAutoTarget(_bsEyesPati, 75f);
+                    SetAutoTarget(_bsMouthSad, 40f);
+                    ActiveAutoExpressionLabel = "SP Skill Focus (Synced)";
+                }
+                else
+                {
+                    float peak = Mathf.Sin(normT * Mathf.PI);
+                    SetAutoTarget(_bsBrowAngry, 80f);
+                    SetAutoTarget(_bsMouthPaku1, 55f * peak);
+                    SetAutoTarget(_bsMouthSad, 25f);
+                    ActiveAutoExpressionLabel = "Skill / SP Focus";
+                }
+            }
+            else if (info.Category == AnimCategory.BattleAttack || code.StartsWith("b0"))
+            {
+                // Shot Fire Bursts / Rapid Fire: focused combat expression
+                SetAutoTarget(_bsBrowAngry, 70f);
+                SetAutoTarget(_bsMouthPaku1, 35f);
+                SetAutoTarget(_bsMouthSad, 20f);
+                ActiveAutoExpressionLabel = "Shot Fire Focus";
+            }
+            else if (info.Category == AnimCategory.Hangar || code == "b37")
+            {
+                // Hangar Casual / Gear & Area Standby: friendly calm smile + natural blink
+                SetAutoTarget(_bsBrowJoy, 30f);
+                SetAutoTarget(_bsMouthSmile, 65f);
+                allowBlink = true;
+                ActiveAutoExpressionLabel = "Hangar Smile";
+            }
+            else
+            {
+                // Battle Flight / Boost / Melee Stance / Guard / Hover Idle
+                if (f02Active)
+                {
+                    SetAutoTarget(_bsBrowAngry, 80f);
+                    SetAutoTarget(_bsMouthSad, 40f);
+                    ActiveAutoExpressionLabel = "Combat Ready (Synced)";
+                }
+                else
+                {
+                    SetAutoTarget(_bsBrowAngry, 50f);
+                    SetAutoTarget(_bsMouthSad, 15f);
+                    allowBlink = true;
+                    ActiveAutoExpressionLabel = "Battle Focus";
+                }
+            }
+
+            // Add subtle natural eye blink on calm / idle / victory / stance poses
+            if (allowBlink && _bsEyesPati >= 0 && _autoTargets[_bsEyesJoy] < 40f)
+            {
+                _blinkTimer += Time.deltaTime;
+                if (_blinkTimer >= _nextBlinkInterval)
+                {
+                    float bt = _blinkTimer - _nextBlinkInterval;
+                    const float blinkDur = 0.16f;
+                    if (bt < blinkDur)
+                    {
+                        float blinkWeight = Mathf.Sin((bt / blinkDur) * Mathf.PI) * 100f;
+                        _autoTargets[_bsEyesPati] = Mathf.Max(_autoTargets[_bsEyesPati], blinkWeight);
+                    }
+                    else
+                    {
+                        _blinkTimer = 0f;
+                        _nextBlinkInterval = 2.6f + ((Time.frameCount * 37) % 20) * 0.12f;
+                    }
+                }
+            }
+
+            float step = Mathf.Max(20f, Time.deltaTime * 750f);
+            int count = Mathf.Min(_autoWeights.Length, _faceRenderer.sharedMesh.blendShapeCount);
+            for (int i = 0; i < count; i++)
+            {
+                _autoWeights[i] = Mathf.MoveTowards(_autoWeights[i], _autoTargets[i], step);
+                _faceRenderer.SetBlendShapeWeight(i, _autoWeights[i]);
+            }
+        }
+
+        private void SetAutoTarget(int index, float weight)
+        {
+            if (index >= 0 && _autoTargets != null && index < _autoTargets.Length)
+                _autoTargets[index] = Mathf.Clamp(weight, 0f, 100f);
         }
 
         private void OnDestroy()

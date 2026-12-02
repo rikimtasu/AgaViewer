@@ -71,7 +71,11 @@ namespace AgaViewer.Core
 
         public static string DecryptToJson(string filePath)
         {
-            byte[] encrypted = File.ReadAllBytes(filePath);
+            return DecryptToJson(File.ReadAllBytes(filePath));
+        }
+
+        public static string DecryptToJson(byte[] encrypted)
+        {
             byte[] gzBytes;
 
             using (var aes = Aes.Create())
@@ -99,13 +103,21 @@ namespace AgaViewer.Core
 
         public static List<ManifestEntry> ParseCachedEntries(string manifestPath, string assetDir)
         {
-            string json = DecryptToJson(manifestPath);
             var localFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string f in Directory.GetFiles(assetDir))
             {
                 localFiles.Add(Path.GetFileName(f));
             }
+            return ParseCachedEntriesFromJson(DecryptToJson(manifestPath), localFiles);
+        }
 
+        public static List<ManifestEntry> ParseCachedEntriesFromBytes(byte[] encryptedManifest, HashSet<string> localFiles)
+        {
+            return ParseCachedEntriesFromJson(DecryptToJson(encryptedManifest), localFiles);
+        }
+
+        public static List<ManifestEntry> ParseCachedEntriesFromJson(string json, HashSet<string> localFiles)
+        {
             var results = new List<ManifestEntry>(4096);
             Match m = EntryRegex.Match(json);
             while (m.Success)

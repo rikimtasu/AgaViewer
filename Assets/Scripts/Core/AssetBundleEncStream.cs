@@ -30,7 +30,7 @@ namespace AgaViewer.Core
         private bool _disposed;
 
         public AssetBundleEncStream(string filePath, bool? forceEncrypted = null)
-            : this(new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), forceEncrypted)
+            : this(new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536), forceEncrypted)
         {
         }
 

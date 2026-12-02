@@ -17,16 +17,29 @@ namespace AgaViewer.Core
         public const string SharedAvatarBundleFileName = "19765eb2d796b0e1c7abdd7e20217590.unity3d";
         public const string MasterTableBundleFileName = "8d486d399eabc125aecef8eef47f3161.unity3d";
 
+        private const int MaxNonPersistentBundles = 64;
+
         private sealed class LoadedBundle
         {
             public AssetBundle Bundle;
+            public AssetBundleEncStream Stream;
+            public bool Persistent;
+            public long LastUsedTick;
+        }
+
+        private sealed class PendingBundle
+        {
+            public AssetBundleCreateRequest Request;
             public AssetBundleEncStream Stream;
             public bool Persistent;
         }
 
         private readonly string _assetDir;
         private readonly Dictionary<string, LoadedBundle> _loaded = new Dictionary<string, LoadedBundle>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, PendingBundle> _inFlight = new Dictionary<string, PendingBundle>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Shader> _shaders = new Dictionary<string, Shader>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Shader> _resolvedShaderCache = new Dictionary<string, Shader>(StringComparer.OrdinalIgnoreCase);
+        private long _lruClock;
 
         public string AssetDir => _assetDir;
         public IReadOnlyDictionary<string, Shader> Shaders => _shaders;
@@ -55,32 +68,33 @@ namespace AgaViewer.Core
         /// </summary>
         public IEnumerator LoadShadersAsync(Action<string> onStatus = null)
         {
-            if (!Exists(ShaderBundleFileName))
+            if (Exists(ShaderBundleFileName))
             {
-                Debug.LogWarning($"[AgaViewer] Shader bundle not found: {ShaderBundleFileName}");
-                yield break;
-            }
+                onStatus?.Invoke("Loading compiled game shaders...");
+                AssetBundle bundle = null;
+                yield return LoadBundleAsync(ShaderBundleFileName, persistent: true, b => bundle = b);
 
-            onStatus?.Invoke("Loading compiled game shaders...");
-            AssetBundle bundle = null;
-            yield return LoadBundleAsync(ShaderBundleFileName, persistent: true, b => bundle = b);
-
-            if (bundle == null)
-                yield break;
-
-            var req = bundle.LoadAllAssetsAsync<Shader>();
-            yield return req;
-
-            _shaders.Clear();
-            foreach (UnityEngine.Object obj in req.allAssets)
-            {
-                if (obj is Shader sh && !string.IsNullOrEmpty(sh.name))
+                if (bundle != null)
                 {
-                    _shaders[sh.name] = sh;
+                    var req = bundle.LoadAllAssetsAsync<Shader>();
+                    yield return req;
+
+                    _shaders.Clear();
+                    foreach (UnityEngine.Object obj in req.allAssets)
+                    {
+                        if (obj is Shader sh && !string.IsNullOrEmpty(sh.name))
+                        {
+                            _shaders[sh.name] = sh;
+                        }
+                    }
+
+                    Debug.Log($"[AgaViewer] Loaded {_shaders.Count} native game shaders.");
                 }
             }
-
-            Debug.Log($"[AgaViewer] Loaded {_shaders.Count} native game shaders.");
+            else
+            {
+                Debug.LogWarning($"[AgaViewer] Shader bundle not found: {ShaderBundleFileName}");
+            }
 
             // Also preload the shared Humanoid Avatar (19/25 mapped human bones) required for Home animations!
             // NOTE: humanoidAvatarAvatar is NOT a top-level m_Container asset — it is referenced by
@@ -133,29 +147,38 @@ namespace AgaViewer.Core
 
         public Shader FindShader(string shaderName)
         {
+            string cacheKey = shaderName ?? string.Empty;
+            if (_resolvedShaderCache.TryGetValue(cacheKey, out Shader cached) && cached != null)
+                return cached;
+
             // AGA's bundled shaders (710d3024...) are compiled ONLY for OpenGLCore (#version 150, no DXBC).
             // Use the raw compiled game shader when Unity runs on OpenGLCore; otherwise use our HLSL ports
             // in Assets/Shaders/ which work natively on DX11, DX12, OpenGLCore, and Vulkan.
             bool isOpenGLCore = SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.OpenGLCore;
 
+            Shader resolved = null;
             if (isOpenGLCore && !string.IsNullOrEmpty(shaderName) &&
                 _shaders.TryGetValue(shaderName, out Shader nativeSh) && nativeSh != null && nativeSh.isSupported)
             {
-                return nativeSh;
+                resolved = nativeSh;
             }
 
-            Shader mapped = FindCompatShader(shaderName);
-            if (mapped != null)
-                return mapped;
+            if (resolved == null)
+                resolved = FindCompatShader(shaderName);
 
-            if (!string.IsNullOrEmpty(shaderName))
+            if (resolved == null && !string.IsNullOrEmpty(shaderName))
             {
                 Shader builtIn = Shader.Find(shaderName);
                 if (builtIn != null && builtIn.isSupported)
-                    return builtIn;
+                    resolved = builtIn;
             }
 
-            return Shader.Find("AgaViewer/Alice_Toon_Line_01_Home") ?? Shader.Find("Standard");
+            if (resolved == null)
+                resolved = Shader.Find("AgaViewer/Alice_Toon_Line_01_Home") ?? Shader.Find("Standard");
+
+            if (resolved != null)
+                _resolvedShaderCache[cacheKey] = resolved;
+            return resolved;
         }
 
         public static Shader FindCompatShader(string shaderName)
@@ -169,11 +192,14 @@ namespace AgaViewer.Core
             if (shaderName.IndexOf("SimpleGlasses", StringComparison.OrdinalIgnoreCase) >= 0)
                 return Shader.Find("AgaViewer/SimpleGlasses");
 
+            if (shaderName.IndexOf("FX_Standard", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                shaderName.IndexOf("eff_", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                shaderName.IndexOf("Particle", StringComparison.OrdinalIgnoreCase) >= 0)
+                return Shader.Find("AgaViewer/Alice_FX_Standard") ?? Shader.Find("AgaViewer/Alice_Map_Transparent");
+
             if (shaderName.IndexOf("Map_Transparent", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 shaderName.IndexOf("SpaceBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                shaderName.IndexOf("FX_Standard", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                shaderName.IndexOf("Projector", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                shaderName.IndexOf("eff_", StringComparison.OrdinalIgnoreCase) >= 0)
+                shaderName.IndexOf("Projector", StringComparison.OrdinalIgnoreCase) >= 0)
                 return Shader.Find("AgaViewer/Alice_Map_Transparent");
 
             if (shaderName.IndexOf("Alice_Map", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -194,6 +220,48 @@ namespace AgaViewer.Core
             return null;
         }
 
+        /// <summary>
+        /// Kicks off an async AssetBundle load immediately (non-blocking) so multiple bundles
+        /// (e.g. Body + Face + Hair) can stream & decompress concurrently on Unity's worker threads.
+        /// </summary>
+        public void PrefetchBundle(string fileName, bool persistent = false)
+        {
+            if (string.IsNullOrEmpty(fileName)) return;
+            if (_loaded.TryGetValue(fileName, out LoadedBundle existing) && existing.Bundle != null)
+            {
+                existing.LastUsedTick = ++_lruClock;
+                if (persistent) existing.Persistent = true;
+                return;
+            }
+            if (_inFlight.TryGetValue(fileName, out PendingBundle pend))
+            {
+                if (persistent) pend.Persistent = true;
+                return;
+            }
+
+            string fullPath = GetFullPath(fileName);
+            if (!File.Exists(fullPath))
+                return;
+
+            AssetBundleEncStream stream = null;
+            try
+            {
+                stream = new AssetBundleEncStream(fullPath);
+                var req = AssetBundle.LoadFromStreamAsync(stream);
+                _inFlight[fileName] = new PendingBundle
+                {
+                    Request = req,
+                    Stream = stream,
+                    Persistent = persistent
+                };
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[AgaViewer] Failed opening bundle {fileName}: {ex.Message}");
+                stream?.Dispose();
+            }
+        }
+
         public IEnumerator LoadBundleAsync(string fileName, bool persistent, Action<AssetBundle> onLoaded)
         {
             if (string.IsNullOrEmpty(fileName))
@@ -204,53 +272,81 @@ namespace AgaViewer.Core
 
             if (_loaded.TryGetValue(fileName, out LoadedBundle existing) && existing.Bundle != null)
             {
+                existing.LastUsedTick = ++_lruClock;
                 if (persistent)
                     existing.Persistent = true;
                 onLoaded?.Invoke(existing.Bundle);
                 yield break;
             }
 
-            string fullPath = GetFullPath(fileName);
-            if (!File.Exists(fullPath))
+            if (!_inFlight.ContainsKey(fileName))
+                PrefetchBundle(fileName, persistent);
+
+            if (!_inFlight.TryGetValue(fileName, out PendingBundle pending))
             {
-                Debug.LogWarning($"[AgaViewer] Bundle missing on disk: {fullPath}");
+                Debug.LogWarning($"[AgaViewer] Bundle missing on disk: {GetFullPath(fileName)}");
                 onLoaded?.Invoke(null);
                 yield break;
             }
 
-            AssetBundleEncStream stream = null;
-            AssetBundleCreateRequest req = null;
-            try
+            if (persistent)
+                pending.Persistent = true;
+
+            yield return pending.Request;
+
+            // Another coroutine waiting on the same bundle may have already finalized it
+            if (_loaded.TryGetValue(fileName, out LoadedBundle finalized) && finalized.Bundle != null)
             {
-                stream = new AssetBundleEncStream(fullPath);
-                req = AssetBundle.LoadFromStreamAsync(stream);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogError($"[AgaViewer] Failed opening bundle {fileName}: {ex.Message}");
-                stream?.Dispose();
-                onLoaded?.Invoke(null);
+                finalized.LastUsedTick = ++_lruClock;
+                onLoaded?.Invoke(finalized.Bundle);
                 yield break;
             }
 
-            yield return req;
+            _inFlight.Remove(fileName);
 
-            if (req.assetBundle == null)
+            if (pending.Request.assetBundle == null)
             {
                 Debug.LogWarning($"[AgaViewer] AssetBundle.LoadFromStreamAsync returned null for {fileName}");
-                stream.Dispose();
+                pending.Stream?.Dispose();
                 onLoaded?.Invoke(null);
                 yield break;
             }
 
             _loaded[fileName] = new LoadedBundle
             {
-                Bundle = req.assetBundle,
-                Stream = stream,
-                Persistent = persistent
+                Bundle = pending.Request.assetBundle,
+                Stream = pending.Stream,
+                Persistent = pending.Persistent,
+                LastUsedTick = ++_lruClock
             };
 
-            onLoaded?.Invoke(req.assetBundle);
+            TrimNonPersistentCache();
+            onLoaded?.Invoke(pending.Request.assetBundle);
+        }
+
+        private void TrimNonPersistentCache()
+        {
+            int nonPersistCount = 0;
+            foreach (var kv in _loaded)
+                if (!kv.Value.Persistent) nonPersistCount++;
+
+            while (nonPersistCount > MaxNonPersistentBundles)
+            {
+                string oldestKey = null;
+                long oldestTick = long.MaxValue;
+                foreach (var kv in _loaded)
+                {
+                    if (!kv.Value.Persistent && kv.Value.LastUsedTick < oldestTick)
+                    {
+                        oldestTick = kv.Value.LastUsedTick;
+                        oldestKey = kv.Key;
+                    }
+                }
+                if (oldestKey == null) break;
+                // Unload(false) keeps instantiated meshes/textures alive while freeing stream handles & bundle headers
+                UnloadBundle(oldestKey, unloadAllLoadedObjects: false);
+                nonPersistCount--;
+            }
         }
 
         /// <summary>
@@ -313,7 +409,13 @@ namespace AgaViewer.Core
             {
                 UnloadBundle(key, true);
             }
+            foreach (var pending in _inFlight.Values)
+            {
+                pending.Stream?.Dispose();
+            }
+            _inFlight.Clear();
             _shaders.Clear();
+            _resolvedShaderCache.Clear();
         }
     }
 }

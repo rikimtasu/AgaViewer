@@ -136,6 +136,51 @@ namespace AgaViewer.Core
             return cells[cIdx].ToString();
         }
 
+        public int GetColumnIndex(string colName)
+        {
+            if (string.IsNullOrEmpty(colName)) return -1;
+            uint ch = ComputeCrc32(colName);
+            int cIdx = Array.BinarySearch(_colHashes, ch);
+            return cIdx >= 0 ? cIdx : -1;
+        }
+
+        public object[] GetRowCells(string rowKey)
+        {
+            if (string.IsNullOrEmpty(rowKey)) return null;
+            return GetRowCellsByHash(ComputeCrc32(rowKey));
+        }
+
+        public object[] GetRowCellsByHash(uint rh)
+        {
+            int rIdx = Array.BinarySearch(_rowHashes, rh);
+            if (rIdx < 0 || rIdx >= _rowPayloads.Length)
+                return null;
+            return DecodeRow(rIdx);
+        }
+
+        public static string ReadCellString(object[] cells, int colIdx, string fallback = "")
+        {
+            if (cells == null || colIdx < 0 || colIdx >= cells.Length || cells[colIdx] == null)
+                return fallback;
+            return cells[colIdx].ToString();
+        }
+
+        public static int ReadCellInt(object[] cells, int colIdx, int fallback = 0)
+        {
+            if (cells == null || colIdx < 0 || colIdx >= cells.Length || cells[colIdx] == null)
+                return fallback;
+            try { return Convert.ToInt32(cells[colIdx]); }
+            catch { return fallback; }
+        }
+
+        public static uint ReadCellUInt(object[] cells, int colIdx, uint fallback = 0u)
+        {
+            if (cells == null || colIdx < 0 || colIdx >= cells.Length || cells[colIdx] == null)
+                return fallback;
+            try { return Convert.ToUInt32(cells[colIdx]); }
+            catch { return fallback; }
+        }
+
         private object[] DecodeRow(int rowIndex)
         {
             byte[] payload = _rowPayloads[rowIndex];

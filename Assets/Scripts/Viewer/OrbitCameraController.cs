@@ -31,6 +31,22 @@ namespace AgaViewer.Viewer
         /// </summary>
         public System.Func<Vector2, bool> IsPointerOverUI;
 
+        /// <summary>
+        /// Set by DemoCameraDirector while a Battle Intro / Battle Win / Cutscene camera is driving the camera.
+        /// User mouse drag/scroll automatically releases ExternalControl back to manual orbit.
+        /// </summary>
+        public bool ExternalControl;
+
+        /// <summary>
+        /// Set while the user is in Move Actress mode (or holding Shift to reposition) so mouse input moves the actress instead of the camera.
+        /// </summary>
+        public bool InputSuppressed;
+
+        /// <summary>
+        /// True on any frame where the user starts dragging or scrolling outside the UI.
+        /// </summary>
+        public bool UserTookControlThisFrame { get; private set; }
+
         private bool _draggingOrbit;
         private bool _draggingPan;
         private Vector3 _lastMousePos;
@@ -106,14 +122,26 @@ namespace AgaViewer.Viewer
 
         private void LateUpdate()
         {
+            UserTookControlThisFrame = false;
             Vector3 mousePos = Input.mousePosition;
             Vector2 guiPos = new Vector2(mousePos.x, Screen.height - mousePos.y);
             bool overUI = IsPointerOverUI != null && IsPointerOverUI(guiPos);
+
+            if (InputSuppressed)
+            {
+                _draggingOrbit = false;
+                _draggingPan = false;
+                _lastMousePos = mousePos;
+                if (!ExternalControl)
+                    ApplyTransform();
+                return;
+            }
 
             if (Input.GetMouseButtonDown(0) && !overUI)
             {
                 _draggingOrbit = true;
                 _lastMousePos = mousePos;
+                if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
             }
             if (Input.GetMouseButtonUp(0))
                 _draggingOrbit = false;
@@ -122,6 +150,7 @@ namespace AgaViewer.Viewer
             {
                 _draggingPan = true;
                 _lastMousePos = mousePos;
+                if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
             }
             if (Input.GetMouseButtonUp(1) || Input.GetMouseButtonUp(2))
                 _draggingPan = false;
@@ -147,15 +176,17 @@ namespace AgaViewer.Viewer
                 float scroll = Input.mouseScrollDelta.y;
                 if (Mathf.Abs(scroll) > 0.001f)
                 {
+                    if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
                     Distance = Mathf.Clamp(Distance * Mathf.Pow(0.88f, scroll * ZoomSensitivity), MinDistance, MaxDistance);
                 }
 
-                if (Input.GetKeyDown(KeyCode.F)) FocusFullBody();
-                if (Input.GetKeyDown(KeyCode.H)) FocusFace();
-                if (Input.GetKeyDown(KeyCode.R)) FocusFullBody();
+                if (Input.GetKeyDown(KeyCode.F)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFullBody(); }
+                if (Input.GetKeyDown(KeyCode.H)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFace(); }
+                if (Input.GetKeyDown(KeyCode.R)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFullBody(); }
             }
 
-            ApplyTransform();
+            if (!ExternalControl)
+                ApplyTransform();
         }
 
         private void ApplyTransform()

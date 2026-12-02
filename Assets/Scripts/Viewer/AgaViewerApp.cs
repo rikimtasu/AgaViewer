@@ -33,6 +33,7 @@ namespace AgaViewer.Viewer
             public GameObject ControllerHost;
             public AvatarAssembler Assembler;
             public AvatarAnimationPlayer AnimPlayer;
+            public AnimationEffectPlayer EffectPlayer;
             public ActressLookAt LookAt;
             public Vector3 Position;
             public Vector3 DefaultPosition;
@@ -76,6 +77,7 @@ namespace AgaViewer.Viewer
 
             public void DestroySlot()
             {
+                EffectPlayer?.StopEffects();
                 AnimPlayer?.Stop();
                 Assembler?.ClearAll();
                 if (ControllerHost != null)
@@ -99,6 +101,24 @@ namespace AgaViewer.Viewer
             public bool IsSingle;
             public List<CachedClipEntry> Clips = new List<CachedClipEntry>();
             public List<CachedClipEntry> VisibleClips = new List<CachedClipEntry>();
+        }
+
+        private struct VirtualPartRow
+        {
+            public bool IsHeader;
+            public string GroupKey;
+            public string Label;
+            public bool IsExpanded;
+            public IndexedPart Part;
+        }
+
+        private struct VirtualClipRow
+        {
+            public bool IsPackHeader;
+            public int PackIndex;
+            public string HeaderLabel;
+            public bool IsExpanded;
+            public CachedClipEntry Entry;
         }
 
         private struct FaceExpressionPreset
@@ -171,7 +191,10 @@ namespace AgaViewer.Viewer
         private AgaCatalog _catalog;
         private StageBackgroundLoader _stageLoader;
         private OrbitCameraController _orbitCam;
+        private DemoCameraDirector _demoCam;
         private PhotoPostFx _photoFx;
+        private ViewportSupersampler _supersampler;
+        private BgmPlayer _bgmPlayer;
         private Light _mainLight;
         private Camera _mainCamera;
         private GameObject _floorObj;
@@ -190,6 +213,7 @@ namespace AgaViewer.Viewer
         private bool _isReady;
         private bool _isBusy;
         private bool _hidingForScreenshot;
+        private int _screenshotResMode = 1; // 0=1x Window, 1=2x, 2=4x, 3=4K (3840x2160), 4=8K (7680x4320)
 
         // UI state
         private bool _showUI = true;
@@ -197,21 +221,52 @@ namespace AgaViewer.Viewer
         private PartCategory _selectedCategory = PartCategory.Body;
         private string _partSearch = string.Empty;
         private string _clipSearch = string.Empty;
-        private int _clipFilterMode; // 0 = All, 1 = Home, 2 = Hangar, 3 = Battle, 4 = Skills/SP
+        private int _clipFilterMode = 1; // 1 = Home (default), 3 = Battle, 5 = Demos, 4 = Skills, 2 = Hangar, 0 = All
+        private int _clipSubFilter;      // Contextual sub-tab inside the active animation tab
+        private bool _onlyActiveActressClips;
         private bool _hideGearSubClips = true;
         private bool _autoPairFaceHair = true;
+        private bool _autoPlayDefaultHomePose = false;
+        private bool _specialGfxEnabled = true;
+        private float _specialGfxScale = 1.0f;
+        private bool _wideDrawer;
         private int _expandedClipPackIdx = -1;
 
+        // Direct in-viewport Actress Repositioning state
+        private bool _actressMoveMode;
+        private bool _draggingActressPos;
+        private bool _draggingActressYaw;
+        private bool _draggingActressY;
+        private Vector3 _dragPlaneOffset;
+        private Vector3 _dragLastMouse;
+        private Vector3 _dragDownMouse;
+        private bool _dragMovedSignificantly;
+
+        // BGM list search & scroll state
+        private string _bgmSearch = string.Empty;
+        private readonly List<int> _filteredBgmIndices = new List<int>();
+        private bool _bgmListDirty = true;
+        private Vector2 _bgmScroll;
+        private int _bgmVisFirst, _bgmVisLast = -1;
+
         private readonly List<IndexedPart> _filteredParts = new List<IndexedPart>();
+        private readonly List<VirtualPartRow> _virtualPartRows = new List<VirtualPartRow>();
+        private readonly HashSet<string> _expandedActressGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private bool _groupPartsByActress = true;
+        private bool _onlyActiveActressParts;
         private int _totalCategoryParts;
+        private int _visibleActressGroupCount;
         private bool _partsDirty = true;
 
         private readonly List<CachedClipPack> _allClipPacks = new List<CachedClipPack>();
         private readonly List<CachedClipPack> _filteredClipPacks = new List<CachedClipPack>();
+        private readonly List<VirtualClipRow> _virtualClipRows = new List<VirtualClipRow>();
         private bool _clipsDirty = true;
 
         private string _stageSearch = string.Empty;
         private int _stageFilterMode; // 0 = All, 1 = Home, 2 = Hangar, 3 = Battle, 4 = Sky/Other
+        private readonly List<IndexedStage> _filteredStages = new List<IndexedStage>();
+        private bool _stagesDirty = true;
         private Vector2 _stageListScroll;
 
         private Vector2 _partsScroll;
@@ -219,6 +274,9 @@ namespace AgaViewer.Viewer
         private Vector2 _faceScroll;
         private Vector2 _sceneScroll;
         private Vector2 _photoScroll;
+        private int _partsVisFirst, _partsVisLast = -1;
+        private int _clipsVisFirst, _clipsVisLast = -1;
+        private int _stagesVisFirst, _stagesVisLast = -1;
 
         // Lighting & Photo state
         private int _lightPresetIdx;
@@ -253,6 +311,7 @@ namespace AgaViewer.Viewer
 
         private Rect _drawerRect;
         private Rect _timelineRect;
+        private Rect _moveBarRect;
 
         private static readonly PartCategory[] BrowsableCategories =
         {
@@ -294,6 +353,188 @@ namespace AgaViewer.Viewer
         {
             if (Input.GetKeyDown(KeyCode.Tab))
                 _showUI = !_showUI;
+
+            bool typingInField = GUIUtility.keyboardControl != 0;
+            if (!typingInField && Input.GetKeyDown(KeyCode.M))
+                _actressMoveMode = !_actressMoveMode;
+            if (_actressMoveMode && Input.GetKeyDown(KeyCode.Escape))
+                _actressMoveMode = false;
+
+            HandleActressViewportReposition();
+        }
+
+        private void HandleActressViewportReposition()
+        {
+            bool shiftHeld = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+            bool moveActive = _actressMoveMode || shiftHeld;
+
+            if (_orbitCam != null)
+                _orbitCam.InputSuppressed = moveActive || _draggingActressPos || _draggingActressYaw || _draggingActressY;
+
+            if (!moveActive && !_draggingActressPos && !_draggingActressYaw && !_draggingActressY)
+                return;
+
+            var slot = ActiveSlot;
+            if (slot == null || _mainCamera == null) return;
+
+            Vector3 mousePos = Input.mousePosition;
+            Vector2 guiPos = new Vector2(mousePos.x, Screen.height - mousePos.y);
+            bool overUI = IsPointerOverDrawerOrBar(guiPos);
+
+            // Left mouse: click to select any actress in viewport, or drag on camera-aligned XZ ground plane
+            if (Input.GetMouseButtonDown(0) && !overUI)
+            {
+                _dragDownMouse = mousePos;
+                _dragLastMouse = mousePos;
+                _dragMovedSignificantly = false;
+
+                // Check if user clicked directly on another actress slot
+                int hitSlot = PickActressSlotUnderMouse(mousePos);
+                if (hitSlot >= 0 && hitSlot != _activeSlotIdx)
+                {
+                    SelectSlot(hitSlot, focusCamera: false);
+                    slot = ActiveSlot;
+                }
+
+                if (slot != null && TryRaycastActressGroundPlane(mousePos, slot.Position.y, out Vector3 hitPt))
+                {
+                    _draggingActressPos = true;
+                    _dragPlaneOffset = slot.Position - hitPt;
+                }
+            }
+            if (Input.GetMouseButtonUp(0))
+                _draggingActressPos = false;
+
+            // Right mouse: drag horizontally to rotate actress Yaw
+            if (Input.GetMouseButtonDown(1) && !overUI)
+            {
+                _draggingActressYaw = true;
+                _dragLastMouse = mousePos;
+            }
+            if (Input.GetMouseButtonUp(1))
+                _draggingActressYaw = false;
+
+            // Middle mouse: drag vertically to adjust actress Y height
+            if (Input.GetMouseButtonDown(2) && !overUI)
+            {
+                _draggingActressY = true;
+                _dragLastMouse = mousePos;
+            }
+            if (Input.GetMouseButtonUp(2))
+                _draggingActressY = false;
+
+            Vector3 mouseDelta = mousePos - _dragLastMouse;
+            _dragLastMouse = mousePos;
+
+            if ((mousePos - _dragDownMouse).sqrMagnitude > 16f)
+                _dragMovedSignificantly = true;
+
+            bool changed = false;
+            if (_draggingActressPos && _dragMovedSignificantly &&
+                TryRaycastActressGroundPlane(mousePos, slot.Position.y, out Vector3 curPt))
+            {
+                Vector3 nextPos = curPt + _dragPlaneOffset;
+                nextPos.y = slot.Position.y;
+                slot.Position = nextPos;
+                changed = true;
+            }
+
+            if (_draggingActressYaw && Mathf.Abs(mouseDelta.x) > 0.01f)
+            {
+                slot.Yaw = Mathf.Repeat(slot.Yaw - mouseDelta.x * 0.65f, 360f);
+                changed = true;
+            }
+
+            if (_draggingActressY && Mathf.Abs(mouseDelta.y) > 0.01f)
+            {
+                float distScale = _orbitCam != null ? Mathf.Clamp(_orbitCam.Distance * 0.0025f, 0.002f, 0.02f) : 0.006f;
+                slot.Position += new Vector3(0f, mouseDelta.y * distScale, 0f);
+                changed = true;
+            }
+
+            if (!overUI && moveActive)
+            {
+                float scroll = Input.mouseScrollDelta.y;
+                if (Mathf.Abs(scroll) > 0.001f)
+                {
+                    slot.Position += new Vector3(0f, scroll * 0.08f, 0f);
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                slot.ApplyTransform();
+                if (_orbitCam != null && slot.Assembler?.CharacterRoot != null)
+                    _orbitCam.CharacterAnchor = slot.Assembler.CharacterRoot.transform;
+            }
+        }
+
+        private bool TryRaycastActressGroundPlane(Vector3 mousePos, float planeY, out Vector3 hitPoint)
+        {
+            hitPoint = Vector3.zero;
+            if (_mainCamera == null) return false;
+            Ray ray = _mainCamera.ScreenPointToRay(mousePos);
+            Plane plane = new Plane(Vector3.up, new Vector3(0f, planeY, 0f));
+            if (plane.Raycast(ray, out float enter) && enter > 0.05f && enter < 200f)
+            {
+                hitPoint = ray.GetPoint(enter);
+                return true;
+            }
+            return false;
+        }
+
+        private int PickActressSlotUnderMouse(Vector3 mousePos)
+        {
+            if (_mainCamera == null || _slots.Count == 0) return -1;
+            Ray ray = _mainCamera.ScreenPointToRay(mousePos);
+            int bestIdx = -1;
+            float bestDist = 0.45f;
+
+            for (int i = 0; i < _slots.Count; i++)
+            {
+                var s = _slots[i];
+                if (!s.Visible || s.Assembler?.CharacterRoot == null) continue;
+                // Sample chest/waist/head vertical segment for generous click-to-select
+                Vector3 pLow = s.Position + new Vector3(0f, 0.45f, 0f);
+                Vector3 pMid = s.Position + new Vector3(0f, 0.90f, 0f);
+                Vector3 pTop = s.Position + new Vector3(0f, 1.35f, 0f);
+                float d = Mathf.Min(
+                    DistancePointToRay(pLow, ray),
+                    Mathf.Min(DistancePointToRay(pMid, ray), DistancePointToRay(pTop, ray)));
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    bestIdx = i;
+                }
+            }
+            return bestIdx;
+        }
+
+        private static float DistancePointToRay(Vector3 point, Ray ray)
+        {
+            float t = Vector3.Dot(point - ray.origin, ray.direction);
+            if (t < 0f) return float.MaxValue;
+            Vector3 closest = ray.origin + ray.direction * t;
+            return Vector3.Distance(point, closest);
+        }
+
+        private void NudgeActiveActress(Vector3 cameraRelativeDelta, float yawDelta = 0f)
+        {
+            var slot = ActiveSlot;
+            if (slot == null) return;
+            if (cameraRelativeDelta.sqrMagnitude > 1e-6f && _mainCamera != null)
+            {
+                Vector3 fwd = _mainCamera.transform.forward;
+                fwd.y = 0f;
+                if (fwd.sqrMagnitude < 1e-4f) fwd = Vector3.forward;
+                fwd.Normalize();
+                Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized;
+                slot.Position += right * cameraRelativeDelta.x + Vector3.up * cameraRelativeDelta.y + fwd * cameraRelativeDelta.z;
+            }
+            if (Mathf.Abs(yawDelta) > 0.001f)
+                slot.Yaw = Mathf.Repeat(slot.Yaw + yawDelta, 360f);
+            slot.ApplyTransform();
         }
 
         private void SetupSceneRig()
@@ -321,6 +562,20 @@ namespace AgaViewer.Viewer
             if (_photoFx == null)
                 _photoFx = _mainCamera.gameObject.AddComponent<PhotoPostFx>();
 
+            _demoCam = _mainCamera.GetComponent<DemoCameraDirector>();
+            if (_demoCam == null)
+                _demoCam = _mainCamera.gameObject.AddComponent<DemoCameraDirector>();
+            _demoCam.Init(_mainCamera, _orbitCam);
+
+            _supersampler = GetComponent<ViewportSupersampler>();
+            if (_supersampler == null)
+                _supersampler = gameObject.AddComponent<ViewportSupersampler>();
+            _supersampler.Init(_mainCamera);
+
+            _bgmPlayer = GetComponent<BgmPlayer>();
+            if (_bgmPlayer == null)
+                _bgmPlayer = gameObject.AddComponent<BgmPlayer>();
+
             _mainLight = FindObjectOfType<Light>();
             if (_mainLight == null)
             {
@@ -341,10 +596,16 @@ namespace AgaViewer.Viewer
                 var rend = _floorObj.GetComponent<Renderer>();
                 if (rend != null)
                 {
-                    var mat = new Material(Shader.Find("Standard"));
-                    mat.color = new Color(0.18f, 0.20f, 0.24f, 1f);
-                    mat.SetFloat("_Glossiness", 0.2f);
-                    rend.sharedMaterial = mat;
+                    Shader floorSh = Shader.Find("AgaViewer/Alice_Map_01") ?? Shader.Find("Standard") ?? Shader.Find("Sprites/Default");
+                    if (floorSh != null)
+                    {
+                        var mat = new Material(floorSh);
+                        mat.color = new Color(0.18f, 0.20f, 0.24f, 1f);
+                        if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", new Color(0.18f, 0.20f, 0.24f, 1f));
+                        if (mat.HasProperty("_AmbientColor")) mat.SetColor("_AmbientColor", Color.white);
+                        if (mat.HasProperty("_Glossiness")) mat.SetFloat("_Glossiness", 0.2f);
+                        rend.sharedMaterial = mat;
+                    }
                 }
             }
         }
@@ -383,8 +644,13 @@ namespace AgaViewer.Viewer
             BuildClipLabelCache();
             _partsDirty = true;
             _clipsDirty = true;
+            _stagesDirty = true;
+            _bgmListDirty = true;
 
             _stageLoader = new StageBackgroundLoader(_bundles);
+            if (_bgmPlayer != null)
+                _bgmPlayer.Initialize(assetPath, _catalog.BgmTracks, autoPlayHomeBgm: false);
+
             _isReady = true;
             _isBusy = false;
 
@@ -402,18 +668,23 @@ namespace AgaViewer.Viewer
             host.transform.SetParent(transform, false);
             var player = host.AddComponent<AvatarAnimationPlayer>();
             var assembler = new AvatarAssembler(_bundles, _catalog);
+            var effectPlayer = host.AddComponent<AnimationEffectPlayer>();
+            effectPlayer.Initialize(_bundles, _catalog, assembler, player);
+            effectPlayer.SetEffectsEnabled(_specialGfxEnabled);
+            effectPlayer.SetEffectScale(_specialGfxScale);
 
             var slot = new ActressSlot
             {
                 Id = id,
                 ControllerHost = host,
                 Assembler = assembler,
-                AnimPlayer = player
+                AnimPlayer = player,
+                EffectPlayer = effectPlayer
             };
 
             assembler.OnAvatarChanged += () =>
             {
-                slot.AnimPlayer.BindFaceRenderer(assembler.FaceRenderer);
+                slot.AnimPlayer.BindFaceRenderer(assembler.FaceRenderer, assembler.HomeFaceObject, assembler.BattleFaceObjects);
                 if (assembler.CharacterRoot != null)
                 {
                     slot.ApplyTransform();
@@ -454,6 +725,51 @@ namespace AgaViewer.Viewer
                 if (focusCamera)
                     _orbitCam.FocusFullBody();
             }
+            EnsureActiveActressExpanded();
+            if (_onlyActiveActressParts)
+                _partsDirty = true;
+            if (_onlyActiveActressClips)
+                _clipsDirty = true;
+        }
+
+        private void EnsureActiveActressExpanded()
+        {
+            var body = ActiveSlot?.Assembler?.CurrentBody;
+            if (body == null) return;
+            string gk = GetPartGroupKey(body);
+            if (!string.IsNullOrEmpty(gk) && _expandedActressGroups.Add(gk))
+                _partsDirty = true;
+        }
+
+        private static string GetPartGroupKey(IndexedPart p)
+        {
+            if (p == null) return "_shared";
+            if (!string.IsNullOrEmpty(p.actressId)) return p.actressId;
+            if (!string.IsNullOrEmpty(p.actressName)) return p.actressName;
+            return "_shared";
+        }
+
+        private static string GetPartGroupTitle(IndexedPart p)
+        {
+            if (p == null) return "Shared / Generic";
+            if (!string.IsNullOrEmpty(p.actressName)) return p.actressName;
+            if (!string.IsNullOrEmpty(p.actressId)) return $"Actress #{p.actressId}";
+            return "Shared / Generic";
+        }
+
+        private static string TrimActressPrefix(IndexedPart p)
+        {
+            if (p == null) return string.Empty;
+            if (!string.IsNullOrEmpty(p.actressName))
+            {
+                string prefix = p.actressName + " — ";
+                if (p.displayName.StartsWith(prefix, StringComparison.Ordinal))
+                    return p.displayName.Substring(prefix.Length);
+                string prefixParen = p.actressName + " (";
+                if (p.displayName.StartsWith(prefixParen, StringComparison.Ordinal))
+                    return p.displayName.Substring(p.actressName.Length + 1);
+            }
+            return p.displayName;
         }
 
         private IEnumerator AddActressSlotTask(IndexedPart preferredBody = null)
@@ -474,6 +790,9 @@ namespace AgaViewer.Viewer
                 slot.ApplyTransform();
                 if (slot.Assembler.CharacterRoot != null)
                     _orbitCam.CharacterAnchor = slot.Assembler.CharacterRoot.transform;
+                EnsureActiveActressExpanded();
+                if (_autoPlayDefaultHomePose)
+                    yield return PlayDefaultHomePoseInternal(slot);
             }
 
             if (_slots.Count > 1 && (_stageLoader == null || _stageLoader.SpawnSpots.Count == 0))
@@ -485,6 +804,34 @@ namespace AgaViewer.Viewer
                 _orbitCam.FocusFullBody();
             }
 
+            _isBusy = false;
+        }
+
+        private IEnumerator PlayDefaultHomePoseInternal(ActressSlot slot)
+        {
+            if (slot == null || _catalog == null || slot.Assembler == null || slot.AnimPlayer == null)
+                yield break;
+
+            string actressId = slot.Assembler.CurrentBody?.actressId;
+            if (!_catalog.TryFindDefaultHomePose(actressId, out string bundleFile, out string clipPath))
+                yield break;
+
+            slot.EffectPlayer?.StopEffects();
+            if (slot.AnimPlayer.AutoPairedFaceExpression)
+                slot.ActiveFacePresetIdx = 0;
+
+            yield return slot.AnimPlayer.LoadAndPlayClipAsync(_bundles, _catalog, slot.Assembler, bundleFile, clipPath, msg => _statusText = msg);
+            slot.Assembler.ResetPhysics();
+            slot.EffectPlayer?.OnClipPlayed(clipPath);
+        }
+
+        private IEnumerator PlayDefaultHomePoseShortcutTask()
+        {
+            var slot = ActiveSlot;
+            if (_isBusy || slot == null) yield break;
+            _isBusy = true;
+            _demoCam?.StopDemoCamera();
+            yield return PlayDefaultHomePoseInternal(slot);
             _isBusy = false;
         }
 
@@ -620,11 +967,15 @@ namespace AgaViewer.Viewer
                 if (cb.clipPaths == null || cb.clipPaths.Length == 0)
                     continue;
 
+                string packHeader = !string.IsNullOrEmpty(cb.displayName)
+                    ? cb.displayName
+                    : AnimationLabeler.DescribeBundleGroup(cb.groupName, cb.clipPaths);
+
                 var pack = new CachedClipPack
                 {
                     BundleFile = cb.bundleFile,
                     GroupName = cb.groupName,
-                    PackHeader = AnimationLabeler.DescribeBundleGroup(cb.groupName, cb.clipPaths),
+                    PackHeader = packHeader,
                     IsSingle = cb.clipPaths.Length == 1
                 };
 
@@ -637,7 +988,7 @@ namespace AgaViewer.Viewer
                         BundleFile = cb.bundleFile,
                         AssetPath = cp,
                         Info = info,
-                        SearchKey = info.DisplayLabel + " " + cb.groupName
+                        SearchKey = info.DisplayLabel + " " + packHeader + " " + cb.groupName
                     });
                 }
 
@@ -648,7 +999,10 @@ namespace AgaViewer.Viewer
         private void RebuildFilteredParts()
         {
             _filteredParts.Clear();
+            _virtualPartRows.Clear();
             _totalCategoryParts = 0;
+            _visibleActressGroupCount = 0;
+
             if (_catalog == null || !_catalog.PartsByCategory.TryGetValue(_selectedCategory, out var list))
             {
                 _partsDirty = false;
@@ -656,25 +1010,122 @@ namespace AgaViewer.Viewer
             }
 
             bool hasSearch = !string.IsNullOrEmpty(_partSearch);
+            string activeActressKey = (_onlyActiveActressParts && ActiveSlot?.Assembler?.CurrentBody != null)
+                ? GetPartGroupKey(ActiveSlot.Assembler.CurrentBody)
+                : null;
+
             for (int i = 0; i < list.Count; i++)
             {
                 var p = list[i];
                 if (p.isOptionalPart) continue;
                 _totalCategoryParts++;
+
+                if (activeActressKey != null)
+                {
+                    string gk = GetPartGroupKey(p);
+                    if (!string.Equals(gk, activeActressKey, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+
                 if (!hasSearch ||
                     p.displayName.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    p.partId.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0)
+                    p.partId.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (!string.IsNullOrEmpty(p.actressName) && p.actressName.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0))
                 {
                     _filteredParts.Add(p);
                 }
             }
+
+            if (!_groupPartsByActress)
+            {
+                for (int i = 0; i < _filteredParts.Count; i++)
+                {
+                    var p = _filteredParts[i];
+                    _virtualPartRows.Add(new VirtualPartRow
+                    {
+                        IsHeader = false,
+                        Label = p.displayName,
+                        Part = p
+                    });
+                }
+                _partsDirty = false;
+                return;
+            }
+
+            // Group parts cleanly under collapsible Actress tabs
+            var groups = new Dictionary<string, (string title, List<IndexedPart> items)>(StringComparer.OrdinalIgnoreCase);
+            var orderedKeys = new List<string>();
+            for (int i = 0; i < _filteredParts.Count; i++)
+            {
+                var p = _filteredParts[i];
+                string gk = GetPartGroupKey(p);
+                if (!groups.TryGetValue(gk, out var bucket))
+                {
+                    bucket = (GetPartGroupTitle(p), new List<IndexedPart>());
+                    groups[gk] = bucket;
+                    orderedKeys.Add(gk);
+                }
+                bucket.items.Add(p);
+            }
+
+            // Sort actress groups cleanly by actress ID (Shared / Generic always at bottom)
+            orderedKeys.Sort((a, b) =>
+            {
+                bool aShared = string.Equals(a, "_shared", StringComparison.OrdinalIgnoreCase);
+                bool bShared = string.Equals(b, "_shared", StringComparison.OrdinalIgnoreCase);
+                if (aShared != bShared) return aShared ? 1 : -1;
+                return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            });
+
+            _visibleActressGroupCount = orderedKeys.Count;
+            bool autoExpandAll = hasSearch || activeActressKey != null || orderedKeys.Count == 1;
+
+            for (int g = 0; g < orderedKeys.Count; g++)
+            {
+                string gk = orderedKeys[g];
+                var bucket = groups[gk];
+                bool expanded = autoExpandAll || _expandedActressGroups.Contains(gk);
+
+                _virtualPartRows.Add(new VirtualPartRow
+                {
+                    IsHeader = true,
+                    GroupKey = gk,
+                    IsExpanded = expanded,
+                    Label = $"{(expanded ? "▼ " : "▶ ")}{bucket.title} ({bucket.items.Count})"
+                });
+
+                if (expanded)
+                {
+                    for (int k = 0; k < bucket.items.Count; k++)
+                    {
+                        var p = bucket.items[k];
+                        _virtualPartRows.Add(new VirtualPartRow
+                        {
+                            IsHeader = false,
+                            GroupKey = gk,
+                            Label = "   • " + TrimActressPrefix(p),
+                            Part = p
+                        });
+                    }
+                }
+            }
+
             _partsDirty = false;
         }
 
         private void RebuildFilteredClips()
         {
             _filteredClipPacks.Clear();
+            _virtualClipRows.Clear();
             bool hasSearch = !string.IsNullOrEmpty(_clipSearch);
+
+            string activeActressName = null;
+            string activeActressId = null;
+            if (_onlyActiveActressClips && ActiveSlot?.Assembler?.CurrentBody != null)
+            {
+                activeActressName = ActiveSlot.Assembler.CurrentBody.actressName;
+                activeActressId = ActiveSlot.Assembler.CurrentBody.actressId;
+            }
 
             for (int i = 0; i < _allClipPacks.Count; i++)
             {
@@ -686,6 +1137,16 @@ namespace AgaViewer.Viewer
                     var entry = pack.Clips[c];
                     if (_hideGearSubClips && entry.Info.IsGearSubClip) continue;
                     if (!MatchesAnimFilter(entry.Info.Category)) continue;
+                    if (!MatchesAnimSubFilter(entry)) continue;
+                    if (_onlyActiveActressClips && (!string.IsNullOrEmpty(activeActressName) || !string.IsNullOrEmpty(activeActressId)))
+                    {
+                        bool matchName = !string.IsNullOrEmpty(activeActressName) &&
+                            entry.SearchKey.IndexOf(activeActressName, StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool matchId = !string.IsNullOrEmpty(activeActressId) &&
+                            entry.Info.RawName.IndexOf("_" + activeActressId + "_", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (!matchName && !matchId)
+                            continue;
+                    }
                     if (hasSearch && entry.SearchKey.IndexOf(_clipSearch, StringComparison.OrdinalIgnoreCase) < 0)
                         continue;
                     pack.VisibleClips.Add(entry);
@@ -695,8 +1156,137 @@ namespace AgaViewer.Viewer
                     _filteredClipPacks.Add(pack);
             }
 
-            _expandedClipPackIdx = -1;
+            if (_expandedClipPackIdx >= _filteredClipPacks.Count)
+                _expandedClipPackIdx = -1;
+
+            bool autoExpandPack = hasSearch || _onlyActiveActressClips || _filteredClipPacks.Count == 1;
+
+            for (int i = 0; i < _filteredClipPacks.Count; i++)
+            {
+                var pack = _filteredClipPacks[i];
+                if (pack.IsSingle)
+                {
+                    _virtualClipRows.Add(new VirtualClipRow
+                    {
+                        IsPackHeader = false,
+                        PackIndex = i,
+                        Entry = pack.VisibleClips[0]
+                    });
+                }
+                else
+                {
+                    bool expanded = autoExpandPack || _expandedClipPackIdx == i;
+                    _virtualClipRows.Add(new VirtualClipRow
+                    {
+                        IsPackHeader = true,
+                        PackIndex = i,
+                        IsExpanded = expanded,
+                        HeaderLabel = (expanded ? "▼ " : "▶ ") + pack.PackHeader + $" [{pack.VisibleClips.Count}]"
+                    });
+                    if (expanded)
+                    {
+                        for (int c = 0; c < pack.VisibleClips.Count; c++)
+                        {
+                            _virtualClipRows.Add(new VirtualClipRow
+                            {
+                                IsPackHeader = false,
+                                PackIndex = i,
+                                Entry = pack.VisibleClips[c]
+                            });
+                        }
+                    }
+                }
+            }
+
             _clipsDirty = false;
+        }
+
+        private bool MatchesAnimSubFilter(CachedClipEntry entry)
+        {
+            if (_clipSubFilter == 0 || entry == null) return true;
+            string raw = (entry.Info.RawName ?? string.Empty).ToLowerInvariant();
+            string lbl = (entry.Info.DisplayLabel ?? string.Empty).ToLowerInvariant();
+
+            switch (_clipFilterMode)
+            {
+                case 1: // Home: 1=Idle/Poses, 2=Reactions(Entry), 3=Loops
+                    if (_clipSubFilter == 1)
+                        return raw.StartsWith("anim_n01_") || raw.StartsWith("anim_o01_") || raw.StartsWith("anim_p01_") || raw.StartsWith("anim_q01_") || lbl.Contains("idle") || lbl.Contains("stand");
+                    if (_clipSubFilter == 2)
+                        return (raw.StartsWith("anim_n") && !raw.StartsWith("anim_n01_")) || (raw.StartsWith("anim_p") && !raw.StartsWith("anim_p01_"));
+                    if (_clipSubFilter == 3)
+                        return raw.StartsWith("anim_o") || raw.StartsWith("anim_q") || lbl.Contains("loop");
+                    return true;
+
+                case 3: // Battle: 1=Shot, 2=Melee, 3=Move/Stance
+                    if (_clipSubFilter == 1)
+                        return raw.StartsWith("anim_a") || raw.StartsWith("anim_b0") || raw.StartsWith("anim_b1") || lbl.Contains("shot") || lbl.Contains("rifle") || lbl.Contains("bazooka") || lbl.Contains("sniper") || lbl.Contains("fire");
+                    if (_clipSubFilter == 2)
+                        return raw.StartsWith("anim_d") || lbl.Contains("melee") || lbl.Contains("slash") || lbl.Contains("sword") || lbl.Contains("hammer") || lbl.Contains("lance") || lbl.Contains("combo");
+                    if (_clipSubFilter == 3)
+                        return entry.Info.Category == AnimCategory.BattleMove || raw.StartsWith("anim_c") || raw.StartsWith("anim_m") || lbl.Contains("stance") || lbl.Contains("dash") || lbl.Contains("step") || lbl.Contains("idle");
+                    return true;
+
+                case 5: // Demos: 1=Intro, 2=Win, 3=Victory Loop
+                    if (_clipSubFilter == 1) return entry.Info.IsBattleIntro;
+                    if (_clipSubFilter == 2) return entry.Info.IsBattleWin && !raw.StartsWith("anim_b32") && !raw.StartsWith("anim_b33") && !raw.StartsWith("anim_b34");
+                    if (_clipSubFilter == 3) return raw.StartsWith("anim_b32") || raw.StartsWith("anim_b33") || raw.StartsWith("anim_b34") || lbl.Contains("loop");
+                    return true;
+
+                case 4: // Skills: 1=SP Skills, 2=Gear / Counter
+                    if (_clipSubFilter == 1) return raw.Contains("sp") || entry.SearchKey.IndexOf("SP", StringComparison.OrdinalIgnoreCase) >= 0 || raw.StartsWith("anim_e");
+                    if (_clipSubFilter == 2) return raw.StartsWith("anim_f") || raw.StartsWith("anim_s") || lbl.Contains("gear") || lbl.Contains("special");
+                    return true;
+
+                case 2: // Hangar: 1=Idle/Pose, 2=Action/Inspect
+                    if (_clipSubFilter == 1) return lbl.Contains("idle") || lbl.Contains("stand") || raw.StartsWith("anim_h01") || raw.StartsWith("anim_h02");
+                    if (_clipSubFilter == 2) return !(lbl.Contains("idle") || lbl.Contains("stand") || raw.StartsWith("anim_h01") || raw.StartsWith("anim_h02"));
+                    return true;
+
+                default:
+                    return true;
+            }
+        }
+
+        private void RebuildFilteredBgmList()
+        {
+            _filteredBgmIndices.Clear();
+            if (_catalog != null && _catalog.BgmTracks != null)
+            {
+                bool hasSearch = !string.IsNullOrEmpty(_bgmSearch);
+                for (int i = 0; i < _catalog.BgmTracks.Count; i++)
+                {
+                    var tr = _catalog.BgmTracks[i];
+                    if (!hasSearch ||
+                        tr.displayName.IndexOf(_bgmSearch, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        tr.fileName.IndexOf(_bgmSearch, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        _filteredBgmIndices.Add(i);
+                    }
+                }
+            }
+            _bgmListDirty = false;
+        }
+
+        private void RebuildFilteredStages()
+        {
+            _filteredStages.Clear();
+            if (_catalog != null)
+            {
+                bool hasSearch = !string.IsNullOrEmpty(_stageSearch);
+                for (int i = 0; i < _catalog.Stages.Count; i++)
+                {
+                    var stg = _catalog.Stages[i];
+                    if (_stageFilterMode == 1 && stg.category != StageCategory.HomeRoom && stg.category != StageCategory.HomeBg) continue;
+                    if (_stageFilterMode == 2 && stg.category != StageCategory.HangarOrUi) continue;
+                    if (_stageFilterMode == 3 && stg.category != StageCategory.BattleStage) continue;
+                    if (_stageFilterMode == 4 && stg.category != StageCategory.HomeBg && stg.category != StageCategory.GachaStage) continue;
+                    if (hasSearch && stg.displayName.IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+                    _filteredStages.Add(stg);
+                }
+            }
+            _stagesDirty = false;
         }
 
         private IEnumerator LoadBodyTask(IndexedPart body)
@@ -704,11 +1294,20 @@ namespace AgaViewer.Viewer
             var slot = ActiveSlot;
             if (_isBusy || slot == null) yield break;
             _isBusy = true;
+            slot.EffectPlayer?.StopEffects();
             slot.AnimPlayer.Stop();
+            _demoCam?.StopDemoCamera();
             yield return slot.Assembler.LoadBodyAsync(body, _autoPairFaceHair, msg => _statusText = msg);
             slot.ApplyTransform();
             if (slot.Assembler.CharacterRoot != null)
                 _orbitCam.CharacterAnchor = slot.Assembler.CharacterRoot.transform;
+            EnsureActiveActressExpanded();
+            if (_onlyActiveActressParts)
+                _partsDirty = true;
+            if (_onlyActiveActressClips)
+                _clipsDirty = true;
+            if (_autoPlayDefaultHomePose)
+                yield return PlayDefaultHomePoseInternal(slot);
             _isBusy = false;
         }
 
@@ -726,8 +1325,50 @@ namespace AgaViewer.Viewer
             var slot = ActiveSlot;
             if (_isBusy || slot == null) yield break;
             _isBusy = true;
+            slot.EffectPlayer?.StopEffects();
+            if (slot.AnimPlayer.AutoPairedFaceExpression)
+                slot.ActiveFacePresetIdx = 0;
             yield return slot.AnimPlayer.LoadAndPlayClipAsync(_bundles, _catalog, slot.Assembler, bundleFile, clipPath, msg => _statusText = msg);
+            slot.Assembler?.ResetPhysics();
+            slot.EffectPlayer?.OnClipPlayed(clipPath);
+
+            if (_demoCam != null)
+            {
+                var info = slot.AnimPlayer.PrimaryClipInfo;
+                Transform anchor = slot.Assembler?.CharacterRoot != null ? slot.Assembler.CharacterRoot.transform : null;
+
+                // Prefer official native hd/cutdemo camera when cached; otherwise use built-in AGA Intro/Win camera choreography
+                IndexedCutDemo nativeCut = null;
+                if (_demoCam.AutoDemoCameraEnabled && _catalog != null && _catalog.CutDemos.Count > 0 && (info.IsBattleIntro || info.IsBattleWin))
+                {
+                    nativeCut = _catalog.CutDemos.FirstOrDefault(cd => cd.isWinDemo == info.IsBattleWin);
+                }
+
+                if (nativeCut != null)
+                    yield return _demoCam.PlayNativeCutDemoAsync(_bundles, nativeCut, anchor, msg => _statusText = msg);
+                else
+                    _demoCam.BindClipPlayback(slot.AnimPlayer, anchor);
+            }
+
             _isBusy = false;
+        }
+
+        private IEnumerator PlayBattleDemoShortcutTask(bool isWin)
+        {
+            var slot = ActiveSlot;
+            if (_isBusy || slot == null || _catalog == null) yield break;
+
+            string actressId = slot.Assembler?.CurrentBody?.actressId;
+            if (!_catalog.TryFindBattleDemoClip(isWin, actressId, _activeSlotIdx, out string bundleFile, out string clipPath))
+            {
+                _statusText = isWin
+                    ? "No Battle Win clip (anim_b27..b30 / u02) found in local cache."
+                    : "No Battle Intro clip (anim_b23..b26 / u01) found in local cache.";
+                yield break;
+            }
+
+            // Free Camera is default for Battle Intro & Win; Demo Cam only runs when explicitly enabled
+            yield return PlayClipTask(bundleFile, clipPath);
         }
 
         private IEnumerator LoadStageTask(IndexedStage stage)
@@ -859,6 +1500,7 @@ namespace AgaViewer.Viewer
         {
             if (!_showUI || _hidingForScreenshot) return false;
             if (_drawerRect.Contains(guiPos)) return true;
+            if (_actressMoveMode && _moveBarRect.Contains(guiPos)) return true;
             if (_animPlayer != null && _animPlayer.CurrentClip != null && _timelineRect.Contains(guiPos)) return true;
             return false;
         }
@@ -867,8 +1509,13 @@ namespace AgaViewer.Viewer
         {
             if (_stylesBuilt) return;
 
-            _cjkFont = Font.CreateDynamicFontFromOSFont(
-                new[] { "Yu Gothic UI", "Meiryo UI", "MS UI Gothic", "Segoe UI", "Arial" }, 13);
+            // Load bundled NotoSansJP font first so Japanese Kanji/Kana render crisply on every Windows PC
+            _cjkFont = Resources.Load<Font>("Fonts/NotoSansJP");
+            if (_cjkFont == null)
+            {
+                _cjkFont = Font.CreateDynamicFontFromOSFont(
+                    new[] { "Yu Gothic UI", "Meiryo UI", "Meiryo", "MS UI Gothic", "Segoe UI", "Arial" }, 13);
+            }
 
             _panelBgTex = MakeTex(new Color(0.08f, 0.09f, 0.12f, 0.90f));
             _btnBgTex = MakeTex(new Color(0.18f, 0.20f, 0.26f, 0.95f));
@@ -878,41 +1525,41 @@ namespace AgaViewer.Viewer
             {
                 font = _cjkFont,
                 normal = { background = _panelBgTex, textColor = Color.white },
-                padding = new RectOffset(10, 10, 10, 10)
+                padding = new RectOffset(12, 12, 10, 10)
             };
 
             _headerStyle = new GUIStyle(GUI.skin.label)
             {
                 font = _cjkFont,
                 fontStyle = FontStyle.Bold,
-                fontSize = 13,
-                normal = { textColor = new Color(0.85f, 0.92f, 1f, 1f) }
+                fontSize = 15,
+                normal = { textColor = new Color(0.88f, 0.94f, 1f, 1f) }
             };
 
             _labelStyle = new GUIStyle(GUI.skin.label)
             {
                 font = _cjkFont,
-                fontSize = 12,
+                fontSize = 14,
                 wordWrap = true,
-                normal = { textColor = new Color(0.92f, 0.92f, 0.94f, 1f) }
+                normal = { textColor = new Color(0.93f, 0.94f, 0.96f, 1f) }
             };
 
             _smallLabelStyle = new GUIStyle(_labelStyle)
             {
-                fontSize = 11,
+                fontSize = 13,
                 wordWrap = false,
-                normal = { textColor = new Color(0.72f, 0.76f, 0.82f, 1f) }
+                normal = { textColor = new Color(0.80f, 0.84f, 0.90f, 1f) }
             };
 
             _btnStyle = new GUIStyle(GUI.skin.button)
             {
                 font = _cjkFont,
-                fontSize = 12,
+                fontSize = 14,
                 alignment = TextAnchor.MiddleLeft,
-                normal = { background = _btnBgTex, textColor = new Color(0.92f, 0.94f, 0.97f, 1f) },
+                normal = { background = _btnBgTex, textColor = new Color(0.95f, 0.96f, 0.99f, 1f) },
                 hover = { background = _btnActiveBgTex, textColor = Color.white },
                 active = { background = _btnActiveBgTex, textColor = Color.white },
-                padding = new RectOffset(6, 6, 3, 3)
+                padding = new RectOffset(8, 8, 4, 4)
             };
 
             _btnActiveStyle = new GUIStyle(_btnStyle)
@@ -923,9 +1570,9 @@ namespace AgaViewer.Viewer
 
             _resetBtnStyle = new GUIStyle(_btnStyle)
             {
-                fontSize = 11,
+                fontSize = 12,
                 alignment = TextAnchor.MiddleCenter,
-                padding = new RectOffset(2, 2, 1, 1)
+                padding = new RectOffset(4, 4, 2, 2)
             };
 
             _stylesBuilt = true;
@@ -943,38 +1590,50 @@ namespace AgaViewer.Viewer
         {
             if (_hidingForScreenshot) return;
             EnsureStyles();
+            if (_cjkFont != null && GUI.skin != null)
+            {
+                if (GUI.skin.font != _cjkFont)
+                    GUI.skin.font = _cjkFont;
+                GUI.skin.toggle.fontSize = 13;
+                GUI.skin.textField.fontSize = 13;
+            }
 
             if (!_showUI)
             {
-                if (GUI.Button(new Rect(10, 10, 120, 26), "Show UI [Tab]", _btnStyle))
+                if (GUI.Button(new Rect(10, 10, 140, 30), "Show UI [Tab]", _btnStyle))
                     _showUI = true;
                 return;
             }
 
-            float drawerWidth = Mathf.Clamp(Screen.width * 0.29f, 345f, 435f);
+            float drawerWidth = _wideDrawer
+                ? Mathf.Clamp(Screen.width * 0.44f, 580f, 720f)
+                : Mathf.Clamp(Screen.width * 0.36f, 470f, 560f);
             _drawerRect = new Rect(10f, 10f, drawerWidth, Screen.height - 20f);
 
             GUILayout.BeginArea(_drawerRect, _panelStyle);
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("Alice Gear Aegis — 3D Viewer", _headerStyle);
-            if (GUILayout.Button("Hide [Tab]", _btnStyle, GUILayout.Width(76)))
+            if (GUILayout.Button(_wideDrawer ? "Narrow" : "Wide", _resetBtnStyle, GUILayout.Width(58), GUILayout.Height(24)))
+                _wideDrawer = !_wideDrawer;
+            if (GUILayout.Button("Hide [Tab]", _btnStyle, GUILayout.Width(90), GUILayout.Height(24)))
                 _showUI = false;
             GUILayout.EndHorizontal();
 
             GUILayout.Label(_statusText, _smallLabelStyle);
             if (!_isReady)
             {
-                Rect pb = GUILayoutUtility.GetRect(100, 14);
+                Rect pb = GUILayoutUtility.GetRect(100, 16);
                 GUI.Box(pb, GUIContent.none);
                 GUI.DrawTexture(new Rect(pb.x, pb.y, pb.width * Mathf.Clamp01(_initProgress), pb.height), _btnActiveBgTex);
                 GUILayout.EndArea();
                 return;
             }
 
-            // Multi-Actress Switcher Bar
+            // Multi-Actress Switcher Bar & Compact BGM Strip
             DrawActressSwitcherBar();
-            GUILayout.Space(4);
+            DrawCompactBgmStrip();
+            GUILayout.Space(6);
 
             // 5 Main Tabs
             GUILayout.BeginHorizontal();
@@ -985,7 +1644,7 @@ namespace AgaViewer.Viewer
             DrawTabButton("Photo", DrawerTab.Photo);
             GUILayout.EndHorizontal();
 
-            GUILayout.Space(5);
+            GUILayout.Space(6);
 
             switch (_activeTab)
             {
@@ -998,24 +1657,108 @@ namespace AgaViewer.Viewer
 
             GUILayout.EndArea();
 
+            if (_actressMoveMode && ActiveSlot != null)
+            {
+                float barX = _drawerRect.xMax + 14f;
+                float barW = Mathf.Clamp(Screen.width - barX - 14f, 520f, 780f);
+                _moveBarRect = new Rect(barX, 10f, barW, 68f);
+                DrawActressMoveBar();
+            }
+
             if (_animPlayer != null && _animPlayer.CurrentClip != null)
             {
                 float barX = _drawerRect.xMax + 14f;
-                float barW = Mathf.Max(320f, Screen.width - barX - 14f);
-                _timelineRect = new Rect(barX, Screen.height - 76f, barW, 66f);
+                float barW = Mathf.Max(360f, Screen.width - barX - 14f);
+                _timelineRect = new Rect(barX, Screen.height - 86f, barW, 76f);
                 DrawTimelineBar();
             }
+        }
+
+        private void DrawCompactBgmStrip()
+        {
+            if (_bgmPlayer == null || _bgmPlayer.Tracks == null || _bgmPlayer.Tracks.Count == 0)
+                return;
+
+            GUILayout.Space(2);
+            GUILayout.BeginHorizontal();
+            string trackLabel = _bgmPlayer.CurrentTrack != null
+                ? _bgmPlayer.CurrentTrack.displayName
+                : "No BGM";
+            if (_bgmPlayer.IsLoading) trackLabel = "Loading BGM...";
+            int maxChars = _wideDrawer ? 42 : 30;
+            if (trackLabel.Length > maxChars) trackLabel = trackLabel.Substring(0, maxChars) + "…";
+            GUILayout.Label($"♪ {trackLabel}", _smallLabelStyle);
+
+            if (GUILayout.Button("◀", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(22)))
+                _bgmPlayer.PrevTrack();
+            if (GUILayout.Button(_bgmPlayer.IsPlaying ? "⏸" : "▶", _bgmPlayer.IsPlaying ? _btnActiveStyle : _resetBtnStyle, GUILayout.Width(28), GUILayout.Height(22)))
+                _bgmPlayer.TogglePlayPause();
+            if (GUILayout.Button("▶", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(22)))
+                _bgmPlayer.NextTrack();
+            if (GUILayout.Button(_bgmPlayer.Muted ? "Muted" : "Vol", _bgmPlayer.Muted ? _btnStyle : _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(22)))
+                _bgmPlayer.Muted = !_bgmPlayer.Muted;
+            _bgmPlayer.Volume = GUILayout.HorizontalSlider(_bgmPlayer.Volume, 0f, 1f, GUILayout.Width(68));
+            GUILayout.EndHorizontal();
+        }
+
+        private void DrawActressMoveBar()
+        {
+            var slot = ActiveSlot;
+            if (slot == null) return;
+
+            GUILayout.BeginArea(_moveBarRect, _panelStyle);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label($"Move Mode [M]: {slot.ShortLabel}  (L-Drag: Move XZ | R-Drag: Rotate | Scroll: Height | Shift-Drag anytime)", _smallLabelStyle);
+            if (GUILayout.Button("Done [M]", _btnActiveStyle, GUILayout.Width(76), GUILayout.Height(22)))
+                _actressMoveMode = false;
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(2);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("←", _resetBtnStyle, GUILayout.Width(30), GUILayout.Height(22))) NudgeActiveActress(new Vector3(-0.15f, 0f, 0f));
+            if (GUILayout.Button("→", _resetBtnStyle, GUILayout.Width(30), GUILayout.Height(22))) NudgeActiveActress(new Vector3(0.15f, 0f, 0f));
+            if (GUILayout.Button("↑ Fwd", _resetBtnStyle, GUILayout.Width(54), GUILayout.Height(22))) NudgeActiveActress(new Vector3(0f, 0f, 0.15f));
+            if (GUILayout.Button("↓ Back", _resetBtnStyle, GUILayout.Width(58), GUILayout.Height(22))) NudgeActiveActress(new Vector3(0f, 0f, -0.15f));
+            if (GUILayout.Button("Up", _resetBtnStyle, GUILayout.Width(36), GUILayout.Height(22))) NudgeActiveActress(new Vector3(0f, 0.10f, 0f));
+            if (GUILayout.Button("Down", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(22))) NudgeActiveActress(new Vector3(0f, -0.10f, 0f));
+            if (GUILayout.Button("Floor Y=0", _resetBtnStyle, GUILayout.Width(74), GUILayout.Height(22)))
+            {
+                slot.Position = new Vector3(slot.Position.x, slot.DefaultPosition.y, slot.Position.z);
+                slot.ApplyTransform();
+            }
+            if (GUILayout.Button("↶ -45°", _resetBtnStyle, GUILayout.Width(56), GUILayout.Height(22))) NudgeActiveActress(Vector3.zero, -45f);
+            if (GUILayout.Button("↷ +45°", _resetBtnStyle, GUILayout.Width(56), GUILayout.Height(22))) NudgeActiveActress(Vector3.zero, 45f);
+            if (GUILayout.Button("Face Cam", _resetBtnStyle, GUILayout.Width(72), GUILayout.Height(22)) && _mainCamera != null)
+            {
+                Vector3 toCam = _mainCamera.transform.position - slot.Position;
+                toCam.y = 0f;
+                if (toCam.sqrMagnitude > 0.001f)
+                {
+                    slot.Yaw = Quaternion.LookRotation(toCam.normalized, Vector3.up).eulerAngles.y;
+                    slot.ApplyTransform();
+                }
+            }
+            if (GUILayout.Button("Reset", _resetBtnStyle, GUILayout.Width(54), GUILayout.Height(22)))
+            {
+                slot.Position = slot.DefaultPosition;
+                slot.Yaw = slot.DefaultYaw;
+                slot.ApplyTransform();
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.EndArea();
         }
 
         private void DrawActressSwitcherBar()
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label($"Scene Actresses ({_slots.Count}/{MaxActresses})", _smallLabelStyle);
-            if (_slots.Count < MaxActresses && GUILayout.Button("+ Add", _btnActiveStyle, GUILayout.Width(52), GUILayout.Height(20)))
+            if (GUILayout.Button(_actressMoveMode ? "Move: ON" : "Move [M]", _actressMoveMode ? _btnActiveStyle : _btnStyle, GUILayout.Width(82), GUILayout.Height(23)))
+                _actressMoveMode = !_actressMoveMode;
+            if (_slots.Count < MaxActresses && GUILayout.Button("+ Add", _btnActiveStyle, GUILayout.Width(58), GUILayout.Height(23)))
                 StartCoroutine(AddActressSlotTask());
-            if (_slots.Count > 1 && GUILayout.Button("Remove", _resetBtnStyle, GUILayout.Width(56), GUILayout.Height(20)))
+            if (_slots.Count > 1 && GUILayout.Button("Remove", _resetBtnStyle, GUILayout.Width(60), GUILayout.Height(23)))
                 RemoveActiveSlot();
-            if (_slots.Count > 1 && GUILayout.Button("Frame All", _resetBtnStyle, GUILayout.Width(64), GUILayout.Height(20)))
+            if (_slots.Count > 1 && GUILayout.Button("Frame", _resetBtnStyle, GUILayout.Width(54), GUILayout.Height(23)))
                 FocusCameraOnGroup();
             GUILayout.EndHorizontal();
 
@@ -1029,7 +1772,7 @@ namespace AgaViewer.Viewer
                     var st = active ? _btnActiveStyle : _btnStyle;
                     st.alignment = TextAnchor.MiddleCenter;
                     string lbl = _slots[j].Visible ? _slots[j].ShortLabel : $"({_slots[j].ShortLabel})";
-                    if (GUILayout.Button(lbl, st, GUILayout.Height(21)))
+                    if (GUILayout.Button(lbl, st, GUILayout.Height(24)))
                         SelectSlot(j, focusCamera: true);
                 }
                 GUILayout.EndHorizontal();
@@ -1040,7 +1783,7 @@ namespace AgaViewer.Viewer
         {
             var style = _activeTab == tab ? _btnActiveStyle : _btnStyle;
             style.alignment = TextAnchor.MiddleCenter;
-            if (GUILayout.Button(label, style, GUILayout.Height(24)))
+            if (GUILayout.Button(label, style, GUILayout.Height(27)))
                 _activeTab = tab;
         }
 
@@ -1065,8 +1808,9 @@ namespace AgaViewer.Viewer
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
-            _autoPairFaceHair = GUILayout.Toggle(_autoPairFaceHair, " Auto Face & Hair");
-            bool nextOpaque = GUILayout.Toggle(_forceOpaqueGear, " Solid Gear (Opaque)");
+            _autoPairFaceHair = GUILayout.Toggle(_autoPairFaceHair, " Auto Face/Hair");
+            _autoPlayDefaultHomePose = GUILayout.Toggle(_autoPlayDefaultHomePose, " Auto Home Pose");
+            bool nextOpaque = GUILayout.Toggle(_forceOpaqueGear, " Solid Gear");
             if (nextOpaque != _forceOpaqueGear)
             {
                 _forceOpaqueGear = nextOpaque;
@@ -1082,7 +1826,7 @@ namespace AgaViewer.Viewer
                     int idx = row * 4 + col;
                     PartCategory cat = BrowsableCategories[idx];
                     var style = _selectedCategory == cat ? _btnActiveStyle : _btnStyle;
-                    if (GUILayout.Button(CategoryLabels[idx], style, GUILayout.Height(22)))
+                    if (GUILayout.Button(CategoryLabels[idx], style, GUILayout.Height(25)))
                     {
                         if (_selectedCategory != cat)
                         {
@@ -1096,7 +1840,7 @@ namespace AgaViewer.Viewer
             }
 
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"Search ({_selectedCategory}):", _smallLabelStyle, GUILayout.Width(96));
+            GUILayout.Label($"Search ({_selectedCategory}):", _smallLabelStyle, GUILayout.Width(114));
             string nextSearch = GUILayout.TextField(_partSearch);
             if (nextSearch != _partSearch)
             {
@@ -1112,26 +1856,104 @@ namespace AgaViewer.Viewer
                 _assembler.RemoveCategory(_selectedCategory);
             GUILayout.EndHorizontal();
 
-            if (_partsDirty)
+            if (_partsDirty && Event.current.type == EventType.Layout)
                 RebuildFilteredParts();
 
-            GUILayout.Label($"Showing {_filteredParts.Count} / {_totalCategoryParts} cached — editing {ActiveSlot?.ShortLabel}", _smallLabelStyle);
+            // Actress grouping controls
+            GUILayout.BeginHorizontal();
+            bool nextGroup = GUILayout.Toggle(_groupPartsByActress, " By Actress");
+            if (nextGroup != _groupPartsByActress)
+            {
+                _groupPartsByActress = nextGroup;
+                _partsScroll = Vector2.zero;
+                _partsDirty = true;
+            }
+            bool nextOnly = GUILayout.Toggle(_onlyActiveActressParts, " Active Only");
+            if (nextOnly != _onlyActiveActressParts)
+            {
+                _onlyActiveActressParts = nextOnly;
+                _partsScroll = Vector2.zero;
+                _partsDirty = true;
+            }
+            if (_groupPartsByActress && GUILayout.Button("Expand", _resetBtnStyle, GUILayout.Width(52)))
+            {
+                foreach (var p in _filteredParts)
+                    _expandedActressGroups.Add(GetPartGroupKey(p));
+                _partsDirty = true;
+            }
+            if (_groupPartsByActress && GUILayout.Button("Collapse", _resetBtnStyle, GUILayout.Width(58)))
+            {
+                _expandedActressGroups.Clear();
+                _partsScroll = Vector2.zero;
+                _partsDirty = true;
+            }
+            GUILayout.EndHorizontal();
+
+            string partSummary = _groupPartsByActress
+                ? $"Showing {_filteredParts.Count} / {_totalCategoryParts} across {_visibleActressGroupCount} actresses — {ActiveSlot?.ShortLabel}"
+                : $"Showing {_filteredParts.Count} / {_totalCategoryParts} cached — {ActiveSlot?.ShortLabel}";
+            GUILayout.Label(partSummary, _smallLabelStyle);
+
+            // Virtualized scroll list: renders only the ~25 visible rows even with 1,000+ bodies!
+            const float rowHeight = 25f;
+            const float rowStride = 27f;
+            int totalRows = _virtualPartRows.Count;
+            if (Event.current.type == EventType.Layout)
+            {
+                if (totalRows > 0)
+                {
+                    float viewHeight = Mathf.Max(220f, Screen.height - 280f);
+                    _partsVisFirst = Mathf.Clamp(Mathf.FloorToInt(_partsScroll.y / rowStride) - 2, 0, totalRows - 1);
+                    _partsVisLast = Mathf.Clamp(Mathf.CeilToInt((_partsScroll.y + viewHeight) / rowStride) + 4, 0, totalRows - 1);
+                }
+                else
+                {
+                    _partsVisFirst = 0;
+                    _partsVisLast = -1;
+                }
+            }
+            int firstIdx = _partsVisFirst;
+            int lastIdx = Mathf.Min(_partsVisLast, totalRows - 1);
 
             _partsScroll = GUILayout.BeginScrollView(_partsScroll);
-            string activeId = GetActiveSlotId(_selectedCategory);
-            for (int i = 0; i < _filteredParts.Count; i++)
+            if (totalRows > 0 && lastIdx >= firstIdx)
             {
-                var p = _filteredParts[i];
-                bool isSelected = string.Equals(activeId, p.partId, StringComparison.OrdinalIgnoreCase);
-                var st = isSelected ? _btnActiveStyle : _btnStyle;
-                st.alignment = TextAnchor.MiddleLeft;
-                if (GUILayout.Button(p.displayName, st, GUILayout.Height(23)))
+                if (firstIdx > 0)
+                    GUILayout.Space(firstIdx * rowStride);
+
+                string activeId = GetActiveSlotId(_selectedCategory);
+                for (int i = firstIdx; i <= lastIdx; i++)
                 {
-                    if (_selectedCategory == PartCategory.Body)
-                        StartCoroutine(LoadBodyTask(p));
+                    var row = _virtualPartRows[i];
+                    if (row.IsHeader)
+                    {
+                        var hst = row.IsExpanded ? _btnActiveStyle : _btnStyle;
+                        hst.alignment = TextAnchor.MiddleLeft;
+                        if (GUILayout.Button(row.Label, hst, GUILayout.Height(rowHeight)))
+                        {
+                            if (!_expandedActressGroups.Remove(row.GroupKey))
+                                _expandedActressGroups.Add(row.GroupKey);
+                            _partsDirty = true;
+                        }
+                    }
                     else
-                        StartCoroutine(AttachPartTask(p));
+                    {
+                        var p = row.Part;
+                        bool isSelected = string.Equals(activeId, p.partId, StringComparison.OrdinalIgnoreCase);
+                        var st = isSelected ? _btnActiveStyle : _btnStyle;
+                        st.alignment = TextAnchor.MiddleLeft;
+                        if (GUILayout.Button(row.Label, st, GUILayout.Height(rowHeight)))
+                        {
+                            if (_selectedCategory == PartCategory.Body)
+                                StartCoroutine(LoadBodyTask(p));
+                            else
+                                StartCoroutine(AttachPartTask(p));
+                        }
+                    }
                 }
+
+                if (lastIdx < totalRows - 1)
+                    GUILayout.Space((totalRows - 1 - lastIdx) * rowStride);
             }
             GUILayout.EndScrollView();
         }
@@ -1140,13 +1962,51 @@ namespace AgaViewer.Viewer
         {
             if (_animPlayer == null) return;
 
+            // Main Animation Category Tabs (rearranged with Home first for easy browsing)
             GUILayout.BeginHorizontal();
-            SetClipFilterButton("All", 0);
             SetClipFilterButton("Home", 1);
-            SetClipFilterButton("Hangar", 2);
             SetClipFilterButton("Battle", 3);
+            SetClipFilterButton("Demos", 5);
             SetClipFilterButton("Skills", 4);
+            SetClipFilterButton("Hangar", 2);
+            SetClipFilterButton("All", 0);
             GUILayout.EndHorizontal();
+
+            // Contextual Sub-Tabs inside the active animation category
+            DrawAnimSubFilterBar();
+
+            // One-click Home Pose / Battle Intro / Battle Win shortcuts (Free Camera default; optional Demo Cam toggle)
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("▶ Home", _btnStyle, GUILayout.Height(24)))
+                StartCoroutine(PlayDefaultHomePoseShortcutTask());
+            if (GUILayout.Button("▶ Intro", _btnStyle, GUILayout.Height(24)))
+                StartCoroutine(PlayBattleDemoShortcutTask(isWin: false));
+            if (GUILayout.Button("▶ Win", _btnStyle, GUILayout.Height(24)))
+                StartCoroutine(PlayBattleDemoShortcutTask(isWin: true));
+            if (_demoCam != null)
+            {
+                bool nextDemoCam = GUILayout.Toggle(_demoCam.AutoDemoCameraEnabled, " Demo Cam", GUILayout.Width(96));
+                if (nextDemoCam != _demoCam.AutoDemoCameraEnabled)
+                {
+                    _demoCam.AutoDemoCameraEnabled = nextDemoCam;
+                    if (!nextDemoCam) _demoCam.StopDemoCamera();
+                    else _demoCam.BindClipPlayback(_animPlayer, ActiveSlot?.Assembler?.CharacterRoot?.transform);
+                }
+                if (_demoCam.ActiveMode != DemoCameraMode.None && GUILayout.Button("Free", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(24)))
+                    _demoCam.StopDemoCamera();
+            }
+            GUILayout.EndHorizontal();
+
+            // Replay embedded stage cutscene camera if a Gacha Cut-in stage (cut_gacha_chr_*) is loaded
+            if (_stageLoader != null && _stageLoader.HasStage && _stageLoader.CurrentStage != null &&
+                _stageLoader.CurrentStage.category == StageCategory.GachaStage && _demoCam != null)
+            {
+                if (GUILayout.Button("▶ Play Loaded Gacha Cutscene Camera", _btnStyle, GUILayout.Height(24)))
+                {
+                    if (!_demoCam.PlayStageCutsceneCamera(_stageLoader.StageRoot, _stageLoader.CurrentStage.stageId))
+                        _statusText = "Loaded Gacha stage has no embedded camera animation.";
+                }
+            }
 
             GUILayout.BeginHorizontal();
             bool nextHide = GUILayout.Toggle(_hideGearSubClips, " Hide gear-only");
@@ -1156,14 +2016,35 @@ namespace AgaViewer.Viewer
                 _clipsDirty = true;
             }
             _animPlayer.AutoChainEntryToLoop = GUILayout.Toggle(_animPlayer.AutoChainEntryToLoop, " Entry→Loop");
-            if (_slots.Count > 1)
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal();
+            _animPlayer.AutoPairedFaceExpression = GUILayout.Toggle(_animPlayer.AutoPairedFaceExpression, " Auto Paired Face");
+            bool nextGfx = GUILayout.Toggle(_specialGfxEnabled, " Special GFX");
+            if (nextGfx != _specialGfxEnabled)
             {
-                if (GUILayout.Button("Play All", _resetBtnStyle, GUILayout.Width(54)))
-                    foreach (var s in _slots) s.AnimPlayer?.SetPlaying(true);
-                if (GUILayout.Button("Pause All", _resetBtnStyle, GUILayout.Width(62)))
-                    foreach (var s in _slots) s.AnimPlayer?.SetPlaying(false);
+                SetSpecialGfxEnabled(nextGfx);
             }
             GUILayout.EndHorizontal();
+
+            if (_specialGfxEnabled)
+            {
+                if (DrawSliderWithReset("FX Scale", ref _specialGfxScale, 0.1f, 2.5f, 1.0f))
+                {
+                    for (int i = 0; i < _slots.Count; i++)
+                        _slots[i].EffectPlayer?.SetEffectScale(_specialGfxScale);
+                }
+            }
+
+            if (_slots.Count > 1)
+            {
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("Play All Actresses", _resetBtnStyle, GUILayout.Height(19)))
+                    foreach (var s in _slots) s.AnimPlayer?.SetPlaying(true);
+                if (GUILayout.Button("Pause All", _resetBtnStyle, GUILayout.Height(19)))
+                    foreach (var s in _slots) s.AnimPlayer?.SetPlaying(false);
+                GUILayout.EndHorizontal();
+            }
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("Search:", _smallLabelStyle, GUILayout.Width(46));
@@ -1179,60 +2060,159 @@ namespace AgaViewer.Viewer
                 _clipsDirty = true;
             }
             if (GUILayout.Button("Stop", _resetBtnStyle, GUILayout.Width(44)))
+            {
                 _animPlayer.Stop();
+                ActiveSlot?.EffectPlayer?.StopEffects();
+                _demoCam?.StopDemoCamera();
+            }
             GUILayout.EndHorizontal();
 
-            if (_clipsDirty)
+            if (_clipsDirty && Event.current.type == EventType.Layout)
                 RebuildFilteredClips();
 
-            GUILayout.Label($"Showing {_filteredClipPacks.Count} packs/clips — targeting {ActiveSlot?.ShortLabel}", _smallLabelStyle);
+            string fxTag = _specialGfxEnabled && !string.IsNullOrEmpty(ActiveSlot?.EffectPlayer?.ActiveEffectId)
+                ? $" | FX: {ActiveSlot.EffectPlayer.ActiveEffectId}"
+                : string.Empty;
+            GUILayout.Label($"Showing {_filteredClipPacks.Count} packs/clips — {ActiveSlot?.ShortLabel}{fxTag}", _smallLabelStyle);
 
-            _clipsScroll = GUILayout.BeginScrollView(_clipsScroll);
-            for (int i = 0; i < _filteredClipPacks.Count; i++)
+            // Virtualized clip scroll list: constant O(1) IMGUI cost even with thousands of clips!
+            const float clipRowH = 25f;
+            const float clipRowStride = 27f;
+            int totalClipRows = _virtualClipRows.Count;
+            if (Event.current.type == EventType.Layout)
             {
-                var pack = _filteredClipPacks[i];
-                if (pack.IsSingle)
+                if (totalClipRows > 0)
                 {
-                    var entry = pack.VisibleClips[0];
-                    bool active = _animPlayer.CurrentClipName == entry.Info.RawName;
-                    var st = active ? _btnActiveStyle : _btnStyle;
-                    st.alignment = TextAnchor.MiddleLeft;
-                    if (GUILayout.Button(entry.Info.DisplayLabel, st, GUILayout.Height(23)))
-                        StartCoroutine(PlayClipTask(entry.BundleFile, entry.AssetPath));
+                    float clipViewH = Mathf.Max(220f, Screen.height - 250f);
+                    _clipsVisFirst = Mathf.Clamp(Mathf.FloorToInt(_clipsScroll.y / clipRowStride) - 2, 0, totalClipRows - 1);
+                    _clipsVisLast = Mathf.Clamp(Mathf.CeilToInt((_clipsScroll.y + clipViewH) / clipRowStride) + 4, 0, totalClipRows - 1);
                 }
                 else
                 {
-                    bool expanded = _expandedClipPackIdx == i;
-                    var st = expanded ? _btnActiveStyle : _btnStyle;
-                    st.alignment = TextAnchor.MiddleLeft;
-                    string label = (expanded ? "▼ " : "▶ ") + pack.PackHeader + $" [{pack.VisibleClips.Count}]";
-                    if (GUILayout.Button(label, st, GUILayout.Height(23)))
-                        _expandedClipPackIdx = expanded ? -1 : i;
+                    _clipsVisFirst = 0;
+                    _clipsVisLast = -1;
+                }
+            }
+            int cFirst = _clipsVisFirst;
+            int cLast = Mathf.Min(_clipsVisLast, totalClipRows - 1);
 
-                    if (expanded)
+            _clipsScroll = GUILayout.BeginScrollView(_clipsScroll);
+            if (totalClipRows > 0 && cLast >= cFirst)
+            {
+                if (cFirst > 0)
+                    GUILayout.Space(cFirst * clipRowStride);
+
+                for (int i = cFirst; i <= cLast; i++)
+                {
+                    var row = _virtualClipRows[i];
+                    if (row.IsPackHeader)
                     {
-                        for (int c = 0; c < pack.VisibleClips.Count; c++)
+                        var st = row.IsExpanded ? _btnActiveStyle : _btnStyle;
+                        st.alignment = TextAnchor.MiddleLeft;
+                        if (GUILayout.Button(row.HeaderLabel, st, GUILayout.Height(clipRowH)))
                         {
-                            var entry = pack.VisibleClips[c];
-                            bool active = _animPlayer.CurrentClipName == entry.Info.RawName;
-                            var cst = active ? _btnActiveStyle : _btnStyle;
-                            cst.alignment = TextAnchor.MiddleLeft;
-                            if (GUILayout.Button("   • " + entry.Info.DisplayLabel, cst, GUILayout.Height(21)))
-                                StartCoroutine(PlayClipTask(entry.BundleFile, entry.AssetPath));
+                            _expandedClipPackIdx = row.IsExpanded ? -1 : row.PackIndex;
+                            _clipsDirty = true;
                         }
                     }
+                    else
+                    {
+                        var entry = row.Entry;
+                        bool active = _animPlayer.CurrentClipName == entry.Info.RawName;
+                        var cst = active ? _btnActiveStyle : _btnStyle;
+                        cst.alignment = TextAnchor.MiddleLeft;
+                        bool isNested = row.PackIndex >= 0 && row.PackIndex < _filteredClipPacks.Count && !_filteredClipPacks[row.PackIndex].IsSingle;
+                        string btnText = isNested ? "   • " + entry.Info.DisplayLabel : entry.Info.DisplayLabel;
+                        if (GUILayout.Button(btnText, cst, GUILayout.Height(clipRowH)))
+                            StartCoroutine(PlayClipTask(entry.BundleFile, entry.AssetPath));
+                    }
                 }
+
+                if (cLast < totalClipRows - 1)
+                    GUILayout.Space((totalClipRows - 1 - cLast) * clipRowStride);
             }
             GUILayout.EndScrollView();
         }
 
+        private void SetSpecialGfxEnabled(bool enabled)
+        {
+            _specialGfxEnabled = enabled;
+            for (int i = 0; i < _slots.Count; i++)
+                _slots[i].EffectPlayer?.SetEffectsEnabled(enabled);
+        }
+
+        private void DrawAnimSubFilterBar()
+        {
+            GUILayout.BeginHorizontal();
+            switch (_clipFilterMode)
+            {
+                case 1: // Home
+                    SetClipSubFilterButton("All", 0);
+                    SetClipSubFilterButton("Idle / Poses", 1);
+                    SetClipSubFilterButton("Reactions", 2);
+                    SetClipSubFilterButton("Loops", 3);
+                    break;
+                case 3: // Battle
+                    SetClipSubFilterButton("All", 0);
+                    SetClipSubFilterButton("Shot", 1);
+                    SetClipSubFilterButton("Melee", 2);
+                    SetClipSubFilterButton("Move", 3);
+                    break;
+                case 5: // Demos
+                    SetClipSubFilterButton("All", 0);
+                    SetClipSubFilterButton("Intro", 1);
+                    SetClipSubFilterButton("Win", 2);
+                    SetClipSubFilterButton("Loop", 3);
+                    break;
+                case 4: // Skills
+                    SetClipSubFilterButton("All", 0);
+                    SetClipSubFilterButton("SP Skills", 1);
+                    SetClipSubFilterButton("Gear / Etc", 2);
+                    break;
+                case 2: // Hangar
+                    SetClipSubFilterButton("All", 0);
+                    SetClipSubFilterButton("Idle", 1);
+                    SetClipSubFilterButton("Action", 2);
+                    break;
+            }
+
+            if (_clipFilterMode == 3 || _clipFilterMode == 4 || _clipFilterMode == 5 || _clipFilterMode == 0)
+            {
+                bool nextOnlyAct = GUILayout.Toggle(_onlyActiveActressClips, " Active Only", GUILayout.Width(86));
+                if (nextOnlyAct != _onlyActiveActressClips)
+                {
+                    _onlyActiveActressClips = nextOnlyAct;
+                    _clipsScroll = Vector2.zero;
+                    _clipsDirty = true;
+                }
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        private void SetClipSubFilterButton(string label, int subMode)
+        {
+            if (GUILayout.Button(label, _clipSubFilter == subMode ? _btnActiveStyle : _btnStyle, GUILayout.Height(19)))
+            {
+                if (_clipSubFilter != subMode)
+                {
+                    _clipSubFilter = subMode;
+                    _clipsScroll = Vector2.zero;
+                    _expandedClipPackIdx = -1;
+                    _clipsDirty = true;
+                }
+            }
+        }
+
         private void SetClipFilterButton(string label, int mode)
         {
-            if (GUILayout.Button(label, _clipFilterMode == mode ? _btnActiveStyle : _btnStyle))
+            if (GUILayout.Button(label, _clipFilterMode == mode ? _btnActiveStyle : _btnStyle, GUILayout.Height(21)))
             {
                 if (_clipFilterMode != mode)
                 {
                     _clipFilterMode = mode;
+                    _clipSubFilter = 0;
+                    _clipsScroll = Vector2.zero;
+                    _expandedClipPackIdx = -1;
                     _clipsDirty = true;
                 }
             }
@@ -1246,6 +2226,7 @@ namespace AgaViewer.Viewer
                 case 2: return cat == AnimCategory.Hangar;
                 case 3: return cat == AnimCategory.BattleMove || cat == AnimCategory.BattleAttack;
                 case 4: return cat == AnimCategory.SkillAndSp;
+                case 5: return cat == AnimCategory.BattleDemo;
                 default: return true;
             }
         }
@@ -1258,6 +2239,12 @@ namespace AgaViewer.Viewer
             slot.AnimPlayer.ClearBlendShapeOverrides();
             _cheekBlush = preset.CheekBlush;
             ApplyLighting();
+
+            if (slot.ActiveFacePresetIdx > 0 && slot.Assembler != null)
+            {
+                slot.Assembler.UseBlendShapeFaceInBattle = true;
+                slot.Assembler.SetFaceRigMode(useHomeBlendShapeFace: true);
+            }
 
             var face = slot.Assembler?.FaceRenderer;
             if (face == null || face.sharedMesh == null) return;
@@ -1276,7 +2263,11 @@ namespace AgaViewer.Viewer
             var slot = ActiveSlot;
             if (slot == null || _assembler == null) return;
 
-            bool nextUseHomFace = GUILayout.Toggle(_assembler.UseBlendShapeFaceInBattle, " Keep 19-BlendShape Face in Battle Mode");
+            slot.AnimPlayer.AutoPairedFaceExpression = GUILayout.Toggle(
+                slot.AnimPlayer.AutoPairedFaceExpression,
+                $" Auto Paired Face ({slot.AnimPlayer.ActiveAutoExpressionLabel})");
+
+            bool nextUseHomFace = GUILayout.Toggle(_assembler.UseBlendShapeFaceInBattle, " High-Detail 19-BlendShape Face in Battle Mode");
             if (nextUseHomFace != _assembler.UseBlendShapeFaceInBattle)
             {
                 _assembler.UseBlendShapeFaceInBattle = nextUseHomFace;
@@ -1332,16 +2323,18 @@ namespace AgaViewer.Viewer
                 return;
             }
 
-            GUILayout.Label($"Face: {face.gameObject.name} ({face.sharedMesh.blendShapeCount} shapes)", _smallLabelStyle);
+            string faceTitle = _assembler.CurrentFace != null ? _assembler.CurrentFace.displayName : face.gameObject.name;
+            GUILayout.Label($"Face: {faceTitle} ({face.sharedMesh.blendShapeCount} shapes)", _smallLabelStyle);
 
             _faceScroll = GUILayout.BeginScrollView(_faceScroll);
             int count = face.sharedMesh.blendShapeCount;
             for (int i = 0; i < count; i++)
             {
                 string shapeName = face.sharedMesh.GetBlendShapeName(i);
+                string shapeLabel = FormatBlendShapeLabel(shapeName);
                 float curr = face.GetBlendShapeWeight(i);
                 GUILayout.BeginHorizontal();
-                GUILayout.Label(shapeName, _smallLabelStyle, GUILayout.Width(122));
+                GUILayout.Label(shapeLabel, _smallLabelStyle, GUILayout.Width(148));
                 float next = GUILayout.HorizontalSlider(curr, 0f, 100f);
                 GUILayout.Label($"{next:F0}", _smallLabelStyle, GUILayout.Width(26));
                 if (GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22)))
@@ -1349,15 +2342,147 @@ namespace AgaViewer.Viewer
                 GUILayout.EndHorizontal();
 
                 if (Mathf.Abs(next - curr) > 0.1f)
+                {
+                    if (!_assembler.UseBlendShapeFaceInBattle)
+                    {
+                        _assembler.UseBlendShapeFaceInBattle = true;
+                        _assembler.SetFaceRigMode(useHomeBlendShapeFace: true);
+                    }
                     slot.AnimPlayer.SetBlendShapeOverride(i, next);
+                }
             }
             GUILayout.EndScrollView();
+        }
+
+        private static string FormatBlendShapeLabel(string rawName)
+        {
+            if (string.IsNullOrEmpty(rawName)) return "Shape";
+            switch (rawName.ToLowerInvariant())
+            {
+                case "brow_joy": return "Brow: Happy";
+                case "brow_sad": return "Brow: Sad / Worried";
+                case "brow_angry": return "Brow: Angry";
+                case "brow_huh": return "Brow: Confused";
+                case "eyes_pati": return "Eyes: Closed / Blink";
+                case "eyes_joy": return "Eyes: Happy Smile";
+                case "eyes_surprised": return "Eyes: Surprised";
+                case "eyes_huh": return "Eyes: Half-Lidded";
+                case "eyes_wobbly": return "Eyes: Wobbly / Flustered";
+                case "eyes_left": return "Eyes: Look Left";
+                case "eyes_right": return "Eyes: Look Right";
+                case "eyes_up": return "Eyes: Look Up";
+                case "eyes_down": return "Eyes: Look Down";
+                case "mouth_smile": return "Mouth: Gentle Smile";
+                case "mouth_joy": return "Mouth: Big Happy";
+                case "mouth_sad": return "Mouth: Sad / Frown";
+                case "mouth_surprised": return "Mouth: Surprised (O)";
+                case "mouth_paku1": return "Mouth: Open Small";
+                case "mouth_paku2": return "Mouth: Open Wide";
+                default:
+                    // Fallback: prettify snake_case -> Title Case
+                    string[] tokens = rawName.Split(new[] { '_', '.' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int i = 0; i < tokens.Length; i++)
+                    {
+                        if (tokens[i].Length > 0)
+                            tokens[i] = char.ToUpperInvariant(tokens[i][0]) + tokens[i].Substring(1);
+                    }
+                    return string.Join(" ", tokens);
+            }
         }
 
         private void DrawSceneTab()
         {
             var slot = ActiveSlot;
             _sceneScroll = GUILayout.BeginScrollView(_sceneScroll);
+
+            // 0. BGM Music Player (vgmstream CRIWARE HCA -> Unity AudioClip)
+            if (_bgmPlayer != null && _catalog != null && _catalog.BgmTracks != null && _catalog.BgmTracks.Count > 0)
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"BGM Player ({_catalog.BgmTracks.Count} tracks)", _headerStyle);
+                if (GUILayout.Button("Home", _resetBtnStyle, GUILayout.Width(48))) _bgmPlayer.PlayById("bgm01");
+                if (GUILayout.Button("Hangar", _resetBtnStyle, GUILayout.Width(54))) _bgmPlayer.PlayById("bgm02");
+                if (GUILayout.Button("Lounge", _resetBtnStyle, GUILayout.Width(54))) _bgmPlayer.PlayById("bgm03");
+                GUILayout.EndHorizontal();
+
+                string nowTitle = _bgmPlayer.CurrentTrack != null ? _bgmPlayer.CurrentTrack.displayName : "(Stopped)";
+                if (_bgmPlayer.IsLoading) nowTitle = "Decoding via vgmstream...";
+                GUILayout.Label($"Now Playing: {nowTitle}", _smallLabelStyle);
+                if (!string.IsNullOrEmpty(_bgmPlayer.StatusMessage))
+                    GUILayout.Label(_bgmPlayer.StatusMessage, _smallLabelStyle);
+
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("◀ Prev", _btnStyle, GUILayout.Height(20))) _bgmPlayer.PrevTrack();
+                if (GUILayout.Button(_bgmPlayer.IsPlaying ? "⏸ Pause" : "▶ Play", _btnActiveStyle, GUILayout.Height(20))) _bgmPlayer.TogglePlayPause();
+                if (GUILayout.Button("Next ▶", _btnStyle, GUILayout.Height(20))) _bgmPlayer.NextTrack();
+                if (GUILayout.Button(_bgmPlayer.Muted ? "Unmute" : "Mute", _bgmPlayer.Muted ? _btnActiveStyle : _resetBtnStyle, GUILayout.Width(56), GUILayout.Height(20)))
+                    _bgmPlayer.Muted = !_bgmPlayer.Muted;
+                GUILayout.EndHorizontal();
+
+                float bgmVol = _bgmPlayer.Volume;
+                if (DrawSliderWithReset("BGM Volume", ref bgmVol, 0f, 1f, 0.35f))
+                    _bgmPlayer.Volume = bgmVol;
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Track:", _smallLabelStyle, GUILayout.Width(42));
+                string nextBgmSearch = GUILayout.TextField(_bgmSearch);
+                if (nextBgmSearch != _bgmSearch)
+                {
+                    _bgmSearch = nextBgmSearch;
+                    _bgmScroll = Vector2.zero;
+                    _bgmListDirty = true;
+                }
+                if (!string.IsNullOrEmpty(_bgmSearch) && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22)))
+                {
+                    _bgmSearch = string.Empty;
+                    _bgmScroll = Vector2.zero;
+                    _bgmListDirty = true;
+                }
+                GUILayout.EndHorizontal();
+
+                if (_bgmListDirty && Event.current.type == EventType.Layout)
+                    RebuildFilteredBgmList();
+
+                const float bgmRowH = 21f;
+                const float bgmRowStride = 23f;
+                int totalBgm = _filteredBgmIndices.Count;
+                if (Event.current.type == EventType.Layout)
+                {
+                    if (totalBgm > 0)
+                    {
+                        _bgmVisFirst = Mathf.Clamp(Mathf.FloorToInt(_bgmScroll.y / bgmRowStride) - 2, 0, totalBgm - 1);
+                        _bgmVisLast = Mathf.Clamp(Mathf.CeilToInt((_bgmScroll.y + 110f) / bgmRowStride) + 3, 0, totalBgm - 1);
+                    }
+                    else
+                    {
+                        _bgmVisFirst = 0;
+                        _bgmVisLast = -1;
+                    }
+                }
+                int bFirst = _bgmVisFirst;
+                int bLast = Mathf.Min(_bgmVisLast, totalBgm - 1);
+
+                _bgmScroll = GUILayout.BeginScrollView(_bgmScroll, GUILayout.Height(105));
+                if (totalBgm > 0 && bLast >= bFirst)
+                {
+                    if (bFirst > 0)
+                        GUILayout.Space(bFirst * bgmRowStride);
+                    for (int i = bFirst; i <= bLast; i++)
+                    {
+                        int trackIdx = _filteredBgmIndices[i];
+                        var tr = _catalog.BgmTracks[trackIdx];
+                        bool isCurr = _bgmPlayer.CurrentIndex == trackIdx;
+                        var st = isCurr ? _btnActiveStyle : _btnStyle;
+                        st.alignment = TextAnchor.MiddleLeft;
+                        if (GUILayout.Button(tr.displayName, st, GUILayout.Height(bgmRowH)))
+                            _bgmPlayer.PlayIndex(trackIdx);
+                    }
+                    if (bLast < totalBgm - 1)
+                        GUILayout.Space((totalBgm - 1 - bLast) * bgmRowStride);
+                }
+                GUILayout.EndScrollView();
+                GUILayout.Space(8);
+            }
 
             // 1. In-Game 3D Stage Background
             GUILayout.BeginHorizontal();
@@ -1376,43 +2501,73 @@ namespace AgaViewer.Viewer
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("All", _stageFilterMode == 0 ? _btnActiveStyle : _btnStyle)) _stageFilterMode = 0;
-            if (GUILayout.Button("Home", _stageFilterMode == 1 ? _btnActiveStyle : _btnStyle)) _stageFilterMode = 1;
-            if (GUILayout.Button("Hangar", _stageFilterMode == 2 ? _btnActiveStyle : _btnStyle)) _stageFilterMode = 2;
-            if (GUILayout.Button("Battle", _stageFilterMode == 3 ? _btnActiveStyle : _btnStyle)) _stageFilterMode = 3;
-            if (GUILayout.Button("Sky/Etc", _stageFilterMode == 4 ? _btnActiveStyle : _btnStyle)) _stageFilterMode = 4;
+            if (GUILayout.Button("All", _stageFilterMode == 0 ? _btnActiveStyle : _btnStyle) && _stageFilterMode != 0) { _stageFilterMode = 0; _stageListScroll = Vector2.zero; _stagesDirty = true; }
+            if (GUILayout.Button("Home", _stageFilterMode == 1 ? _btnActiveStyle : _btnStyle) && _stageFilterMode != 1) { _stageFilterMode = 1; _stageListScroll = Vector2.zero; _stagesDirty = true; }
+            if (GUILayout.Button("Hangar", _stageFilterMode == 2 ? _btnActiveStyle : _btnStyle) && _stageFilterMode != 2) { _stageFilterMode = 2; _stageListScroll = Vector2.zero; _stagesDirty = true; }
+            if (GUILayout.Button("Battle", _stageFilterMode == 3 ? _btnActiveStyle : _btnStyle) && _stageFilterMode != 3) { _stageFilterMode = 3; _stageListScroll = Vector2.zero; _stagesDirty = true; }
+            if (GUILayout.Button("Sky/Etc", _stageFilterMode == 4 ? _btnActiveStyle : _btnStyle) && _stageFilterMode != 4) { _stageFilterMode = 4; _stageListScroll = Vector2.zero; _stagesDirty = true; }
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("Filter:", _smallLabelStyle, GUILayout.Width(42));
-            _stageSearch = GUILayout.TextField(_stageSearch);
+            string nextStageSearch = GUILayout.TextField(_stageSearch);
+            if (nextStageSearch != _stageSearch)
+            {
+                _stageSearch = nextStageSearch;
+                _stageListScroll = Vector2.zero;
+                _stagesDirty = true;
+            }
             if (!string.IsNullOrEmpty(_stageSearch) && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22)))
+            {
                 _stageSearch = string.Empty;
+                _stageListScroll = Vector2.zero;
+                _stagesDirty = true;
+            }
             GUILayout.EndHorizontal();
 
-            _stageListScroll = GUILayout.BeginScrollView(_stageListScroll, GUILayout.Height(130));
-            if (_catalog != null)
+            if (_stagesDirty && Event.current.type == EventType.Layout)
+                RebuildFilteredStages();
+
+            const float stgRowH = 22f;
+            const float stgRowStride = 24f;
+            int totalStg = _filteredStages.Count;
+            if (Event.current.type == EventType.Layout)
             {
+                if (totalStg > 0)
+                {
+                    _stagesVisFirst = Mathf.Clamp(Mathf.FloorToInt(_stageListScroll.y / stgRowStride) - 2, 0, totalStg - 1);
+                    _stagesVisLast = Mathf.Clamp(Mathf.CeilToInt((_stageListScroll.y + 135f) / stgRowStride) + 3, 0, totalStg - 1);
+                }
+                else
+                {
+                    _stagesVisFirst = 0;
+                    _stagesVisLast = -1;
+                }
+            }
+            int sFirst = _stagesVisFirst;
+            int sLast = Mathf.Min(_stagesVisLast, totalStg - 1);
+
+            _stageListScroll = GUILayout.BeginScrollView(_stageListScroll, GUILayout.Height(130));
+            if (totalStg > 0 && sLast >= sFirst)
+            {
+                if (sFirst > 0)
+                    GUILayout.Space(sFirst * stgRowStride);
+
                 string activeStageId = _stageLoader?.CurrentStage?.stageId;
                 string activeSkyId = _stageLoader?.CurrentSkyBg?.stageId;
-                for (int i = 0; i < _catalog.Stages.Count; i++)
+                for (int i = sFirst; i <= sLast; i++)
                 {
-                    var stg = _catalog.Stages[i];
-                    if (_stageFilterMode == 1 && stg.category != StageCategory.HomeRoom && stg.category != StageCategory.HomeBg) continue;
-                    if (_stageFilterMode == 2 && stg.category != StageCategory.HangarOrUi) continue;
-                    if (_stageFilterMode == 3 && stg.category != StageCategory.BattleStage) continue;
-                    if (_stageFilterMode == 4 && stg.category != StageCategory.HomeBg && stg.category != StageCategory.GachaStage) continue;
-                    if (!string.IsNullOrEmpty(_stageSearch) &&
-                        stg.displayName.IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) < 0)
-                        continue;
-
+                    var stg = _filteredStages[i];
                     bool isSelected = string.Equals(activeStageId, stg.stageId, StringComparison.OrdinalIgnoreCase)
                                    || string.Equals(activeSkyId, stg.stageId, StringComparison.OrdinalIgnoreCase);
                     var st = isSelected ? _btnActiveStyle : _btnStyle;
                     st.alignment = TextAnchor.MiddleLeft;
-                    if (GUILayout.Button(stg.displayName, st, GUILayout.Height(22)))
+                    if (GUILayout.Button(stg.displayName, st, GUILayout.Height(stgRowH)))
                         StartCoroutine(LoadStageTask(stg));
                 }
+
+                if (sLast < totalStg - 1)
+                    GUILayout.Space((totalStg - 1 - sLast) * stgRowStride);
             }
             GUILayout.EndScrollView();
 
@@ -1449,8 +2604,10 @@ namespace AgaViewer.Viewer
                 GUILayout.Space(6);
                 GUILayout.BeginHorizontal();
                 GUILayout.Label($"Placement ({slot.ShortLabel})", _headerStyle);
+                if (GUILayout.Button(_actressMoveMode ? "Move: ON" : "Move [M]", _actressMoveMode ? _btnActiveStyle : _resetBtnStyle, GUILayout.Width(68)))
+                    _actressMoveMode = !_actressMoveMode;
                 slot.Visible = GUILayout.Toggle(slot.Visible, " Visible", GUILayout.Width(64));
-                if (GUILayout.Button("Reset Pos", _resetBtnStyle, GUILayout.Width(70)))
+                if (GUILayout.Button("Reset", _resetBtnStyle, GUILayout.Width(48)))
                 {
                     slot.Position = slot.DefaultPosition;
                     slot.Yaw = slot.DefaultYaw;
@@ -1572,12 +2729,73 @@ namespace AgaViewer.Viewer
         {
             _photoScroll = GUILayout.BeginScrollView(_photoScroll);
 
-            // 1. Shutter (BattleSnapMode.SSExporter-style clean UI-free PNG capture)
+            // 1. Shutter (BattleSnapMode.SSExporter-style clean UI-free high-res PNG capture)
             GUILayout.Label("Photo Studio Shutter", _headerStyle);
+            GetTargetScreenshotSize(out int shotW, out int shotH);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Take Clean Photo (PNG, No UI)", _btnActiveStyle, GUILayout.Height(28)))
+            string[] shotLabels = { "1x", "2x", "4x", "4K", "8K" };
+            for (int i = 0; i < shotLabels.Length; i++)
+            {
+                if (GUILayout.Button(shotLabels[i], _screenshotResMode == i ? _btnActiveStyle : _btnStyle, GUILayout.Height(21)))
+                    _screenshotResMode = i;
+            }
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button($"Take Clean Photo ({shotW}×{shotH} PNG, No UI)", _btnActiveStyle, GUILayout.Height(28)))
                 StartCoroutine(CaptureCleanScreenshotRoutine());
             GUILayout.EndHorizontal();
+
+            // 1b. Live Viewer Render Resolution (SSAA + MSAA + Window Presets)
+            if (_supersampler != null)
+            {
+                GUILayout.Space(8);
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"Viewer Render Quality ({_supersampler.ActiveRenderWidth}×{_supersampler.ActiveRenderHeight})", _headerStyle);
+                if (GUILayout.Button("Reset", _resetBtnStyle, GUILayout.Width(52)))
+                {
+                    _supersampler.SetRenderScale(1.0f);
+                    _supersampler.SetMsaaLevel(4);
+                }
+                GUILayout.EndHorizontal();
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("SSAA:", _smallLabelStyle, GUILayout.Width(44));
+                float[] scales = { 1.0f, 1.25f, 1.5f, 2.0f };
+                string[] scaleNames = { "1.0x", "1.25x", "1.5x", "2.0x" };
+                for (int i = 0; i < scales.Length; i++)
+                {
+                    bool active = Mathf.Abs(_supersampler.RenderScale - scales[i]) < 0.05f;
+                    if (GUILayout.Button(scaleNames[i], active ? _btnActiveStyle : _btnStyle, GUILayout.Height(21)))
+                        _supersampler.SetRenderScale(scales[i]);
+                }
+                GUILayout.EndHorizontal();
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("MSAA:", _smallLabelStyle, GUILayout.Width(44));
+                int[] msaaOpts = { 0, 2, 4, 8 };
+                string[] msaaNames = { "Off", "2x", "4x", "8x" };
+                for (int i = 0; i < msaaOpts.Length; i++)
+                {
+                    bool active = _supersampler.MsaaLevel == msaaOpts[i];
+                    if (GUILayout.Button(msaaNames[i], active ? _btnActiveStyle : _btnStyle, GUILayout.Height(21)))
+                        _supersampler.SetMsaaLevel(msaaOpts[i]);
+                }
+                GUILayout.EndHorizontal();
+
+#if !UNITY_EDITOR
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Window:", _smallLabelStyle, GUILayout.Width(52));
+                if (GUILayout.Button("720p", _btnStyle, GUILayout.Height(20))) Screen.SetResolution(1280, 720, Screen.fullScreen);
+                if (GUILayout.Button("1080p", _btnStyle, GUILayout.Height(20))) Screen.SetResolution(1920, 1080, Screen.fullScreen);
+                if (GUILayout.Button("1440p", _btnStyle, GUILayout.Height(20))) Screen.SetResolution(2560, 1440, Screen.fullScreen);
+                if (GUILayout.Button("4K", _btnStyle, GUILayout.Height(20))) Screen.SetResolution(3840, 2160, Screen.fullScreen);
+                bool nextFs = GUILayout.Toggle(Screen.fullScreen, " Full", GUILayout.Width(48));
+                if (nextFs != Screen.fullScreen)
+                    Screen.fullScreenMode = nextFs ? FullScreenMode.FullScreenWindow : FullScreenMode.Windowed;
+                GUILayout.EndHorizontal();
+#endif
+            }
 
             // 2. Camera Framing, FOV & Roll (BattleSnapMode.CameraCtrl)
             GUILayout.Space(8);
@@ -1692,16 +2910,23 @@ namespace AgaViewer.Viewer
 
             GUILayout.BeginArea(_timelineRect, _panelStyle);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button(player.IsPlaying ? "Pause" : "Play", _btnActiveStyle, GUILayout.Width(54)))
+            if (GUILayout.Button(player.IsPlaying ? "Pause" : "Play", _btnActiveStyle, GUILayout.Width(62), GUILayout.Height(24)))
                 player.SetPlaying(!player.IsPlaying);
-            if (GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(24)))
+            if (GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(28), GUILayout.Height(24)))
+            {
                 player.ReplayFromStart();
+                ActiveSlot?.EffectPlayer?.ReplayActiveEffects();
+            }
 
             GUILayout.Label($"[{ActiveSlot?.ShortLabel}] {player.ActiveStageLabel}  ({player.CurrentTime:F2}s / {player.Duration:F2}s)", _smallLabelStyle);
-            player.Loop = GUILayout.Toggle(player.Loop, " Loop", GUILayout.Width(54));
-            GUILayout.Label($"{player.PlaybackSpeed:F2}x", _smallLabelStyle, GUILayout.Width(36));
-            player.PlaybackSpeed = GUILayout.HorizontalSlider(player.PlaybackSpeed, 0.1f, 2.0f, GUILayout.Width(72));
-            if (GUILayout.Button("1x", _resetBtnStyle, GUILayout.Width(26)))
+            if (GUILayout.Button(_specialGfxEnabled ? "FX: On" : "FX: Off", _specialGfxEnabled ? _btnActiveStyle : _resetBtnStyle, GUILayout.Width(60), GUILayout.Height(24)))
+                SetSpecialGfxEnabled(!_specialGfxEnabled);
+            if (_specialGfxEnabled && GUILayout.Button("FX ↻", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(24)))
+                ActiveSlot?.EffectPlayer?.CycleEffectVariant();
+            player.Loop = GUILayout.Toggle(player.Loop, " Loop", GUILayout.Width(62));
+            GUILayout.Label($"{player.PlaybackSpeed:F2}x", _smallLabelStyle, GUILayout.Width(40));
+            player.PlaybackSpeed = GUILayout.HorizontalSlider(player.PlaybackSpeed, 0.1f, 2.0f, GUILayout.Width(84));
+            if (GUILayout.Button("1x", _resetBtnStyle, GUILayout.Width(30), GUILayout.Height(24)))
                 player.PlaybackSpeed = 1.0f;
             GUILayout.EndHorizontal();
 
@@ -1716,10 +2941,10 @@ namespace AgaViewer.Viewer
         private bool DrawSliderWithReset(string label, ref float value, float min, float max, float defaultValue)
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label(label, _smallLabelStyle, GUILayout.Width(92));
+            GUILayout.Label(label, _smallLabelStyle, GUILayout.Width(116));
             float next = GUILayout.HorizontalSlider(value, min, max);
-            GUILayout.Label($"{next:F2}", _smallLabelStyle, GUILayout.Width(36));
-            if (GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22)))
+            GUILayout.Label($"{next:F2}", _smallLabelStyle, GUILayout.Width(42));
+            if (GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(20)))
                 next = defaultValue;
             GUILayout.EndHorizontal();
 
@@ -1748,19 +2973,72 @@ namespace AgaViewer.Viewer
             }
         }
 
+        private void GetTargetScreenshotSize(out int width, out int height)
+        {
+            int maxDim = Mathf.Min(SystemInfo.maxTextureSize, 8192);
+            switch (_screenshotResMode)
+            {
+                case 0: // 1x Window
+                    width = Screen.width;
+                    height = Screen.height;
+                    break;
+                case 1: // 2x Window
+                    width = Screen.width * 2;
+                    height = Screen.height * 2;
+                    break;
+                case 2: // 4x Window
+                    width = Screen.width * 4;
+                    height = Screen.height * 4;
+                    break;
+                case 3: // 4K UHD
+                    width = 3840;
+                    height = 2160;
+                    break;
+                case 4: // 8K UHD
+                    width = 7680;
+                    height = 4320;
+                    break;
+                default:
+                    width = Screen.width * 2;
+                    height = Screen.height * 2;
+                    break;
+            }
+
+            if (width > maxDim || height > maxDim)
+            {
+                float ratio = Mathf.Min((float)maxDim / width, (float)maxDim / height);
+                width = Mathf.Max(64, Mathf.RoundToInt(width * ratio));
+                height = Mathf.Max(64, Mathf.RoundToInt(height * ratio));
+            }
+        }
+
         private IEnumerator CaptureCleanScreenshotRoutine()
         {
+            GetTargetScreenshotSize(out int targetW, out int targetH);
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
             string dir = Path.Combine(Application.dataPath, "..", "Screenshots");
             Directory.CreateDirectory(dir);
-            string file = Path.Combine(dir, $"aga_photo_{DateTime.Now:yyyyMMdd_HHmmss}.png");
+            string file = Path.Combine(dir, $"aga_photo_{stamp}_{targetW}x{targetH}.png");
 
-            _hidingForScreenshot = true;
             yield return new WaitForEndOfFrame();
-            ScreenCapture.CaptureScreenshot(file);
-            yield return null;
-            _hidingForScreenshot = false;
 
-            _statusText = $"Saved clean photo: {file}";
+            string err = null;
+            if (_supersampler != null && _supersampler.CaptureHighResPng(file, targetW, targetH, out int aw, out int ah, out err))
+            {
+                _statusText = $"Saved {aw}×{ah} clean photo: {file}";
+            }
+            else
+            {
+                // Fallback to Unity ScreenCapture if offscreen RT allocation fails on low-VRAM GPUs
+                _hidingForScreenshot = true;
+                yield return new WaitForEndOfFrame();
+                ScreenCapture.CaptureScreenshot(file, _screenshotResMode == 0 ? 1 : 2);
+                yield return null;
+                _hidingForScreenshot = false;
+                _statusText = string.IsNullOrEmpty(err)
+                    ? $"Saved clean photo: {file}"
+                    : $"Saved fallback photo ({err}): {file}";
+            }
         }
 
         private void OnDestroy()

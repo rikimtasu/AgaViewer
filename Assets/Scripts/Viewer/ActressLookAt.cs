@@ -4,37 +4,58 @@ namespace AgaViewer.Viewer
 {
     /// <summary>
     /// Photo Mode head/neck Look-At Camera controller modeled on AliceAvatar's setIkLookAt
-    /// (weightClamp = 0.68). Runs in LateUpdate after Animator evaluation so an actress
-    /// naturally looks toward the viewer camera while posing.
+    /// (weightClamp = 0.68). Safely tracks base local rotations so it NEVER accumulates spin
+    /// in T-pose or when animations are paused, and cleanly restores the pose when disabled.
     /// </summary>
     [DefaultExecutionOrder(50)]
     public sealed class ActressLookAt : MonoBehaviour
     {
         public bool Enabled;
         [Range(0f, 1f)] public float Weight = 0.68f;
-        public float MaxYawAngle = 60f;
-        public float MaxPitchAngle = 35f;
+        public float MaxYawAngle = 55f;
+        public float MaxPitchAngle = 30f;
 
-        private Transform _neck;
-        private Transform _head;
+        private struct BoneState
+        {
+            public Transform Bone;
+            public Quaternion BaseLocalRot;
+            public Quaternion LastOutputLocalRot;
+            public bool HasApplied;
+        }
+
+        private BoneState _neck;
+        private BoneState _head;
         private Camera _cam;
 
         public void Bind(Transform characterRoot)
         {
-            _neck = null;
-            _head = null;
+            _neck = default;
+            _head = default;
             if (characterRoot == null) return;
 
             foreach (var tr in characterRoot.GetComponentsInChildren<Transform>(true))
             {
-                if (tr.name == "Body_4_neck") _neck = tr;
-                else if (tr.name == "Body_5_head") _head = tr;
+                if (tr.name == "Body_4_neck")
+                {
+                    _neck = new BoneState { Bone = tr, BaseLocalRot = tr.localRotation, LastOutputLocalRot = tr.localRotation };
+                }
+                else if (tr.name == "Body_5_head")
+                {
+                    _head = new BoneState { Bone = tr, BaseLocalRot = tr.localRotation, LastOutputLocalRot = tr.localRotation };
+                }
             }
         }
 
         private void LateUpdate()
         {
-            if (!Enabled || Weight <= 0.01f || _head == null)
+            if (!Enabled || Weight <= 0.01f)
+            {
+                RestoreIfApplied(ref _neck);
+                RestoreIfApplied(ref _head);
+                return;
+            }
+
+            if (_head.Bone == null)
                 return;
 
             if (_cam == null)
@@ -42,40 +63,81 @@ namespace AgaViewer.Viewer
             if (_cam == null)
                 return;
 
-            ApplyLookAtBone(_neck, Weight * 0.35f, MaxYawAngle * 0.5f, MaxPitchAngle * 0.5f);
-            ApplyLookAtBone(_head, Weight * 0.65f, MaxYawAngle, MaxPitchAngle);
-        }
+            // Step 1: Recover the clean pre-look-at local pose (so T-pose / paused clips never accumulate rotation!)
+            SyncBasePose(ref _neck);
+            SyncBasePose(ref _head);
 
-        private void ApplyLookAtBone(Transform bone, float w, float maxYaw, float maxPitch)
-        {
-            if (bone == null || bone.parent == null || w <= 0.001f)
-                return;
-
-            Vector3 toCam = _cam.transform.position - bone.position;
+            // Step 2: Compute desired yaw/pitch toward the camera relative to character root forward
+            Vector3 toCam = _cam.transform.position - _head.Bone.position;
             if (toCam.sqrMagnitude < 0.001f)
                 return;
 
-            // Convert world target direction into bone's current local space relative to character root forward
             Vector3 desiredWorldDir = toCam.normalized;
-            Vector3 currForward = transform.forward;
-            Vector3 flatCurr = new Vector3(currForward.x, 0f, currForward.z).normalized;
-            Vector3 flatDes = new Vector3(desiredWorldDir.x, 0f, desiredWorldDir.z).normalized;
-            if (flatCurr.sqrMagnitude < 0.001f || flatDes.sqrMagnitude < 0.001f)
+            Vector3 flatFwd = new Vector3(transform.forward.x, 0f, transform.forward.z);
+            Vector3 flatDes = new Vector3(desiredWorldDir.x, 0f, desiredWorldDir.z);
+            if (flatFwd.sqrMagnitude < 0.001f || flatDes.sqrMagnitude < 0.001f)
                 return;
 
-            float yaw = Vector3.SignedAngle(flatCurr, flatDes, Vector3.up);
-            float pitch = -Mathf.Asin(Mathf.Clamp(desiredWorldDir.y, -0.95f, 0.95f)) * Mathf.Rad2Deg;
+            flatFwd.Normalize();
+            flatDes.Normalize();
 
-            // Only engage look-at if camera is roughly in front hemisphere of the actress
+            float yaw = Vector3.SignedAngle(flatFwd, flatDes, Vector3.up);
+            // Only turn head when camera is roughly in front of the actress
             if (Mathf.Abs(yaw) > 115f)
+            {
+                _neck.HasApplied = false;
+                _head.HasApplied = false;
                 return;
+            }
 
-            yaw = Mathf.Clamp(yaw, -maxYaw, maxYaw);
-            pitch = Mathf.Clamp(pitch, -maxPitch, maxPitch);
+            float pitch = -Mathf.Asin(Mathf.Clamp(desiredWorldDir.y, -0.95f, 0.95f)) * Mathf.Rad2Deg;
+            float clampedYaw = Mathf.Clamp(yaw, -MaxYawAngle, MaxYawAngle);
+            float clampedPitch = Mathf.Clamp(pitch, -MaxPitchAngle, MaxPitchAngle);
 
-            Quaternion worldDelta = Quaternion.AngleAxis(yaw * w, Vector3.up) *
-                                    Quaternion.AngleAxis(pitch * w, transform.right);
-            bone.rotation = worldDelta * bone.rotation;
+            // Step 3: Apply cleanly to neck (35%) and head (65%) on top of the clean base pose
+            ApplyDelta(ref _neck, clampedYaw * Weight * 0.35f, clampedPitch * Weight * 0.35f);
+            ApplyDelta(ref _head, clampedYaw * Weight * 0.65f, clampedPitch * Weight * 0.65f);
+        }
+
+        private static void SyncBasePose(ref BoneState state)
+        {
+            if (state.Bone == null) return;
+
+            if (state.HasApplied)
+            {
+                // If no Animator overwrote the bone since our last LateUpdate, restore the saved clean BaseLocalRot.
+                // If an Animator DID move the bone this frame, adopt the new animated localRotation as BaseLocalRot.
+                float angleDiff = Quaternion.Angle(state.Bone.localRotation, state.LastOutputLocalRot);
+                if (angleDiff < 0.001f)
+                    state.Bone.localRotation = state.BaseLocalRot;
+                else
+                    state.BaseLocalRot = state.Bone.localRotation;
+            }
+            else
+            {
+                state.BaseLocalRot = state.Bone.localRotation;
+            }
+        }
+
+        private void ApplyDelta(ref BoneState state, float yawDeg, float pitchDeg)
+        {
+            if (state.Bone == null || state.Bone.parent == null) return;
+
+            Quaternion worldDelta = Quaternion.AngleAxis(yawDeg, Vector3.up) *
+                                    Quaternion.AngleAxis(pitchDeg, transform.right);
+            state.Bone.rotation = worldDelta * state.Bone.rotation;
+            state.LastOutputLocalRot = state.Bone.localRotation;
+            state.HasApplied = true;
+        }
+
+        private static void RestoreIfApplied(ref BoneState state)
+        {
+            if (state.Bone == null || !state.HasApplied) return;
+
+            float angleDiff = Quaternion.Angle(state.Bone.localRotation, state.LastOutputLocalRot);
+            if (angleDiff < 0.05f)
+                state.Bone.localRotation = state.BaseLocalRot;
+            state.HasApplied = false;
         }
     }
 }
