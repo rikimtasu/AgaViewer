@@ -3,6 +3,7 @@ Shader "AgaViewer/Alice_Map_Transparent"
     Properties
     {
         _MainTex ("Main Texture", 2D) = "white" {}
+        _Clip_Mask ("Clip Mask", 2D) = "white" {}
         _Color ("Color", Color) = (1,1,1,1)
         _BaseColor ("Base Color", Color) = (1,1,1,1)
         _EmissionColor ("Emission Color", Color) = (0,0,0,1)
@@ -16,6 +17,7 @@ Shader "AgaViewer/Alice_Map_Transparent"
         {
             Cull Off
             ZWrite Off
+            Offset -1, -1
             Blend SrcAlpha OneMinusSrcAlpha
 
             CGPROGRAM
@@ -25,6 +27,7 @@ Shader "AgaViewer/Alice_Map_Transparent"
 
             sampler2D _MainTex;
             float4 _MainTex_ST;
+            sampler2D _Clip_Mask;
             float4 _Color;
             float4 _BaseColor;
             float4 _EmissionColor;
@@ -55,10 +58,11 @@ Shader "AgaViewer/Alice_Map_Transparent"
             fixed4 frag(v2f i) : SV_Target
             {
                 fixed4 tex = tex2D(_MainTex, i.uv);
+                fixed mask = tex2D(_Clip_Mask, i.uv).r;
                 float3 tint = _Color.rgb * _BaseColor.rgb;
                 if (dot(tint, float3(1,1,1)) < 0.01) tint = float3(1,1,1);
                 float3 col = tex.rgb * tint + _EmissionColor.rgb;
-                float a = tex.a * _Color.a * _BaseColor.a;
+                float a = tex.a * mask * _Color.a * _BaseColor.a;
                 if (a < 0.01) discard;
                 return fixed4(col, a);
             }

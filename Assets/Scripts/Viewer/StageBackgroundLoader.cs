@@ -95,6 +95,7 @@ namespace AgaViewer.Viewer
 
             ResetStageTransform();
             ApplyStageShaders(_stageRoot);
+            SetupPlanarMirrors(_stageRoot);
             DiscoverSpawnSpots();
 
             onStatus?.Invoke(SpawnSpots.Count > 0
@@ -117,14 +118,19 @@ namespace AgaViewer.Viewer
             }
 
             // Collect standard AGA Home stage character nodes (chara_node0..N, assist_chara_node0)
+            // PLUS Dressing Room / Mirror stage nodes (chara_node_dress) and Photo/Generic chara nodes!
             var candidates = new List<Transform>();
             for (int i = 0; i < 8; i++)
             {
                 if (byName.TryGetValue($"chara_node{i}", out Transform cn))
                     candidates.Add(cn);
             }
+            if (byName.TryGetValue("chara_node_dress", out Transform dressCn))
+                candidates.Add(dressCn);
             if (byName.TryGetValue("assist_chara_node0", out Transform acn))
                 candidates.Add(acn);
+            if (candidates.Count == 0 && byName.TryGetValue("chara_node", out Transform genericCn))
+                candidates.Add(genericCn);
 
             foreach (var node in candidates)
             {
@@ -135,7 +141,18 @@ namespace AgaViewer.Viewer
 
                 Transform camNode = null;
                 Transform lookNode = null;
-                if (!string.IsNullOrEmpty(suffix))
+                if (n.Equals("chara_node_dress", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (byName.TryGetValue("camera_node_dress", out Transform dressCamRoot))
+                    {
+                        // In dstg1_*, camera_node_dress/camera sits ~1.26m back looking at camera_LookAt3 & the mirror!
+                        Transform nestedCam = dressCamRoot.Find("camera");
+                        camNode = nestedCam != null ? nestedCam : dressCamRoot;
+                    }
+                    byName.TryGetValue("camera_LookAt3", out lookNode);
+                    if (lookNode == null) byName.TryGetValue("camera_LookAt_dress", out lookNode);
+                }
+                else if (!string.IsNullOrEmpty(suffix))
                 {
                     byName.TryGetValue($"camera_node{suffix}", out camNode);
                     byName.TryGetValue($"camera_LookAt{suffix}", out lookNode);
@@ -144,11 +161,20 @@ namespace AgaViewer.Viewer
                 {
                     byName.TryGetValue("assist_camera_LookAt0", out lookNode);
                 }
+                else if (n.Equals("chara_node", StringComparison.OrdinalIgnoreCase))
+                {
+                    byName.TryGetValue("camera_node", out camNode);
+                    byName.TryGetValue("camera_LookAt", out lookNode);
+                }
+
+                string spotName = n.Equals("chara_node_dress", StringComparison.OrdinalIgnoreCase)
+                    ? "Mirror Spot"
+                    : n.Replace("chara_node", "Spot ").Replace("assist_Spot ", "Assist ");
 
                 var ambComp = node.GetComponentInChildren<NodeAmbientColor>(true);
                 SpawnSpots.Add(new StageSpawnSpot
                 {
-                    Name = n.Replace("chara_node", "Spot ").Replace("assist_Spot ", "Assist "),
+                    Name = spotName,
                     Node = node,
                     CameraNode = camNode,
                     CameraLookAt = lookNode,
@@ -304,6 +330,75 @@ namespace AgaViewer.Viewer
             UnloadSkyBg();
         }
 
+        private void SetupPlanarMirrors(GameObject root)
+        {
+            if (root == null) return;
+
+            var meshRenderers = root.GetComponentsInChildren<MeshRenderer>(true);
+            Renderer mirrorOverlay = null;
+            var mirrorSurfaces = new List<MeshRenderer>();
+
+            foreach (var mr in meshRenderers)
+            {
+                if (mr == null || !mr.gameObject.activeInHierarchy) continue;
+                string objName = mr.gameObject.name.ToLowerInvariant();
+                string parentName = mr.transform.parent != null ? mr.transform.parent.name.ToLowerInvariant() : string.Empty;
+
+                if (objName.Contains("mirrorover") || parentName.Contains("mirrorover"))
+                {
+                    mirrorOverlay = mr;
+                    // Force transparent shader with _Clip_Mask support so mirror glass sheen never obscures the reflection
+                    Shader transSh = Shader.Find("AgaViewer/Alice_Map_Transparent");
+                    if (transSh != null)
+                    {
+                        var mats = mr.sharedMaterials;
+                        for (int i = 0; i < mats.Length; i++)
+                        {
+                            if (mats[i] != null)
+                            {
+                                mats[i].shader = transSh;
+                                mats[i].renderQueue = 3001;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if (objName == "mirror" || objName.EndsWith("_mirror") || objName.Contains("mirror_surface"))
+                {
+                    var mf = mr.GetComponent<MeshFilter>();
+                    if (mf != null && mf.sharedMesh != null && mf.sharedMesh.vertexCount <= 64)
+                    {
+                        mirrorSurfaces.Add(mr);
+                    }
+                }
+            }
+
+            foreach (var surf in mirrorSurfaces)
+            {
+                surf.gameObject.layer = PlanarMirrorRenderer.MirrorLayer;
+                var planar = surf.gameObject.GetComponent<PlanarMirrorRenderer>();
+                if (planar == null)
+                    planar = surf.gameObject.AddComponent<PlanarMirrorRenderer>();
+                planar.PairedOverlayRenderer = mirrorOverlay;
+            }
+            if (mirrorOverlay != null)
+                mirrorOverlay.gameObject.layer = PlanarMirrorRenderer.MirrorLayer;
+
+            // Hide the accessory display pedestal (homeBg_dresserRoom_desk / desk0_main) in dressing rooms
+            // so the full actress stands cleanly on the floor in front of the mirror instead of clipping into the box.
+            foreach (var tr in root.GetComponentsInChildren<Transform>(true))
+            {
+                if (tr == null) continue;
+                string nm = tr.name;
+                if (nm.Equals("homeBg_dresserRoom_desk", StringComparison.OrdinalIgnoreCase) ||
+                    nm.Equals("desk0_main", StringComparison.OrdinalIgnoreCase))
+                {
+                    tr.gameObject.SetActive(false);
+                }
+            }
+        }
+
         private void ApplyStageShaders(GameObject root)
         {
             bool isOpenGLCore = SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.OpenGLCore;
@@ -318,7 +413,10 @@ namespace AgaViewer.Viewer
                     if (mat == null) continue;
 
                     string currName = mat.shader != null ? mat.shader.name : string.Empty;
-                    bool needsReplace = mat.shader == null
+                    string matLower = mat.name.ToLowerInvariant();
+                    bool isMirrorOverMat = matLower.Contains("mirrorover") || mat.HasProperty("_Clip_Mask");
+                    bool needsReplace = isMirrorOverMat
+                                     || mat.shader == null
                                      || currName == "Hidden/InternalErrorShader"
                                      || !mat.shader.isSupported
                                      || (!isOpenGLCore && !currName.StartsWith("AgaViewer/", StringComparison.Ordinal) && !currName.StartsWith("Unlit/", StringComparison.Ordinal));
@@ -326,10 +424,13 @@ namespace AgaViewer.Viewer
                     if (needsReplace)
                     {
                         string hint = currName;
-                        if (string.IsNullOrEmpty(hint) || hint == "Hidden/InternalErrorShader")
+                        if (isMirrorOverMat)
                         {
-                            string mn = mat.name.ToLowerInvariant();
-                            if (mn.Contains("alpha") || mn.Contains("trans") || mn.Contains("glass") || mn.Contains("window") || mn.Contains("star") || mn.Contains("fx") || mn.Contains("eff"))
+                            hint = "Alice/Alice_Map_Transparent";
+                        }
+                        else if (string.IsNullOrEmpty(hint) || hint == "Hidden/InternalErrorShader")
+                        {
+                            if (matLower.Contains("alpha") || matLower.Contains("trans") || matLower.Contains("glass") || matLower.Contains("window") || matLower.Contains("star") || matLower.Contains("fx") || matLower.Contains("eff"))
                                 hint = "Alice/Alice_Map_Transparent";
                             else
                                 hint = "Alice/Alice_Map_01";

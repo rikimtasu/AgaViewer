@@ -286,9 +286,11 @@ namespace AgaViewer.Viewer
         private Vector2 _stagePopupScroll;
         private int _stagePopupVisFirst, _stagePopupVisLast = -1;
 
-        // Custom Asset Folder & Auto-Save Scene state
+        // Custom Asset Folder, Display Mode & Auto-Save Scene state
         private string _customAssetPathInput = string.Empty;
         private string _activeAssetDir = string.Empty;
+        private int _lastWindowedWidth = 1440;
+        private int _lastWindowedHeight = 900;
         private bool _autoSaveScene = true;
         private bool _sceneSaveDirty;
         private float _sceneSaveTimer;
@@ -327,6 +329,8 @@ namespace AgaViewer.Viewer
         private GUIStyle _btnStyle;
         private GUIStyle _btnActiveStyle;
         private GUIStyle _resetBtnStyle;
+        private GUIStyle _resetBtnActiveStyle;
+        private GUIStyle _textFieldStyle;
         private GUIStyle _labelStyle;
         private GUIStyle _smallLabelStyle;
         private Texture2D _panelBgTex;
@@ -380,6 +384,10 @@ namespace AgaViewer.Viewer
         {
             if (Input.GetKeyDown(KeyCode.Tab))
                 _showUI = !_showUI;
+
+            bool altHeld = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
+            if (Input.GetKeyDown(KeyCode.F11) || (altHeld && Input.GetKeyDown(KeyCode.Return)))
+                ToggleBorderlessFullscreen();
 
             bool typingInField = GUIUtility.keyboardControl != 0;
             if (!typingInField && Input.GetKeyDown(KeyCode.M))
@@ -712,10 +720,17 @@ namespace AgaViewer.Viewer
                 yield break;
             }
 
-            // Otherwise spawn initial Actress #1 in T-pose
+            // Otherwise spawn initial Actress #1 in T-pose, or open Scene tab directly for stage-only folders
             if (_catalog.PartsByCategory.TryGetValue(PartCategory.Body, out var bodies) && bodies.Count > 0)
             {
                 StartCoroutine(AddActressSlotTask(bodies[0]));
+            }
+            else if (_catalog.Stages.Count > 0)
+            {
+                _activeTab = DrawerTab.Scene;
+                if (!_catalog.Stages.Any(s => MatchesStageTab(s, _stageFilterMode)))
+                    _stageFilterMode = 0;
+                _stagesDirty = true;
             }
         }
 
@@ -1486,11 +1501,12 @@ namespace AgaViewer.Viewer
 
             if (s.category == StageCategory.HomeRoom && segs.Length >= 2)
             {
-                key = "home_" + segs[1];
+                bool isMirrorRoom = lower.StartsWith("dstg");
+                key = (isMirrorRoom ? "mirror_" : "home_") + segs[1];
                 string baseName = StripStageTag(s.displayName);
                 int paren = baseName.IndexOf(" (", StringComparison.Ordinal);
                 if (paren > 0) baseName = baseName.Substring(0, paren).Trim();
-                title = $"{baseName} #{segs[1]}";
+                title = isMirrorRoom ? $"Mirror {baseName} #{segs[1]}" : $"{baseName} #{segs[1]}";
                 return;
             }
             if (s.category == StageCategory.HomeBg && segs.Length >= 2)
@@ -1553,9 +1569,11 @@ namespace AgaViewer.Viewer
                                  : segs[2] == "02" ? "Evening / Night"
                                  : segs[2] == "03" ? "Late Night"
                                  : $"Variant {segs[2]}";
+                bool isMirrorRoom = (s.stageId ?? string.Empty).StartsWith("dstg", StringComparison.OrdinalIgnoreCase);
+                string roomPrefix = isMirrorRoom ? $"Mirror Room #{segs[1]}" : $"Room #{segs[1]}";
                 return grouped
                     ? $"{timeLabel} ({s.stageId})"
-                    : $"Room #{segs[1]} — {timeLabel} ({s.stageId})";
+                    : $"{roomPrefix} — {timeLabel} ({s.stageId})";
             }
             if (grouped && s.category == StageCategory.BattleStage && segs.Length >= 3)
             {
@@ -1570,15 +1588,61 @@ namespace AgaViewer.Viewer
             return clean;
         }
 
-        private void LoadQuickStage(string prefix)
+        private void LoadQuickStage(params string[] prefixes)
         {
-            if (_catalog == null || _catalog.Stages == null) return;
-            var hit = _catalog.Stages.FirstOrDefault(s =>
-                s != null && s.stageId != null && s.stageId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-            if (hit != null)
-                StartCoroutine(LoadStageTask(hit));
+            if (_catalog == null || _catalog.Stages == null || prefixes == null) return;
+            for (int i = 0; i < prefixes.Length; i++)
+            {
+                string pfx = prefixes[i];
+                if (string.IsNullOrEmpty(pfx)) continue;
+                var hit = _catalog.Stages.FirstOrDefault(s =>
+                    s != null && s.stageId != null && s.stageId.StartsWith(pfx, StringComparison.OrdinalIgnoreCase));
+                if (hit != null)
+                {
+                    StartCoroutine(LoadStageTask(hit));
+                    return;
+                }
+            }
+            _statusText = $"Stage '{prefixes[0]}' not found in current asset folder.";
+        }
+
+        private void ToggleBorderlessFullscreen()
+        {
+            if (Screen.fullScreenMode == FullScreenMode.FullScreenWindow)
+                SetDisplayMode(FullScreenMode.Windowed);
             else
-                _statusText = $"Stage '{prefix}' not found in current asset folder.";
+                SetDisplayMode(FullScreenMode.FullScreenWindow);
+        }
+
+        private void SetDisplayMode(FullScreenMode targetMode)
+        {
+            if (Screen.fullScreenMode == FullScreenMode.Windowed && targetMode != FullScreenMode.Windowed)
+            {
+                if (Screen.width >= 640 && Screen.height >= 480)
+                {
+                    _lastWindowedWidth = Screen.width;
+                    _lastWindowedHeight = Screen.height;
+                }
+            }
+
+            if (targetMode == FullScreenMode.FullScreenWindow || targetMode == FullScreenMode.ExclusiveFullScreen)
+            {
+                int w = Display.main != null && Display.main.systemWidth > 0 ? Display.main.systemWidth : Screen.currentResolution.width;
+                int h = Display.main != null && Display.main.systemHeight > 0 ? Display.main.systemHeight : Screen.currentResolution.height;
+                Screen.SetResolution(w, h, targetMode);
+                _statusText = targetMode == FullScreenMode.FullScreenWindow
+                    ? $"Display: Borderless Fullscreen ({w}×{h}) — press F11 to exit"
+                    : $"Display: Exclusive Fullscreen ({w}×{h}) — press F11 to exit";
+            }
+            else
+            {
+                int maxW = Display.main != null && Display.main.systemWidth > 0 ? Display.main.systemWidth : 1920;
+                int maxH = Display.main != null && Display.main.systemHeight > 0 ? Display.main.systemHeight : 1080;
+                int w = Mathf.Clamp(_lastWindowedWidth, 800, maxW);
+                int h = Mathf.Clamp(_lastWindowedHeight, 600, maxH);
+                Screen.SetResolution(w, h, FullScreenMode.Windowed);
+                _statusText = $"Display: Windowed ({w}×{h})";
+            }
         }
 
         private void ApplyCustomAssetFolder(string folderPath)
@@ -1998,11 +2062,22 @@ namespace AgaViewer.Viewer
 
             if (_stageLoader.SpawnSpots.Count > 0)
             {
-                // Auto-place every spawned actress onto consecutive in-game spots (Spot 0, Spot 1, Spot 2...)!
-                for (int i = 0; i < _slots.Count; i++)
+                if (_slots.Count > 0)
                 {
-                    int spotIdx = i % _stageLoader.SpawnSpots.Count;
-                    SnapSlotToStageSpot(_slots[i], spotIdx, alignCamera: i == _activeSlotIdx);
+                    // Auto-place every spawned actress onto consecutive in-game spots (Spot 0, Spot 1, Spot 2...)!
+                    for (int i = 0; i < _slots.Count; i++)
+                    {
+                        int spotIdx = i % _stageLoader.SpawnSpots.Count;
+                        SnapSlotToStageSpot(_slots[i], spotIdx, alignCamera: i == _activeSlotIdx);
+                    }
+                }
+                else if (_stageLoader.TryGetSpotPose(0, out Vector3 spotPos, out _, out StageSpawnSpot firstSpot))
+                {
+                    // Stage-only custom folder: still frame the in-game stage camera / mirror room properly!
+                    if (firstSpot.CameraNode != null && firstSpot.CameraLookAt != null)
+                        _orbitCam.AlignToInGameCamera(firstSpot.CameraNode.position, firstSpot.CameraLookAt.position);
+                    else
+                        _orbitCam.FocusGroup(spotPos + Vector3.up * 0.85f, 0.9f);
                 }
             }
             else
@@ -2145,6 +2220,8 @@ namespace AgaViewer.Viewer
                 font = _cjkFont,
                 fontStyle = FontStyle.Bold,
                 fontSize = 15,
+                wordWrap = false,
+                clipping = TextClipping.Clip,
                 normal = { textColor = new Color(0.88f, 0.94f, 1f, 1f) }
             };
 
@@ -2160,18 +2237,20 @@ namespace AgaViewer.Viewer
             {
                 fontSize = 13,
                 wordWrap = false,
+                clipping = TextClipping.Clip,
                 normal = { textColor = new Color(0.80f, 0.84f, 0.90f, 1f) }
             };
 
             _btnStyle = new GUIStyle(GUI.skin.button)
             {
                 font = _cjkFont,
-                fontSize = 14,
+                fontSize = 13,
+                clipping = TextClipping.Clip,
                 alignment = TextAnchor.MiddleLeft,
                 normal = { background = _btnBgTex, textColor = new Color(0.95f, 0.96f, 0.99f, 1f) },
                 hover = { background = _btnActiveBgTex, textColor = Color.white },
                 active = { background = _btnActiveBgTex, textColor = Color.white },
-                padding = new RectOffset(8, 8, 4, 4)
+                padding = new RectOffset(8, 8, 3, 3)
             };
 
             _btnActiveStyle = new GUIStyle(_btnStyle)
@@ -2185,6 +2264,19 @@ namespace AgaViewer.Viewer
                 fontSize = 12,
                 alignment = TextAnchor.MiddleCenter,
                 padding = new RectOffset(4, 4, 2, 2)
+            };
+
+            _resetBtnActiveStyle = new GUIStyle(_resetBtnStyle)
+            {
+                normal = { background = _btnActiveBgTex, textColor = Color.white },
+                fontStyle = FontStyle.Bold
+            };
+
+            _textFieldStyle = new GUIStyle(GUI.skin.textField)
+            {
+                font = _cjkFont,
+                fontSize = 12,
+                clipping = TextClipping.Clip
             };
 
             _stylesBuilt = true;
@@ -2217,22 +2309,31 @@ namespace AgaViewer.Viewer
                 return;
             }
 
+            float maxAllowedW = Mathf.Max(340f, Screen.width - 20f);
             float drawerWidth = _wideDrawer
-                ? Mathf.Clamp(Screen.width * 0.44f, 580f, 720f)
-                : Mathf.Clamp(Screen.width * 0.36f, 470f, 560f);
+                ? Mathf.Min(maxAllowedW, Mathf.Clamp(Screen.width * 0.45f, 560f, 720f))
+                : Mathf.Min(maxAllowedW, Mathf.Clamp(Screen.width * 0.37f, 450f, 560f));
             _drawerRect = new Rect(10f, 10f, drawerWidth, Screen.height - 20f);
+            float innerW = Mathf.Max(300f, drawerWidth - 24f);
 
             GUILayout.BeginArea(_drawerRect, _panelStyle);
 
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("Alice Gear Aegis — 3D Viewer", _headerStyle);
-            if (GUILayout.Button(_wideDrawer ? "Narrow" : "Wide", _resetBtnStyle, GUILayout.Width(58), GUILayout.Height(24)))
+            GUILayout.BeginHorizontal(GUILayout.MaxWidth(innerW));
+            GUILayout.Label("Alice Gear Aegis", _headerStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(80));
+            bool isBorderless = Screen.fullScreenMode == FullScreenMode.FullScreenWindow;
+            if (GUILayout.Button(isBorderless ? "Window" : "Borderless", isBorderless ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(76), GUILayout.Height(24)))
+                ToggleBorderlessFullscreen();
+            if (GUILayout.Button(_wideDrawer ? "Narrow" : "Wide", _resetBtnStyle, GUILayout.Width(54), GUILayout.Height(24)))
                 _wideDrawer = !_wideDrawer;
-            if (GUILayout.Button("Hide [Tab]", _btnStyle, GUILayout.Width(90), GUILayout.Height(24)))
+            if (GUILayout.Button("Hide [Tab]", _resetBtnStyle, GUILayout.Width(74), GUILayout.Height(24)))
                 _showUI = false;
             GUILayout.EndHorizontal();
 
-            GUILayout.Label(_statusText, _smallLabelStyle);
+            GUILayout.Label(_statusText, _smallLabelStyle, GUILayout.MaxWidth(innerW));
+            // Persistent Custom Asset Folder bar — always visible on top regardless of active tab
+            if (!_isBusy)
+                DrawPersistentAssetFolderBar(innerW);
+
             if (!_isReady)
             {
                 if (_isBusy)
@@ -2240,11 +2341,6 @@ namespace AgaViewer.Viewer
                     Rect pb = GUILayoutUtility.GetRect(100, 16);
                     GUI.Box(pb, GUIContent.none);
                     GUI.DrawTexture(new Rect(pb.x, pb.y, pb.width * Mathf.Clamp01(_initProgress), pb.height), _btnActiveBgTex);
-                }
-                else
-                {
-                    GUILayout.Space(8);
-                    DrawAssetFolderPickerSection();
                 }
                 GUILayout.EndArea();
                 return;
@@ -2372,7 +2468,7 @@ namespace AgaViewer.Viewer
             // Search box
             GUILayout.BeginHorizontal();
             GUILayout.Label("Search:", _smallLabelStyle, GUILayout.Width(54));
-            string nextSearch = GUILayout.TextField(_bgmSearch);
+            string nextSearch = GUILayout.TextField(_bgmSearch, _textFieldStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(80));
             if (nextSearch != _bgmSearch)
             {
                 _bgmSearch = nextSearch;
@@ -2476,14 +2572,15 @@ namespace AgaViewer.Viewer
 
         private void DrawStageCategoryAndFilterControls()
         {
-            // Quick-Pick popular 3D scenes
+            // Quick-Pick popular 3D scenes (including Mirror Dressing Room!)
             GUILayout.BeginHorizontal();
-            GUILayout.Label("Quick:", _smallLabelStyle, GUILayout.Width(46));
-            if (GUILayout.Button("Office", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("hstg1_001_01");
-            if (GUILayout.Button("Hangar", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("hanger_stage");
+            GUILayout.Label("Quick:", _smallLabelStyle, GUILayout.Width(42));
+            if (GUILayout.Button("Mirror", _btnActiveStyle, GUILayout.Height(21))) LoadQuickStage("dstg1_", "gch_stage_0927");
+            if (GUILayout.Button("Office", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("hstg1_001_01", "hstg1_");
+            if (GUILayout.Button("Hangar", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("hanger_stage", "gpup");
             if (GUILayout.Button("Fitting", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("bg_accessory");
-            if (GUILayout.Button("Space", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("stg1_002_01");
-            if (GUILayout.Button("Day Sky", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("bg1_001_01");
+            if (GUILayout.Button("Space", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("stg1_002_01", "stg1_");
+            if (GUILayout.Button("Sky", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("bg1_001_01", "bg1_");
             GUILayout.EndHorizontal();
 
             // Row 1: Primary 3D environments
@@ -2542,7 +2639,7 @@ namespace AgaViewer.Viewer
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("Search:", _smallLabelStyle, GUILayout.Width(54));
-            string nextStageSearch = GUILayout.TextField(_stageSearch);
+            string nextStageSearch = GUILayout.TextField(_stageSearch, _textFieldStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(80));
             if (nextStageSearch != _stageSearch)
             {
                 _stageSearch = nextStageSearch;
@@ -2638,15 +2735,16 @@ namespace AgaViewer.Viewer
             GUILayout.EndScrollView();
         }
 
-        private void DrawAssetFolderPickerSection()
+        private void DrawPersistentAssetFolderBar(float innerW)
         {
-            GUILayout.Label("Game Asset Folder (DMM Cache or AGA Helper Decrypted)", _headerStyle);
-            if (!string.IsNullOrEmpty(_activeAssetDir))
-                GUILayout.Label($"Active: {_activeAssetDir}", _smallLabelStyle);
+            float fixedButtonsW = 46f + 56f + 42f + 42f + (_isReady ? 28f : 0f) + 28f;
+            float fieldW = Mathf.Max(80f, innerW - fixedButtonsW);
 
-            GUILayout.BeginHorizontal();
-            _customAssetPathInput = GUILayout.TextField(_customAssetPathInput ?? string.Empty);
-            if (GUILayout.Button("Browse...", _btnActiveStyle, GUILayout.Width(84), GUILayout.Height(23)))
+            GUILayout.BeginHorizontal(GUILayout.MaxWidth(innerW));
+            GUILayout.Label("Assets:", _smallLabelStyle, GUILayout.Width(46));
+            GUI.SetNextControlName("AssetFolderField");
+            _customAssetPathInput = GUILayout.TextField(_customAssetPathInput ?? string.Empty, _textFieldStyle, GUILayout.Width(fieldW), GUILayout.Height(22));
+            if (GUILayout.Button("Browse", _resetBtnActiveStyle, GUILayout.Width(56), GUILayout.Height(22)))
             {
                 string picked = WindowsFolderPicker.PickFolder("Select Alice Gear Aegis Cache or AGA Helper Decrypted Asset Folder");
                 if (!string.IsNullOrEmpty(picked))
@@ -2655,18 +2753,15 @@ namespace AgaViewer.Viewer
                     ApplyCustomAssetFolder(picked);
                 }
             }
-            GUILayout.EndHorizontal();
-
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Load Folder", _btnStyle, GUILayout.Height(23)))
+            if (GUILayout.Button("Load", _resetBtnStyle, GUILayout.Width(42), GUILayout.Height(22)))
                 ApplyCustomAssetFolder(_customAssetPathInput);
-            if (GUILayout.Button("Auto Detect", _resetBtnStyle, GUILayout.Width(88), GUILayout.Height(23)))
+            if (GUILayout.Button("Auto", _resetBtnStyle, GUILayout.Width(42), GUILayout.Height(22)))
             {
                 string defPath = AliceGearLocator.ResetToDefaultAssetPath();
                 _customAssetPathInput = defPath ?? AliceGearLocator.GetDefaultAssetPath();
                 StartCoroutine(InitializeRoutine(forceReindex: false, tryRestoreSavedScene: true));
             }
-            if (_isReady && GUILayout.Button("Re-index", _resetBtnStyle, GUILayout.Width(72), GUILayout.Height(23)))
+            if (_isReady && GUILayout.Button("↻", _resetBtnStyle, GUILayout.Width(28), GUILayout.Height(22)))
                 StartCoroutine(InitializeRoutine(forceReindex: true, tryRestoreSavedScene: true));
             GUILayout.EndHorizontal();
         }
@@ -2775,6 +2870,8 @@ namespace AgaViewer.Viewer
                 _assembler.RemoveCategory(PartCategory.MeleeWeapon);
                 _assembler.RemoveCategory(PartCategory.Accessory);
             }
+            if (GUILayout.Button("Export .glb", _resetBtnActiveStyle, GUILayout.Width(74), GUILayout.Height(23)))
+                StartExportCurrentActress(asGlb: true);
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
@@ -2820,7 +2917,7 @@ namespace AgaViewer.Viewer
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("Search:", _smallLabelStyle, GUILayout.Width(54));
-            string nextSearch = GUILayout.TextField(_partSearch);
+            string nextSearch = GUILayout.TextField(_partSearch, _textFieldStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(80));
             if (nextSearch != _partSearch)
             {
                 _partSearch = nextSearch;
@@ -3027,7 +3124,7 @@ namespace AgaViewer.Viewer
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("Search:", _smallLabelStyle, GUILayout.Width(46));
-            string nextSearch = GUILayout.TextField(_clipSearch);
+            string nextSearch = GUILayout.TextField(_clipSearch, _textFieldStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(80));
             if (nextSearch != _clipSearch)
             {
                 _clipSearch = nextSearch;
@@ -3549,9 +3646,6 @@ namespace AgaViewer.Viewer
                 ResetSavedSceneToFresh();
             GUILayout.EndHorizontal();
 
-            GUILayout.Space(8);
-            DrawAssetFolderPickerSection();
-
             GUILayout.EndScrollView();
         }
 
@@ -3575,6 +3669,28 @@ namespace AgaViewer.Viewer
             if (GUILayout.Button($"Take Clean Photo ({shotW}×{shotH} PNG, No UI)", _btnActiveStyle, GUILayout.Height(28)))
                 StartCoroutine(CaptureCleanScreenshotRoutine());
             GUILayout.EndHorizontal();
+
+            // 1a. 3D Model Export (Current Actress -> Rigged .glb or Posed .obj + PNG textures)
+            if (ActiveSlot?.Assembler?.CharacterRoot != null)
+            {
+                GUILayout.Space(8);
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"3D Model Export ({ActiveSlot.ShortLabel})", _headerStyle);
+                if (GUILayout.Button("Open Folder", _resetBtnStyle, GUILayout.Width(84), GUILayout.Height(21)))
+                {
+                    string expDir = GetDefaultExportDir();
+                    Directory.CreateDirectory(expDir);
+                    WindowsFolderPicker.OpenFolderInExplorer(expDir);
+                }
+                GUILayout.EndHorizontal();
+
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("Export Rigged .glb (Blender/Unity)", _btnActiveStyle, GUILayout.Height(25)))
+                    StartExportCurrentActress(asGlb: true);
+                if (GUILayout.Button("Export Posed .obj", _btnStyle, GUILayout.Width(138), GUILayout.Height(25)))
+                    StartExportCurrentActress(asGlb: false);
+                GUILayout.EndHorizontal();
+            }
 
             // 1b. Live Viewer Render Resolution (SSAA + MSAA + Window Presets)
             if (_supersampler != null)
@@ -3613,16 +3729,26 @@ namespace AgaViewer.Viewer
                 }
                 GUILayout.EndHorizontal();
 
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Display:", _smallLabelStyle, GUILayout.Width(54));
+                bool isWin = Screen.fullScreenMode == FullScreenMode.Windowed;
+                bool isBorderlessMode = Screen.fullScreenMode == FullScreenMode.FullScreenWindow;
+                bool isExclusive = Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen;
+                if (GUILayout.Button("Windowed", isWin ? _btnActiveStyle : _btnStyle, GUILayout.Height(22)))
+                    SetDisplayMode(FullScreenMode.Windowed);
+                if (GUILayout.Button("Borderless [F11]", isBorderlessMode ? _btnActiveStyle : _btnStyle, GUILayout.Height(22)))
+                    SetDisplayMode(FullScreenMode.FullScreenWindow);
+                if (GUILayout.Button("Exclusive", isExclusive ? _btnActiveStyle : _btnStyle, GUILayout.Height(22)))
+                    SetDisplayMode(FullScreenMode.ExclusiveFullScreen);
+                GUILayout.EndHorizontal();
+
 #if !UNITY_EDITOR
                 GUILayout.BeginHorizontal();
-                GUILayout.Label("Window:", _smallLabelStyle, GUILayout.Width(52));
-                if (GUILayout.Button("720p", _btnStyle, GUILayout.Height(20))) Screen.SetResolution(1280, 720, Screen.fullScreen);
-                if (GUILayout.Button("1080p", _btnStyle, GUILayout.Height(20))) Screen.SetResolution(1920, 1080, Screen.fullScreen);
-                if (GUILayout.Button("1440p", _btnStyle, GUILayout.Height(20))) Screen.SetResolution(2560, 1440, Screen.fullScreen);
-                if (GUILayout.Button("4K", _btnStyle, GUILayout.Height(20))) Screen.SetResolution(3840, 2160, Screen.fullScreen);
-                bool nextFs = GUILayout.Toggle(Screen.fullScreen, " Full", GUILayout.Width(48));
-                if (nextFs != Screen.fullScreen)
-                    Screen.fullScreenMode = nextFs ? FullScreenMode.FullScreenWindow : FullScreenMode.Windowed;
+                GUILayout.Label("Size:", _smallLabelStyle, GUILayout.Width(54));
+                if (GUILayout.Button("720p", _btnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 1280; _lastWindowedHeight = 720; Screen.SetResolution(1280, 720, Screen.fullScreenMode); }
+                if (GUILayout.Button("1080p", _btnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 1920; _lastWindowedHeight = 1080; Screen.SetResolution(1920, 1080, Screen.fullScreenMode); }
+                if (GUILayout.Button("1440p", _btnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 2560; _lastWindowedHeight = 1440; Screen.SetResolution(2560, 1440, Screen.fullScreenMode); }
+                if (GUILayout.Button("4K", _btnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 3840; _lastWindowedHeight = 2160; Screen.SetResolution(3840, 2160, Screen.fullScreenMode); }
                 GUILayout.EndHorizontal();
 #endif
             }
@@ -3840,6 +3966,76 @@ namespace AgaViewer.Viewer
                 width = Mathf.Max(64, Mathf.RoundToInt(width * ratio));
                 height = Mathf.Max(64, Mathf.RoundToInt(height * ratio));
             }
+        }
+
+        private static string GetDefaultExportDir()
+        {
+            return Path.GetFullPath(Path.Combine(Application.dataPath, "..", "Exports"));
+        }
+
+        private void StartExportCurrentActress(bool asGlb)
+        {
+            var slot = ActiveSlot;
+            if (_isBusy || slot?.Assembler?.CharacterRoot == null)
+            {
+                _statusText = "Load an actress first before exporting 3D model.";
+                return;
+            }
+
+            string expDir = GetDefaultExportDir();
+            Directory.CreateDirectory(expDir);
+
+            var body = slot.Assembler.CurrentBody;
+            string rawName = body != null
+                ? (!string.IsNullOrEmpty(body.actressName) ? $"{body.actressName}_{body.partId}" : body.partId)
+                : $"actress_{slot.Id}";
+            string safeBase = ActressModelExporter.SanitizeFileName(rawName);
+            string ext = asGlb ? "glb" : "obj";
+            string defFile = $"{safeBase}.{ext}";
+            string filter = asGlb
+                ? "Binary glTF 2.0 (*.glb)\0*.glb\0All Files (*.*)\0*.*\0\0"
+                : "Wavefront OBJ (*.obj)\0*.obj\0All Files (*.*)\0*.*\0\0";
+
+            string chosenPath = WindowsFolderPicker.PickSaveFile(
+                asGlb ? "Export Current Actress as Rigged .glb (glTF 2.0)" : "Export Current Actress as Posed .obj",
+                defFile,
+                ext,
+                filter,
+                expDir);
+
+            if (string.IsNullOrEmpty(chosenPath))
+                return;
+
+            StartCoroutine(ExportCurrentActressRoutine(slot.Assembler.CharacterRoot, chosenPath, asGlb));
+        }
+
+        private IEnumerator ExportCurrentActressRoutine(GameObject characterRoot, string outputPath, bool asGlb)
+        {
+            _isBusy = true;
+            bool ok = false;
+            string msg = string.Empty;
+
+            if (asGlb)
+            {
+                yield return ActressModelExporter.ExportActressGlbAsync(
+                    characterRoot,
+                    outputPath,
+                    st => _statusText = st,
+                    (success, result) => { ok = success; msg = result; });
+            }
+            else
+            {
+                yield return ActressModelExporter.ExportActressObjAsync(
+                    characterRoot,
+                    outputPath,
+                    st => _statusText = st,
+                    (success, result) => { ok = success; msg = result; });
+            }
+
+            _statusText = ok
+                ? $"Exported 3D model: {Path.GetFileName(msg)}"
+                : msg;
+            _isBusy = false;
         }
 
         private IEnumerator CaptureCleanScreenshotRoutine()

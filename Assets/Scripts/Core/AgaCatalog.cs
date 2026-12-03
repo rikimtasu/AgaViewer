@@ -153,7 +153,7 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, IndexedPart> _firstFaceByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedPart> _firstHairByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
 
-        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v6.json");
+        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v7.json");
 
         private sealed class MasterNameBank
         {
@@ -189,11 +189,16 @@ namespace AgaViewer.Core
 
                 cached = ManifestReader.ParseCachedEntries(commonManifest, bundles);
                 manifestName = Path.GetFileName(commonManifest);
+
+                // Also merge any extra/renamed/decrypted .unity3d bundles in subfolders not referenced by common.<rev>
+                int extraAdded = AppendExtraDiscoveredBundles(bundles, cached);
+                if (extraAdded > 0)
+                    manifestName += $"+extra{extraAdded}";
             }
             else if (bundles.DiscoveredBundles.Count > 0)
             {
                 // Manifest-free custom folder or AGA Helper v0.625 decrypted subfolder layout (e.g. server_data/hd/avatar/parts/...)
-                onProgress?.Invoke($"No common.<rev> manifest; scanning {bundles.DiscoveredBundles.Count} decrypted bundles in subfolders...", 0.02f);
+                onProgress?.Invoke($"No common.<rev> manifest; scanning {bundles.DiscoveredBundles.Count} bundles in subfolders...", 0.02f);
                 yield return null;
 
                 cached = BuildEntriesFromDiscoveredSubfolders(bundles);
@@ -213,11 +218,8 @@ namespace AgaViewer.Core
                 yield break;
             }
 
-            // If manifest-free scan encountered loose .unity3d files outside standard hd/* subfolders, classify them by internal asset paths
-            if (string.IsNullOrEmpty(commonManifest))
-            {
-                yield return ClassifyUnmappedLooseBundlesAsync(bundles, cached, onProgress);
-            }
+            // Classify any loose/renamed bundles whose directory wasn't matched by manifest or canonical subfolder name
+            yield return ClassifyUnmappedLooseBundlesAsync(bundles, cached, onProgress);
 
             // Load MsgPack master tables for full official names
             var bank = new MasterNameBank();
@@ -225,12 +227,7 @@ namespace AgaViewer.Core
 
             var partEntries = cached.Where(e => e.Directory == "hd/avatar/parts").ToList();
             var clipEntries = cached.Where(e => e.Directory == "hd/avatar/clips").ToList();
-            var stageEntries = cached.Where(e =>
-                e.Directory == "hd/home/stage" ||
-                e.Directory == "hd/home/bg" ||
-                e.Directory == "hd/stage" ||
-                e.Directory == "hd/gacha" ||
-                e.Directory == "hd/quest/qmap").ToList();
+            var stageEntries = cached.Where(e => IsStageCatalogDir(e.Directory)).ToList();
             var cutDemoEntries = cached.Where(e => e.Directory == "hd/cutdemo").ToList();
             var dynEffectEntries = cached.Where(e => e.Directory == "hd/avatar/dynamiceffect").ToList();
             var effectEntries = cached.Where(e => e.Directory == "hd/effect").ToList();
@@ -358,31 +355,46 @@ namespace AgaViewer.Core
                 }
             }
 
-            // Index 3D stage & home background bundles
+            // Index 3D stage, dressing/mirror room, photo stage & home background bundles
+            var seenStages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < stageEntries.Count; i++)
             {
                 var entry = stageEntries[i];
                 string[] assetNames = bundles.PeekAssetNames(entry.FileName);
-                string prefabPath = assetNames.FirstOrDefault(a => a.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase));
-                if (!string.IsNullOrEmpty(prefabPath))
+                var prefabs = assetNames
+                    .Where(a => a.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+                if (prefabs.Count > 0)
                 {
-                    string stem = Path.GetFileNameWithoutExtension(prefabPath);
-                    StageCategory scat;
-                    if (entry.Directory == "hd/home/stage") scat = StageCategory.HomeRoom;
-                    else if (entry.Directory == "hd/home/bg") scat = StageCategory.HomeBg;
-                    else if (entry.Directory == "hd/stage") scat = StageCategory.BattleStage;
-                    else scat = StageCategory.GachaStage;
-
-                    string display = BuildStageDisplayName(stem, entry.Directory, scat, bank);
-
-                    Stages.Add(new IndexedStage
+                    // Prefer real stage/room prefabs over sub-effect/dummy helper prefabs when multiple exist in one bundle
+                    var primaryPrefabs = prefabs.Where(p =>
                     {
-                        stageId = stem,
-                        displayName = display,
-                        bundleFile = entry.FileName,
-                        assetPath = prefabPath,
-                        category = scat
-                    });
+                        string st = Path.GetFileNameWithoutExtension(p).ToLowerInvariant();
+                        return !st.StartsWith("eff_") && !st.StartsWith("fx_") && !st.EndsWith("_dmy") && !st.EndsWith("dmy") && !st.Contains("mirrorover");
+                    }).ToList();
+                    if (primaryPrefabs.Count == 0)
+                        primaryPrefabs.Add(prefabs[0]);
+
+                    foreach (string prefabPath in primaryPrefabs)
+                    {
+                        string stem = Path.GetFileNameWithoutExtension(prefabPath);
+                        string dedupKey = $"{stem}|{entry.FileName}";
+                        if (!seenStages.Add(dedupKey))
+                            continue;
+
+                        StageCategory scat = ClassifyStageCategory(entry.Directory, stem, prefabPath);
+                        string display = BuildStageDisplayName(stem, entry.Directory, scat, bank);
+
+                        Stages.Add(new IndexedStage
+                        {
+                            stageId = stem,
+                            displayName = display,
+                            bundleFile = entry.FileName,
+                            assetPath = prefabPath,
+                            category = scat
+                        });
+                    }
                 }
 
                 done++;
@@ -523,6 +535,44 @@ namespace AgaViewer.Core
                 });
             }
 
+            const string layouterAssetsBundle = "2a9656259dfcc65c0cbe41fe2c076530.unity3d";
+            if (bundles.Exists(layouterAssetsBundle))
+            {
+                var layouterStages = new (string id, string label, string path)[]
+                {
+                    ("laboratorystage", "[Hangar] Laboratory 3D Stage", "assets/assetbundle/jp/layouterassets/parts/laboratorystage.prefab"),
+                    ("amusementstage",  "[Hangar] Amusement 3D Stage",  "assets/assetbundle/jp/layouterassets/parts/amusementstage.prefab"),
+                    ("festastage",      "[Hangar] Festa Event Stage",   "assets/assetbundle/jp/layouterassets/parts/festastage.prefab"),
+                    ("scenariostage",   "[Hangar] Scenario 3D Stage",   "assets/assetbundle/jp/layouterassets/parts/scenariostage.prefab"),
+                    ("tutorialstage",   "[Hangar] Tutorial 3D Stage",   "assets/assetbundle/jp/layouterassets/parts/tutorial/tutorialstage.prefab"),
+                    ("tutorialstage_02","[Hangar] Tutorial 3D Stage 2", "assets/assetbundle/jp/layouterassets/parts/tutorial/tutorialstage_02.prefab")
+                };
+                foreach (var ls in layouterStages)
+                {
+                    Stages.Add(new IndexedStage
+                    {
+                        stageId = ls.id,
+                        displayName = ls.label,
+                        bundleFile = layouterAssetsBundle,
+                        assetPath = ls.path,
+                        category = StageCategory.HangarOrUi
+                    });
+                }
+            }
+
+            const string battleAssetsBundle = "2c7d3ac69ac722db7265209d1471b0db.unity3d";
+            if (bundles.Exists(battleAssetsBundle))
+            {
+                Stages.Add(new IndexedStage
+                {
+                    stageId = "versus_bg",
+                    displayName = "[Battle Stage] Versus 3D Backdrop (versus_bg)",
+                    bundleFile = battleAssetsBundle,
+                    assetPath = "assets/assetbundle/jp/battleassets/bg/versus_bg.prefab",
+                    category = StageCategory.BattleStage
+                });
+            }
+
             AllParts.Sort((a, b) => string.Compare(a.partId, b.partId, StringComparison.OrdinalIgnoreCase));
             ClipBundles.Sort((a, b) => string.Compare(a.groupName, b.groupName, StringComparison.OrdinalIgnoreCase));
             Stages.Sort((a, b) =>
@@ -536,6 +586,84 @@ namespace AgaViewer.Core
             string summary = $"Indexed {AllParts.Count} parts, {ClipBundles.Count} clip packs, {Stages.Count} stages, {BgmTracks.Count} BGM, {Effects.Count} FX.";
             Debug.Log($"[AgaViewer] {summary}");
             onProgress?.Invoke(summary, 1f);
+        }
+
+        private static bool IsStageCatalogDir(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return false;
+            switch (dir)
+            {
+                case "hd/home/stage":
+                case "hd/home/dresser":
+                case "hd/photo/stage":
+                case "hd/home/bg":
+                case "hd/quest/frontierbg":
+                case "hd/enigma/bg":
+                case "hd/stage":
+                case "hd/invasion/stage":
+                case "hd/gacha":
+                case "hd/quest/qmap":
+                case "hd/gpup":
+                case "hd/home/gimmick":
+                case "hd/home/loginbonus":
+                case "hd/subgame":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static StageCategory ClassifyStageCategory(string dir, string stem, string prefabPath)
+        {
+            string s = (stem ?? string.Empty).ToLowerInvariant();
+            string d = (dir ?? string.Empty).ToLowerInvariant();
+
+            if (d == "hd/home/dresser" || s.StartsWith("dstg")) return StageCategory.HomeRoom;
+            if (d == "hd/home/stage" || d == "hd/photo/stage" || s.StartsWith("hstg")) return StageCategory.HomeRoom;
+            if (d == "hd/home/bg" || d == "hd/quest/frontierbg" || d == "hd/enigma/bg" || s.StartsWith("bg1_")) return StageCategory.HomeBg;
+            if (d == "hd/stage" || d == "hd/invasion/stage" || s.StartsWith("stg0_") || s.StartsWith("stg1_")) return StageCategory.BattleStage;
+            if (d == "hd/gpup" || s.StartsWith("gpup")) return StageCategory.HangarOrUi;
+            return StageCategory.GachaStage;
+        }
+
+        private static int AppendExtraDiscoveredBundles(AssetBundleManager bundles, List<ManifestReader.ManifestEntry> manifestEntries)
+        {
+            if (bundles == null || bundles.DiscoveredBundles == null || bundles.DiscoveredBundles.Count == 0)
+                return 0;
+
+            var knownFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < manifestEntries.Count; i++)
+                knownFiles.Add(manifestEntries[i].FileName);
+
+            // Skip known system bundles (rev.* / shaders / avatar / master tables)
+            knownFiles.Add(AssetBundleManager.ShaderBundleFileName);
+            knownFiles.Add(AssetBundleManager.SharedAvatarBundleFileName);
+            knownFiles.Add(AssetBundleManager.MasterTableBundleFileName);
+            knownFiles.Add("c0f6272042ab73fb18c7c00385a91065.unity3d");
+            knownFiles.Add("7536912f38fca927a22a16bdbefcdc07.unity3d");
+            knownFiles.Add("2a9656259dfcc65c0cbe41fe2c076530.unity3d");
+            knownFiles.Add("2c7d3ac69ac722db7265209d1471b0db.unity3d");
+            knownFiles.Add("22561c63a365c843bac1ec324756df5d.unity3d");
+            knownFiles.Add("21f922c997e0ce6d37edd5d592364480.unity3d");
+            knownFiles.Add("1243ea6aa67634ac98d68538c84a3a84.unity3d");
+
+            int added = 0;
+            foreach (var b in bundles.DiscoveredBundles)
+            {
+                if (knownFiles.Contains(b.FileName) || knownFiles.Contains(b.Key))
+                    continue;
+                knownFiles.Add(b.Key);
+
+                string dir = MapSubfolderToCatalogDir(b.RelativeDir);
+                manifestEntries.Add(new ManifestReader.ManifestEntry
+                {
+                    Key = string.IsNullOrEmpty(dir) ? b.Key : $"{dir}/{b.FileName}",
+                    Directory = dir,
+                    FileName = b.Key
+                });
+                added++;
+            }
+            return added;
         }
 
         private static List<ManifestReader.ManifestEntry> BuildEntriesFromDiscoveredSubfolders(AssetBundleManager bundles)
@@ -554,20 +682,47 @@ namespace AgaViewer.Core
             return list;
         }
 
+        private static bool MatchesSubfolderSegment(string normalizedDir, string canonical)
+        {
+            if (normalizedDir == canonical) return true;
+            if (normalizedDir.StartsWith(canonical + "/", StringComparison.Ordinal)) return true;
+            if (normalizedDir.EndsWith("/" + canonical, StringComparison.Ordinal)) return true;
+            if (normalizedDir.Contains("/" + canonical + "/")) return true;
+            return false;
+        }
+
         private static string MapSubfolderToCatalogDir(string relDir)
         {
             if (string.IsNullOrEmpty(relDir)) return string.Empty;
-            string d = relDir.ToLowerInvariant().Trim('/');
-            if (d == "hd/avatar/parts" || d.EndsWith("/avatar/parts") || d == "parts") return "hd/avatar/parts";
-            if (d == "hd/avatar/clips" || d.EndsWith("/avatar/clips") || d == "clips") return "hd/avatar/clips";
-            if (d == "hd/home/stage" || d.EndsWith("/home/stage")) return "hd/home/stage";
-            if (d == "hd/home/bg" || d.EndsWith("/home/bg")) return "hd/home/bg";
-            if (d == "hd/stage" || d.EndsWith("/stage")) return "hd/stage";
-            if (d == "hd/gacha" || d.EndsWith("/gacha")) return "hd/gacha";
-            if (d == "hd/quest/qmap" || d.EndsWith("/quest/qmap") || d == "qmap") return "hd/quest/qmap";
-            if (d == "hd/cutdemo" || d.EndsWith("/cutdemo")) return "hd/cutdemo";
-            if (d == "hd/avatar/dynamiceffect" || d.EndsWith("/dynamiceffect")) return "hd/avatar/dynamiceffect";
-            if (d == "hd/effect" || d.EndsWith("/effect")) return "hd/effect";
+            string d = relDir.Replace('\\', '/').ToLowerInvariant().Trim('/');
+
+            if (MatchesSubfolderSegment(d, "hd/avatar/parts") || MatchesSubfolderSegment(d, "avatar/parts") || d == "parts") return "hd/avatar/parts";
+            if (MatchesSubfolderSegment(d, "hd/avatar/clips") || MatchesSubfolderSegment(d, "avatar/clips") || d == "clips") return "hd/avatar/clips";
+            if (MatchesSubfolderSegment(d, "hd/avatar/dynamiceffect") || MatchesSubfolderSegment(d, "dynamiceffect")) return "hd/avatar/dynamiceffect";
+
+            if (MatchesSubfolderSegment(d, "hd/home/dresser") || MatchesSubfolderSegment(d, "home/dresser") || d == "dresser") return "hd/home/dresser";
+            if (MatchesSubfolderSegment(d, "hd/home/stage") || MatchesSubfolderSegment(d, "home/stage")) return "hd/home/stage";
+            if (MatchesSubfolderSegment(d, "hd/photo/stage") || MatchesSubfolderSegment(d, "photo/stage")) return "hd/photo/stage";
+            if (MatchesSubfolderSegment(d, "hd/home/bg") || MatchesSubfolderSegment(d, "home/bg")) return "hd/home/bg";
+            if (MatchesSubfolderSegment(d, "hd/home/gimmick") || MatchesSubfolderSegment(d, "home/gimmick")) return "hd/home/gimmick";
+            if (MatchesSubfolderSegment(d, "hd/home/loginbonus") || MatchesSubfolderSegment(d, "home/loginbonus")) return "hd/home/loginbonus";
+
+            if (MatchesSubfolderSegment(d, "hd/invasion/stage") || MatchesSubfolderSegment(d, "invasion/stage")) return "hd/invasion/stage";
+            if (MatchesSubfolderSegment(d, "hd/stage") || d == "stage") return "hd/stage";
+            if (MatchesSubfolderSegment(d, "hd/gacha") || d == "gacha") return "hd/gacha";
+            if (MatchesSubfolderSegment(d, "hd/quest/qmap") || MatchesSubfolderSegment(d, "quest/qmap") || d == "qmap") return "hd/quest/qmap";
+            if (MatchesSubfolderSegment(d, "hd/quest/frontierbg") || MatchesSubfolderSegment(d, "frontierbg")) return "hd/quest/frontierbg";
+            if (MatchesSubfolderSegment(d, "hd/enigma/bg") || MatchesSubfolderSegment(d, "enigma/bg")) return "hd/enigma/bg";
+            if (MatchesSubfolderSegment(d, "hd/gpup") || d == "gpup") return "hd/gpup";
+            if (MatchesSubfolderSegment(d, "hd/subgame") || d == "subgame") return "hd/subgame";
+
+            if (MatchesSubfolderSegment(d, "hd/cutdemo") || d == "cutdemo") return "hd/cutdemo";
+            if (MatchesSubfolderSegment(d, "hd/effect") || d == "effect") return "hd/effect";
+
+            // Explicitly ignore image/sound/enemy/ui folders during manifest-free scan so we don't waste time peeking them
+            if (MatchesSubfolderSegment(d, "hd/image") || MatchesSubfolderSegment(d, "hd/sound") || MatchesSubfolderSegment(d, "hd/enemy"))
+                return "hd/ignored";
+
             return string.Empty;
         }
 
@@ -607,7 +762,7 @@ namespace AgaViewer.Core
                 checkedCount++;
                 if ((checkedCount & 15) == 0)
                 {
-                    onProgress?.Invoke($"Classifying decrypted bundles ({checkedCount}/{unmappedCount})...", 0.03f + 0.03f * ((float)checkedCount / Math.Max(1, unmappedCount)));
+                    onProgress?.Invoke($"Classifying subfolder bundles ({checkedCount}/{unmappedCount})...", 0.03f + 0.05f * ((float)checkedCount / Math.Max(1, unmappedCount)));
                     yield return null;
                 }
             }
@@ -615,20 +770,76 @@ namespace AgaViewer.Core
 
         private static string InferCatalogDirFromAssetPaths(string[] assetNames)
         {
+            // Pass 1: Match explicit canonical internal asset paths across ALL assets first
+            // (so an animated 3D stage bundle with .anim files is NEVER hijacked as hd/avatar/clips!)
+            bool hasPrefab = false;
+            bool hasAnim = false;
+            bool looksLikeIgnoredImageOrEnemy = false;
+            string firstPrefabStem = null;
+
             for (int i = 0; i < assetNames.Length; i++)
             {
                 string a = assetNames[i].ToLowerInvariant();
                 if (a.Contains("/hd/avatar/parts/")) return "hd/avatar/parts";
-                if (a.Contains("/hd/avatar/clips/") || a.EndsWith(".anim")) return "hd/avatar/clips";
+                if (a.Contains("/hd/avatar/clips/")) return "hd/avatar/clips";
                 if (a.Contains("/hd/avatar/dynamiceffect/")) return "hd/avatar/dynamiceffect";
+                if (a.Contains("/hd/home/dresser/")) return "hd/home/dresser";
                 if (a.Contains("/hd/home/stage/")) return "hd/home/stage";
+                if (a.Contains("/hd/photo/stage/")) return "hd/photo/stage";
                 if (a.Contains("/hd/home/bg/")) return "hd/home/bg";
+                if (a.Contains("/hd/home/gimmick/")) return "hd/home/gimmick";
+                if (a.Contains("/hd/home/loginbonus/")) return "hd/home/loginbonus";
+                if (a.Contains("/hd/invasion/stage/")) return "hd/invasion/stage";
                 if (a.Contains("/hd/stage/")) return "hd/stage";
                 if (a.Contains("/hd/gacha/")) return "hd/gacha";
                 if (a.Contains("/hd/quest/qmap/")) return "hd/quest/qmap";
+                if (a.Contains("/hd/quest/frontierbg/")) return "hd/quest/frontierbg";
+                if (a.Contains("/hd/enigma/bg/")) return "hd/enigma/bg";
+                if (a.Contains("/hd/gpup/")) return "hd/gpup";
+                if (a.Contains("/hd/subgame/")) return "hd/subgame";
                 if (a.Contains("/hd/cutdemo/")) return "hd/cutdemo";
                 if (a.Contains("/hd/effect/")) return "hd/effect";
+
+                if (a.Contains("/hd/image/") || a.Contains("/hd/enemy/") || a.Contains("/hd/sound/"))
+                    looksLikeIgnoredImageOrEnemy = true;
+
+                if (a.EndsWith(".prefab", StringComparison.Ordinal))
+                {
+                    hasPrefab = true;
+                    if (firstPrefabStem == null)
+                        firstPrefabStem = Path.GetFileNameWithoutExtension(a);
+                }
+                else if (a.EndsWith(".anim", StringComparison.Ordinal))
+                {
+                    hasAnim = true;
+                }
             }
+
+            if (looksLikeIgnoredImageOrEnemy)
+                return string.Empty;
+
+            // Pass 2: Infer by prefab naming convention (supports custom/repacked folders!)
+            if (hasPrefab && !string.IsNullOrEmpty(firstPrefabStem))
+            {
+                if (ClassifyPrefix(firstPrefabStem) != PartCategory.Other)
+                    return "hd/avatar/parts";
+                if (firstPrefabStem.StartsWith("dstg", StringComparison.Ordinal)) return "hd/home/dresser";
+                if (firstPrefabStem.StartsWith("hstg", StringComparison.Ordinal)) return "hd/home/stage";
+                if (firstPrefabStem.StartsWith("bg1_", StringComparison.Ordinal)) return "hd/home/bg";
+                if (firstPrefabStem.StartsWith("stg0_", StringComparison.Ordinal) || firstPrefabStem.StartsWith("stg1_", StringComparison.Ordinal)) return "hd/stage";
+                if (firstPrefabStem.StartsWith("gch_", StringComparison.Ordinal) || firstPrefabStem.StartsWith("cut_gacha", StringComparison.Ordinal)) return "hd/gacha";
+                if (firstPrefabStem.StartsWith("qmap", StringComparison.Ordinal)) return "hd/quest/qmap";
+                if (firstPrefabStem.StartsWith("gpup", StringComparison.Ordinal)) return "hd/gpup";
+                if (firstPrefabStem.StartsWith("hgim", StringComparison.Ordinal)) return "hd/home/gimmick";
+                if (firstPrefabStem.StartsWith("eff_", StringComparison.Ordinal) || firstPrefabStem.StartsWith("deff", StringComparison.Ordinal)) return "hd/effect";
+                // Any other standalone 3D scene prefab in a custom folder
+                return "hd/home/stage";
+            }
+
+            // Only classify as clips if the bundle has animations and NO stage/model prefab
+            if (hasAnim)
+                return "hd/avatar/clips";
+
             return string.Empty;
         }
 
@@ -914,28 +1125,53 @@ namespace AgaViewer.Core
             if (bank.PhotoBgName.TryGetValue(stem, out string photoName))
                 return $"[Photo Stage] {photoName} ({stem})";
 
+            if (dir == "hd/home/dresser" || stem.StartsWith("dstg", StringComparison.OrdinalIgnoreCase))
+            {
+                string timeTag = bank.HomeStageTimeLabel.TryGetValue(stem, out string tl) ? tl : InferTimeSlot(stem);
+                return $"[Mirror Room] Dressing Room ({timeTag}) ({stem})";
+            }
+
+            if (dir == "hd/photo/stage")
+                return $"[Photo Stage] Studio Stage ({stem})";
+
             if (cat == StageCategory.HomeRoom)
             {
                 string timeTag = bank.HomeStageTimeLabel.TryGetValue(stem, out string tl) ? tl : InferTimeSlot(stem);
                 string roomName = stem.StartsWith("hstg1_80009", StringComparison.OrdinalIgnoreCase)
                     ? "Narukozaka Office"
-                    : stem.StartsWith("dstg", StringComparison.OrdinalIgnoreCase)
-                        ? "Dressing Room"
-                        : "Home Office Room";
+                    : "Home Office Room";
                 return $"[Home Room] {roomName} ({timeTag}) ({stem})";
             }
 
             if (cat == StageCategory.HomeBg)
             {
+                if (dir == "hd/quest/frontierbg")
+                    return $"[Sky/BG] Frontier Backdrop ({stem})";
+                if (dir == "hd/enigma/bg")
+                    return $"[Sky/BG] Enigma Backdrop ({stem})";
                 string skyName = DescribeHomeBg(stem);
                 return $"[Home Sky/BG] {skyName} ({stem})";
             }
 
             if (cat == StageCategory.BattleStage)
             {
+                if (dir == "hd/invasion/stage")
+                    return $"[Invasion Stage] {stem}";
                 string arenaName = DescribeBattleStage(stem);
                 return $"[Battle Stage] {arenaName} ({stem})";
             }
+
+            if (cat == StageCategory.HangarOrUi && (dir == "hd/gpup" || stem.StartsWith("gpup", StringComparison.OrdinalIgnoreCase)))
+                return $"[Hangar] Gear-Up Stage ({stem})";
+
+            if (dir == "hd/home/gimmick" || stem.StartsWith("hgim", StringComparison.OrdinalIgnoreCase))
+                return $"[Home Prop] {stem}";
+
+            if (dir == "hd/home/loginbonus" || stem.StartsWith("lgb_", StringComparison.OrdinalIgnoreCase))
+                return $"[Login Stage] {stem}";
+
+            if (dir == "hd/subgame" || stem.StartsWith("sgm_", StringComparison.OrdinalIgnoreCase))
+                return $"[Subgame Stage] {stem}";
 
             // Gacha / Quest Map / Accessory stages
             if (dir == "hd/quest/qmap" || stem.StartsWith("qmap", StringComparison.OrdinalIgnoreCase))
@@ -1848,7 +2084,10 @@ namespace AgaViewer.Core
                     return false;
                 if (!string.IsNullOrEmpty(data.assetDir) && !string.Equals(data.assetDir, assetDir, StringComparison.OrdinalIgnoreCase))
                     return false;
-                if (data.parts == null || data.parts.Count == 0)
+                bool hasAnyContent = (data.parts != null && data.parts.Count > 0)
+                                  || (data.stages != null && data.stages.Count > 0)
+                                  || (data.clipBundles != null && data.clipBundles.Count > 0);
+                if (!hasAnyContent)
                     return false;
                 AllParts = data.parts;
                 ClipBundles = data.clipBundles ?? new List<IndexedClipBundle>();

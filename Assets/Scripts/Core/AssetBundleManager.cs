@@ -84,7 +84,12 @@ namespace AgaViewer.Core
                     string fileName = Path.GetFileName(fullPath);
                     if (string.IsNullOrEmpty(fileName)) continue;
 
-                    if (fileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase))
+                    bool isBundleFile = fileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase)
+                                     || fileName.EndsWith(".ab", StringComparison.OrdinalIgnoreCase)
+                                     || fileName.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)
+                                     || LooksLikeExtensionlessBundle(fileName, fullPath);
+
+                    if (isBundleFile)
                     {
                         string relPath = fullPath.Length > normRoot.Length + 1
                             ? fullPath.Substring(normRoot.Length + 1).Replace('\\', '/')
@@ -92,8 +97,20 @@ namespace AgaViewer.Core
                         int lastSlash = relPath.LastIndexOf('/');
                         string relDir = lastSlash > 0 ? relPath.Substring(0, lastSlash) : string.Empty;
 
-                        // Normalize AGA Helper v0.625 "server_data/..." or "pc/..." prefix down to canonical "hd/..." or "jp/..."
+                        // Normalize AGA Helper v0.625 "server_data/..." or "pc/..." prefix down to canonical "hd/..." or "jp/...".
+                        // Also check the full parent path so selecting a deep subfolder directly (e.g. "...\hd\home\stage")
+                        // still preserves its canonical "hd/home/stage" directory!
                         string canonicalDir = NormalizeSubfolderDir(relDir);
+                        if (string.IsNullOrEmpty(canonicalDir) || (!canonicalDir.StartsWith("hd", StringComparison.Ordinal) && !canonicalDir.StartsWith("jp", StringComparison.Ordinal)))
+                        {
+                            string fullDir = (Path.GetDirectoryName(fullPath) ?? string.Empty).Replace('\\', '/');
+                            string fromFull = NormalizeSubfolderDir(fullDir);
+                            if (fromFull.StartsWith("hd/", StringComparison.Ordinal) || fromFull == "hd" ||
+                                fromFull.StartsWith("jp/", StringComparison.Ordinal) || fromFull == "jp")
+                            {
+                                canonicalDir = fromFull;
+                            }
+                        }
 
                         // Prefer filename key for standard MD5 bundles; use relPath key only on filename collisions
                         string key = !_filePathMap.ContainsKey(fileName) ? fileName : relPath;
@@ -126,15 +143,47 @@ namespace AgaViewer.Core
             }
         }
 
+        private static bool LooksLikeExtensionlessBundle(string fileName, string fullPath)
+        {
+            if (string.IsNullOrEmpty(fileName) || fileName.IndexOf('.') >= 0)
+                return false;
+            // Fast filter: only probe extensionless files with plausible bundle lengths (MD5 32-char or named bundles)
+            if (fileName.Length < 4) return false;
+            try
+            {
+                using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    if (fs.Length < 48) return false;
+                    byte[] hdr = new byte[40];
+                    int r = fs.Read(hdr, 0, hdr.Length);
+                    if (r < 12) return false;
+                    // Plain UnityFS / UnityRaw / UnityWeb
+                    if (hdr[0] == 'U' && hdr[1] == 'n' && hdr[2] == 'i' && hdr[3] == 't' && hdr[4] == 'y' &&
+                        (hdr[5] == 'F' || hdr[5] == 'R' || hdr[5] == 'W'))
+                        return true;
+                    // AGA encrypted with 32-byte CRC32 prefix
+                    if (r >= 38 && hdr[0] == 'C' && hdr[1] == 'R' && hdr[2] == 'C' && hdr[3] == '3' && hdr[4] == '2' &&
+                        hdr[32] == 'U' && hdr[33] == 'n' && hdr[34] == 'i' && hdr[35] == 't' && hdr[36] == 'y')
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static string NormalizeSubfolderDir(string relDir)
         {
             if (string.IsNullOrEmpty(relDir)) return string.Empty;
-            string lower = relDir.ToLowerInvariant();
-            int hdIdx = lower.IndexOf("hd/", StringComparison.Ordinal);
-            if (hdIdx >= 0) return lower.Substring(hdIdx);
-            if (lower == "hd") return "hd";
-            int jpIdx = lower.IndexOf("jp/", StringComparison.Ordinal);
-            if (jpIdx >= 0) return lower.Substring(jpIdx);
+            string lower = relDir.Replace('\\', '/').ToLowerInvariant().Trim('/');
+            int hdIdx = lower.LastIndexOf("/hd/", StringComparison.Ordinal);
+            if (hdIdx >= 0) return lower.Substring(hdIdx + 1);
+            if (lower.StartsWith("hd/", StringComparison.Ordinal) || lower == "hd") return lower;
+            if (lower.EndsWith("/hd", StringComparison.Ordinal)) return "hd";
+
+            int jpIdx = lower.LastIndexOf("/jp/", StringComparison.Ordinal);
+            if (jpIdx >= 0) return lower.Substring(jpIdx + 1);
+            if (lower.StartsWith("jp/", StringComparison.Ordinal) || lower == "jp") return lower;
+            if (lower.EndsWith("/jp", StringComparison.Ordinal)) return "jp";
             return lower;
         }
 
