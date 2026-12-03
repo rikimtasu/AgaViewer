@@ -78,9 +78,12 @@ namespace AgaViewer.Core
 
             try
             {
+                int totalFilesScanned = 0;
                 string normRoot = Path.GetFullPath(_assetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                // Flat recursive scan of root + all subfolders into a single unified file list
                 foreach (string fullPath in Directory.EnumerateFiles(normRoot, "*", SearchOption.AllDirectories))
                 {
+                    totalFilesScanned++;
                     string fileName = Path.GetFileName(fullPath);
                     if (string.IsNullOrEmpty(fileName)) continue;
 
@@ -97,9 +100,6 @@ namespace AgaViewer.Core
                         int lastSlash = relPath.LastIndexOf('/');
                         string relDir = lastSlash > 0 ? relPath.Substring(0, lastSlash) : string.Empty;
 
-                        // Normalize AGA Helper v0.625 "server_data/..." or "pc/..." prefix down to canonical "hd/..." or "jp/...".
-                        // Also check the full parent path so selecting a deep subfolder directly (e.g. "...\hd\home\stage")
-                        // still preserves its canonical "hd/home/stage" directory!
                         string canonicalDir = NormalizeSubfolderDir(relDir);
                         if (string.IsNullOrEmpty(canonicalDir) || (!canonicalDir.StartsWith("hd", StringComparison.Ordinal) && !canonicalDir.StartsWith("jp", StringComparison.Ordinal)))
                         {
@@ -136,6 +136,8 @@ namespace AgaViewer.Core
                         _discoveredBgmFiles.Add(fullPath);
                     }
                 }
+
+                AgaDebugLog.Info("Scan", $"Flat scan of '{normRoot}': {totalFilesScanned} total files -> {_discoveredBundles.Count} bundles, {_discoveredBgmFiles.Count} BGM files.");
             }
             catch (Exception ex)
             {

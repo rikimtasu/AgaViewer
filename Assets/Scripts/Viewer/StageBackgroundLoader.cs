@@ -358,6 +358,9 @@ namespace AgaViewer.Viewer
                             {
                                 mats[i].shader = transSh;
                                 mats[i].renderQueue = 3001;
+                                // Keep mirror glass sheen subtle so it doesn't haze the crisp reflection
+                                if (mats[i].HasProperty("_Color"))
+                                    mats[i].SetColor("_Color", new Color(1f, 1f, 1f, 0.35f));
                             }
                         }
                     }

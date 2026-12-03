@@ -55,33 +55,25 @@ namespace AgaViewer.Core
             string bestFile = null;
             int bestRev = -1;
 
-            // Check root plus AGA Helper v0.625 subfolders (e.g. server_data/, pc/)
-            var searchDirs = new List<string> { assetDir };
-            string serverData = Path.Combine(assetDir, "server_data");
-            if (Directory.Exists(serverData)) searchDirs.Add(serverData);
-            string pcDir = Path.Combine(assetDir, "pc");
-            if (Directory.Exists(pcDir)) searchDirs.Add(pcDir);
-            string serverPc = Path.Combine(serverData, "pc");
-            if (Directory.Exists(serverPc)) searchDirs.Add(serverPc);
-
-            foreach (string dir in searchDirs)
+            try
             {
-                try
+                // Flat recursive scan across root and all subfolders so any nested dump/folder layout finds common.<rev>
+                foreach (string file in Directory.EnumerateFiles(assetDir, prefix + ".*", SearchOption.AllDirectories))
                 {
-                    foreach (string file in Directory.GetFiles(dir, prefix + ".*"))
+                    string name = Path.GetFileName(file);
+                    if (string.IsNullOrEmpty(name) || !name.StartsWith(prefix + ".", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string ext = name.Substring(prefix.Length + 1);
+                    if (int.TryParse(ext, out int rev) && rev > bestRev)
                     {
-                        string name = Path.GetFileName(file);
-                        if (!name.StartsWith(prefix + ".", StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        string ext = name.Substring(prefix.Length + 1);
-                        if (int.TryParse(ext, out int rev) && rev > bestRev)
-                        {
-                            bestRev = rev;
-                            bestFile = file;
-                        }
+                        bestRev = rev;
+                        bestFile = file;
                     }
                 }
-                catch { }
+            }
+            catch (Exception ex)
+            {
+                AgaDebugLog.Warn("Manifest", $"Recursive manifest search warning in {assetDir}: {ex.Message}");
             }
             return bestFile;
         }

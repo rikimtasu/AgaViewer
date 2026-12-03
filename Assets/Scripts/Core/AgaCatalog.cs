@@ -153,7 +153,7 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, IndexedPart> _firstFaceByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedPart> _firstHairByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
 
-        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v7.json");
+        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v8.json");
 
         private sealed class MasterNameBank
         {
@@ -189,23 +189,29 @@ namespace AgaViewer.Core
 
                 cached = ManifestReader.ParseCachedEntries(commonManifest, bundles);
                 manifestName = Path.GetFileName(commonManifest);
+                AgaDebugLog.Info("Catalog", $"Manifest '{manifestName}' matched {cached.Count} files from flat scan ({bundles.DiscoveredBundles.Count} total bundles).");
 
-                // Also merge any extra/renamed/decrypted .unity3d bundles in subfolders not referenced by common.<rev>
+                // Merge any extra/renamed/decrypted bundles anywhere in the flat list not referenced by common.<rev>
                 int extraAdded = AppendExtraDiscoveredBundles(bundles, cached);
                 if (extraAdded > 0)
+                {
                     manifestName += $"+extra{extraAdded}";
+                    AgaDebugLog.Info("Catalog", $"Merged {extraAdded} extra bundles not listed in manifest (total flat entries: {cached.Count}).");
+                }
             }
             else if (bundles.DiscoveredBundles.Count > 0)
             {
-                // Manifest-free custom folder or AGA Helper v0.625 decrypted subfolder layout (e.g. server_data/hd/avatar/parts/...)
-                onProgress?.Invoke($"No common.<rev> manifest; scanning {bundles.DiscoveredBundles.Count} bundles in subfolders...", 0.02f);
+                // Flat unified list of all bundles across root + all subfolders — processed identically to default folder
+                onProgress?.Invoke($"Flat-scanning {bundles.DiscoveredBundles.Count} bundles across all subfolders...", 0.02f);
                 yield return null;
 
-                cached = BuildEntriesFromDiscoveredSubfolders(bundles);
-                manifestName = "direct_subfolders";
+                cached = BuildFlatEntriesFromAllBundles(bundles);
+                manifestName = "flat_scan";
+                AgaDebugLog.Info("Catalog", $"No common.<rev> manifest found; queued {cached.Count} flat bundles for unified indexing.");
             }
             else
             {
+                AgaDebugLog.Warn("Catalog", $"No manifest or Unity bundle files found in '{assetDir}'.");
                 onProgress?.Invoke("No common.<rev> manifest or .unity3d bundles found in selected folder.", 1f);
                 yield break;
             }
@@ -666,11 +672,13 @@ namespace AgaViewer.Core
             return added;
         }
 
-        private static List<ManifestReader.ManifestEntry> BuildEntriesFromDiscoveredSubfolders(AssetBundleManager bundles)
+        private static List<ManifestReader.ManifestEntry> BuildFlatEntriesFromAllBundles(AssetBundleManager bundles)
         {
             var list = new List<ManifestReader.ManifestEntry>(bundles.DiscoveredBundles.Count);
             foreach (var b in bundles.DiscoveredBundles)
             {
+                // Keep known non-3D folders (hd/image, hd/sound, hd/enemy) marked ignored to avoid peeking
+                // 20,000+ 2D icons; every other file in root or any subfolder is treated identically in one flat list!
                 string dir = MapSubfolderToCatalogDir(b.RelativeDir);
                 list.Add(new ManifestReader.ManifestEntry
                 {
@@ -737,6 +745,8 @@ namespace AgaViewer.Core
             if (unmappedCount == 0) yield break;
 
             int checkedCount = 0;
+            int classifiedCount = 0;
+            int failedPeekCount = 0;
             for (int i = 0; i < entries.Count; i++)
             {
                 var e = entries[i];
@@ -756,16 +766,28 @@ namespace AgaViewer.Core
                     {
                         e.Directory = inferred;
                         entries[i] = e;
+                        classifiedCount++;
                     }
+                    else
+                    {
+                        AgaDebugLog.Info("Classify", $"Unclassified bundle '{e.FileName}' ({assets.Length} assets, sample='{assets[0]}').");
+                    }
+                }
+                else
+                {
+                    failedPeekCount++;
+                    AgaDebugLog.Warn("Classify", $"Could not read bundle header/assets for '{e.FileName}' (path='{bundles.GetFullPath(e.FileName)}').");
                 }
 
                 checkedCount++;
                 if ((checkedCount & 15) == 0)
                 {
-                    onProgress?.Invoke($"Classifying subfolder bundles ({checkedCount}/{unmappedCount})...", 0.03f + 0.05f * ((float)checkedCount / Math.Max(1, unmappedCount)));
+                    onProgress?.Invoke($"Classifying flat bundle list ({checkedCount}/{unmappedCount})...", 0.03f + 0.05f * ((float)checkedCount / Math.Max(1, unmappedCount)));
                     yield return null;
                 }
             }
+
+            AgaDebugLog.Info("Classify", $"Flat classification complete: checked={checkedCount}, classified={classifiedCount}, unreadable={failedPeekCount}.");
         }
 
         private static string InferCatalogDirFromAssetPaths(string[] assetNames)

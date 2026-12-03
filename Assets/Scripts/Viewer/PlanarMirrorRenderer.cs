@@ -4,16 +4,22 @@ using UnityEngine;
 namespace AgaViewer.Viewer
 {
     /// <summary>
-    /// Real-time planar mirror reflection renderer for Alice Gear Aegis dressing room stages
-    /// (hd/home/dresser dstg1_*, gch_stage_0927, etc.). Reflects all loaded actresses, physics,
-    /// animations, and the 3D room live on the mirror quad using an oblique-clipped mirror camera.
+    /// Real-time crisp planar mirror reflection renderer for Alice Gear Aegis dressing room stages
+    /// (hd/home/dresser dstg1_*, gch_stage_0927, etc.). Matches active camera resolution (up to 4K)
+    /// so reflections stay razor-sharp even on 1440p/4K displays and SSAA modes.
     /// </summary>
     [RequireComponent(typeof(Renderer))]
     public sealed class PlanarMirrorRenderer : MonoBehaviour
     {
         public const int MirrorLayer = 31;
-        private const int MaxMirrorResolution = 1024;
+        private const int MaxMirrorDimension = 4096;
         private const float ClipPlaneOffset = 0.02f;
+
+        /// <summary>Global mirror resolution multiplier relative to active camera pixels (1.0 = Native, 1.5 = Sharp, 2.0 = Ultra).</summary>
+        public static float GlobalMirrorScale = 1.0f;
+
+        /// <summary>Toggle the subtle frosted glass overlay (mirrorOver) on top of the mirror.</summary>
+        public static bool GlobalMirrorGlassSheen = true;
 
         private static bool _insideRendering;
 
@@ -26,6 +32,7 @@ namespace AgaViewer.Viewer
         private bool _hasLocalPlaneNormal;
         private int _rtW;
         private int _rtH;
+        private int _rtMsaa;
 
         /// <summary>Optional overlay renderer (e.g. mirrorOver glass sheen) excluded from mirror capture via layer 31.</summary>
         public Renderer PairedOverlayRenderer;
@@ -41,8 +48,6 @@ namespace AgaViewer.Viewer
 
         private void ComputeLocalPlaneNormal()
         {
-            // Never read mesh.normals on AssetBundle meshes (isReadable is false on AGA bundles).
-            // The thinnest axis of the flat mirror quad's local bounding box is always the exact plane normal.
             if (_meshFilter != null && _meshFilter.sharedMesh != null)
             {
                 Vector3 ext = _meshFilter.sharedMesh.bounds.extents;
@@ -64,7 +69,7 @@ namespace AgaViewer.Viewer
                 name = "AgaPlanarMirrorInstance",
                 hideFlags = HideFlags.HideAndDontSave
             };
-            _mirrorMat.SetColor("_Tint", new Color(0.95f, 0.97f, 1.0f, 1.0f));
+            _mirrorMat.SetColor("_Tint", new Color(0.98f, 0.99f, 1.0f, 1.0f));
             _renderer.sharedMaterial = _mirrorMat;
         }
 
@@ -82,20 +87,40 @@ namespace AgaViewer.Viewer
                 _reflectionCam.useOcclusionCulling = false;
             }
 
-            float aspect = srcCam.aspect > 0.01f ? srcCam.aspect : (float)Screen.width / Mathf.Max(1, Screen.height);
-            int targetW, targetH;
-            if (aspect >= 1f)
+            int srcW = srcCam.pixelWidth > 0 ? srcCam.pixelWidth : Screen.width;
+            int srcH = srcCam.pixelHeight > 0 ? srcCam.pixelHeight : Screen.height;
+            float scale = Mathf.Clamp(GlobalMirrorScale, 0.5f, 2.0f);
+            int maxDim = Mathf.Min(SystemInfo.maxTextureSize, MaxMirrorDimension);
+
+            int targetW = Mathf.Clamp(Mathf.RoundToInt(srcW * scale), 256, maxDim);
+            int targetH = Mathf.Clamp(Mathf.RoundToInt(srcH * scale), 256, maxDim);
+
+            // Preserve exact aspect ratio if clamped by maxDim
+            if (targetW == maxDim || targetH == maxDim)
             {
-                targetW = MaxMirrorResolution;
-                targetH = Mathf.Clamp(Mathf.RoundToInt(MaxMirrorResolution / aspect), 128, MaxMirrorResolution);
-            }
-            else
-            {
-                targetH = MaxMirrorResolution;
-                targetW = Mathf.Clamp(Mathf.RoundToInt(MaxMirrorResolution * aspect), 128, MaxMirrorResolution);
+                float aspect = (float)srcW / Mathf.Max(1, srcH);
+                if (aspect >= 1f)
+                {
+                    targetW = maxDim;
+                    targetH = Mathf.Clamp(Mathf.RoundToInt(maxDim / aspect), 256, maxDim);
+                }
+                else
+                {
+                    targetH = maxDim;
+                    targetW = Mathf.Clamp(Mathf.RoundToInt(maxDim * aspect), 256, maxDim);
+                }
             }
 
-            if (_reflectionRT == null || _rtW != targetW || _rtH != targetH)
+            // Cap MSAA safely at very high mirror resolutions to avoid VRAM bloat
+            int desiredMsaa = Mathf.Max(1, QualitySettings.antiAliasing);
+            if ((long)targetW * targetH > 2560L * 1440L)
+                desiredMsaa = Mathf.Min(desiredMsaa, 2);
+            if ((long)targetW * targetH > 3840L * 2160L)
+                desiredMsaa = 1;
+            if (desiredMsaa != 1 && desiredMsaa != 2 && desiredMsaa != 4 && desiredMsaa != 8)
+                desiredMsaa = 2;
+
+            if (_reflectionRT == null || _rtW != targetW || _rtH != targetH || _rtMsaa != desiredMsaa)
             {
                 if (_reflectionRT != null)
                 {
@@ -103,13 +128,11 @@ namespace AgaViewer.Viewer
                     Destroy(_reflectionRT);
                 }
 
-                int msaa = Mathf.Clamp(QualitySettings.antiAliasing, 1, 4);
-                if (msaa != 1 && msaa != 2 && msaa != 4) msaa = 1;
-
                 _reflectionRT = new RenderTexture(targetW, targetH, 24, RenderTextureFormat.ARGB32)
                 {
                     name = $"AgaMirrorRT_{GetInstanceID()}",
-                    antiAliasing = msaa,
+                    antiAliasing = desiredMsaa,
+                    anisoLevel = 8,
                     filterMode = FilterMode.Bilinear,
                     useMipMap = false,
                     autoGenerateMips = false,
@@ -118,6 +141,7 @@ namespace AgaViewer.Viewer
                 _reflectionRT.Create();
                 _rtW = targetW;
                 _rtH = targetH;
+                _rtMsaa = desiredMsaa;
 
                 if (_mirrorMat != null)
                     _mirrorMat.SetTexture("_ReflectionTex", _reflectionRT);
@@ -133,7 +157,6 @@ namespace AgaViewer.Viewer
             if (srcCam == null || srcCam == _reflectionCam)
                 return;
 
-            // Only reflect for real scene cameras (skip present-blit cameras with cullingMask == 0)
             if (srcCam.cullingMask == 0 || srcCam.cameraType == CameraType.Preview)
                 return;
 
@@ -148,19 +171,21 @@ namespace AgaViewer.Viewer
                 if (!_hasLocalPlaneNormal)
                     ComputeLocalPlaneNormal();
 
-                // Keep mirror & glass overlay on MirrorLayer so _reflectionCam excludes them via cullingMask
-                // without ever disabling _renderer.enabled inside OnWillRenderObject (which would skip drawing the mirror!).
                 if (gameObject.layer != MirrorLayer)
                     gameObject.layer = MirrorLayer;
-                if (PairedOverlayRenderer != null && PairedOverlayRenderer.gameObject.layer != MirrorLayer)
-                    PairedOverlayRenderer.gameObject.layer = MirrorLayer;
+                if (PairedOverlayRenderer != null)
+                {
+                    if (PairedOverlayRenderer.gameObject.layer != MirrorLayer)
+                        PairedOverlayRenderer.gameObject.layer = MirrorLayer;
+                    if (PairedOverlayRenderer.enabled != GlobalMirrorGlassSheen)
+                        PairedOverlayRenderer.enabled = GlobalMirrorGlassSheen;
+                }
 
                 EnsureCameraAndRT(srcCam);
 
                 Vector3 pos = _renderer.bounds.center;
                 Vector3 normal = transform.TransformDirection(_localPlaneNormal).normalized;
 
-                // Ensure mirror normal faces toward the viewing camera
                 Vector3 camToMirror = srcCam.transform.position - pos;
                 if (Vector3.Dot(normal, camToMirror) < 0f)
                     normal = -normal;

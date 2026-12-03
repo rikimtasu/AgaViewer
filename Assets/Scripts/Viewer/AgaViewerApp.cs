@@ -343,6 +343,10 @@ namespace AgaViewer.Viewer
         private Rect _moveBarRect;
         private Rect _bgmPickerRect;
         private Rect _stagePickerRect;
+        private Rect _debugLogRect;
+        private bool _debugLogOpen;
+        private bool _debugLogErrorsOnly;
+        private Vector2 _debugLogScroll;
 
         private static readonly PartCategory[] BrowsableCategories =
         {
@@ -372,6 +376,7 @@ namespace AgaViewer.Viewer
         private void Awake()
         {
             Application.runInBackground = true;
+            AgaDebugLog.Initialize();
             SetupSceneRig();
         }
 
@@ -2188,6 +2193,7 @@ namespace AgaViewer.Viewer
             if (_actressMoveMode && _moveBarRect.Contains(guiPos)) return true;
             if (_bgmPickerOpen && _bgmPickerRect.Contains(guiPos)) return true;
             if (_stagePickerOpen && _stagePickerRect.Contains(guiPos)) return true;
+            if (_debugLogOpen && _debugLogRect.Contains(guiPos)) return true;
             if (_animPlayer != null && _animPlayer.CurrentClip != null && _timelineRect.Contains(guiPos)) return true;
             return false;
         }
@@ -2401,6 +2407,17 @@ namespace AgaViewer.Viewer
                 float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 300f, 620f);
                 _stagePickerRect = new Rect(popX, popY, popW, popH);
                 DrawStagePickerPanel();
+            }
+
+            if (_debugLogOpen)
+            {
+                float popX = _drawerRect.xMax + 14f;
+                float popY = _actressMoveMode ? 88f : 10f;
+                float popW = Mathf.Clamp(Screen.width - popX - 14f, 420f, 680f);
+                float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
+                float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 280f, 560f);
+                _debugLogRect = new Rect(popX, popY, popW, popH);
+                DrawDebugLogPanel();
             }
 
             if (_animPlayer != null && _animPlayer.CurrentClip != null)
@@ -3646,6 +3663,9 @@ namespace AgaViewer.Viewer
                 ResetSavedSceneToFresh();
             GUILayout.EndHorizontal();
 
+            GUILayout.Space(8);
+            DrawDebugLoggingSection();
+
             GUILayout.EndScrollView();
         }
 
@@ -3692,7 +3712,7 @@ namespace AgaViewer.Viewer
                 GUILayout.EndHorizontal();
             }
 
-            // 1b. Live Viewer Render Resolution (SSAA + MSAA + Window Presets)
+            // 1b. Live Viewer Render Resolution (SSAA up to 4x + MSAA + DLAA + Mirror Quality + Display Mode)
             if (_supersampler != null)
             {
                 GUILayout.Space(8);
@@ -3702,31 +3722,70 @@ namespace AgaViewer.Viewer
                 {
                     _supersampler.SetRenderScale(1.0f);
                     _supersampler.SetMsaaLevel(4);
+                    _supersampler.DlaaEnabled = false;
+                    _supersampler.DlaaSharpness = 0.35f;
+                    PlanarMirrorRenderer.GlobalMirrorScale = 1.0f;
+                    PlanarMirrorRenderer.GlobalMirrorGlassSheen = true;
                 }
                 GUILayout.EndHorizontal();
 
                 GUILayout.BeginHorizontal();
-                GUILayout.Label("SSAA:", _smallLabelStyle, GUILayout.Width(44));
-                float[] scales = { 1.0f, 1.25f, 1.5f, 2.0f };
-                string[] scaleNames = { "1.0x", "1.25x", "1.5x", "2.0x" };
+                GUILayout.Label("SSAA:", _smallLabelStyle, GUILayout.Width(48));
+                float[] scales = { 1.0f, 1.5f, 2.0f, 3.0f, 4.0f };
+                string[] scaleNames = { "1.0x", "1.5x", "2.0x", "3.0x", "4.0x" };
                 for (int i = 0; i < scales.Length; i++)
                 {
-                    bool active = Mathf.Abs(_supersampler.RenderScale - scales[i]) < 0.05f;
-                    if (GUILayout.Button(scaleNames[i], active ? _btnActiveStyle : _btnStyle, GUILayout.Height(21)))
+                    bool active = Mathf.Abs(_supersampler.RenderScale - scales[i]) < 0.08f;
+                    if (GUILayout.Button(scaleNames[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                    {
                         _supersampler.SetRenderScale(scales[i]);
+                        AgaDebugLog.Info("Render", $"SSAA set to {scaleNames[i]} ({_supersampler.ActiveRenderWidth}x{_supersampler.ActiveRenderHeight}).");
+                    }
                 }
                 GUILayout.EndHorizontal();
 
                 GUILayout.BeginHorizontal();
-                GUILayout.Label("MSAA:", _smallLabelStyle, GUILayout.Width(44));
+                GUILayout.Label("MSAA:", _smallLabelStyle, GUILayout.Width(48));
                 int[] msaaOpts = { 0, 2, 4, 8 };
                 string[] msaaNames = { "Off", "2x", "4x", "8x" };
                 for (int i = 0; i < msaaOpts.Length; i++)
                 {
                     bool active = _supersampler.MsaaLevel == msaaOpts[i];
-                    if (GUILayout.Button(msaaNames[i], active ? _btnActiveStyle : _btnStyle, GUILayout.Height(21)))
+                    if (GUILayout.Button(msaaNames[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                         _supersampler.SetMsaaLevel(msaaOpts[i]);
                 }
+                GUILayout.EndHorizontal();
+
+                // DLAA (Native Temporal AA + RCAS Sharpening)
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("DLAA:", _smallLabelStyle, GUILayout.Width(48));
+                bool dlaaOn = _supersampler.DlaaEnabled;
+                if (GUILayout.Button(dlaaOn ? "DLAA: ON (Temporal AA + Sharpen)" : "DLAA: OFF", dlaaOn ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                {
+                    _supersampler.DlaaEnabled = !dlaaOn;
+                    AgaDebugLog.Info("Render", $"DLAA Temporal AA {(_supersampler.DlaaEnabled ? "ENABLED" : "DISABLED")}.");
+                }
+                GUILayout.EndHorizontal();
+
+                if (_supersampler.DlaaEnabled)
+                {
+                    float sharp = _supersampler.DlaaSharpness;
+                    if (DrawSliderWithReset("DLAA Sharpen", ref sharp, 0f, 1f, 0.35f))
+                        _supersampler.DlaaSharpness = sharp;
+                }
+
+                // Planar Mirror Resolution & Glass Sheen
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Mirror:", _smallLabelStyle, GUILayout.Width(48));
+                float[] mScales = { 1.0f, 1.5f, 2.0f };
+                string[] mLabels = { "1x Native", "1.5x", "2x Ultra" };
+                for (int i = 0; i < mScales.Length; i++)
+                {
+                    bool active = Mathf.Abs(PlanarMirrorRenderer.GlobalMirrorScale - mScales[i]) < 0.08f;
+                    if (GUILayout.Button(mLabels[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                        PlanarMirrorRenderer.GlobalMirrorScale = mScales[i];
+                }
+                PlanarMirrorRenderer.GlobalMirrorGlassSheen = GUILayout.Toggle(PlanarMirrorRenderer.GlobalMirrorGlassSheen, " Sheen", GUILayout.Width(64));
                 GUILayout.EndHorizontal();
 
                 GUILayout.BeginHorizontal();
@@ -3734,21 +3793,21 @@ namespace AgaViewer.Viewer
                 bool isWin = Screen.fullScreenMode == FullScreenMode.Windowed;
                 bool isBorderlessMode = Screen.fullScreenMode == FullScreenMode.FullScreenWindow;
                 bool isExclusive = Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen;
-                if (GUILayout.Button("Windowed", isWin ? _btnActiveStyle : _btnStyle, GUILayout.Height(22)))
+                if (GUILayout.Button("Windowed", isWin ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                     SetDisplayMode(FullScreenMode.Windowed);
-                if (GUILayout.Button("Borderless [F11]", isBorderlessMode ? _btnActiveStyle : _btnStyle, GUILayout.Height(22)))
+                if (GUILayout.Button("Borderless [F11]", isBorderlessMode ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                     SetDisplayMode(FullScreenMode.FullScreenWindow);
-                if (GUILayout.Button("Exclusive", isExclusive ? _btnActiveStyle : _btnStyle, GUILayout.Height(22)))
+                if (GUILayout.Button("Exclusive", isExclusive ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                     SetDisplayMode(FullScreenMode.ExclusiveFullScreen);
                 GUILayout.EndHorizontal();
 
 #if !UNITY_EDITOR
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Size:", _smallLabelStyle, GUILayout.Width(54));
-                if (GUILayout.Button("720p", _btnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 1280; _lastWindowedHeight = 720; Screen.SetResolution(1280, 720, Screen.fullScreenMode); }
-                if (GUILayout.Button("1080p", _btnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 1920; _lastWindowedHeight = 1080; Screen.SetResolution(1920, 1080, Screen.fullScreenMode); }
-                if (GUILayout.Button("1440p", _btnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 2560; _lastWindowedHeight = 1440; Screen.SetResolution(2560, 1440, Screen.fullScreenMode); }
-                if (GUILayout.Button("4K", _btnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 3840; _lastWindowedHeight = 2160; Screen.SetResolution(3840, 2160, Screen.fullScreenMode); }
+                if (GUILayout.Button("720p", _resetBtnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 1280; _lastWindowedHeight = 720; Screen.SetResolution(1280, 720, Screen.fullScreenMode); }
+                if (GUILayout.Button("1080p", _resetBtnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 1920; _lastWindowedHeight = 1080; Screen.SetResolution(1920, 1080, Screen.fullScreenMode); }
+                if (GUILayout.Button("1440p", _resetBtnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 2560; _lastWindowedHeight = 1440; Screen.SetResolution(2560, 1440, Screen.fullScreenMode); }
+                if (GUILayout.Button("4K", _resetBtnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 3840; _lastWindowedHeight = 2160; Screen.SetResolution(3840, 2160, Screen.fullScreenMode); }
                 GUILayout.EndHorizontal();
 #endif
             }
@@ -3856,7 +3915,102 @@ namespace AgaViewer.Viewer
                     _floorObj.SetActive(floorActive);
             }
 
+            GUILayout.Space(8);
+            DrawDebugLoggingSection();
+
             GUILayout.EndScrollView();
+        }
+
+        private void DrawDebugLoggingSection()
+        {
+            GUILayout.Label("Debug Logging & Diagnostics", _headerStyle);
+            GUILayout.BeginHorizontal();
+            bool nextDebug = GUILayout.Toggle(AgaDebugLog.Enabled, " Debug Log File");
+            if (nextDebug != AgaDebugLog.Enabled)
+            {
+                AgaDebugLog.Enabled = nextDebug;
+                _statusText = nextDebug
+                    ? $"Debug logging ON -> {Path.GetFileName(AgaDebugLog.LogFilePath)}"
+                    : "Debug logging OFF";
+            }
+
+            string logBtnLabel = (AgaDebugLog.ErrorCount > 0 || AgaDebugLog.WarnCount > 0)
+                ? $"Console ({AgaDebugLog.ErrorCount}E/{AgaDebugLog.WarnCount}W)"
+                : "Console";
+            if (GUILayout.Button(logBtnLabel, _debugLogOpen ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(104), GUILayout.Height(22)))
+            {
+                _debugLogOpen = !_debugLogOpen;
+                if (_debugLogOpen)
+                {
+                    _bgmPickerOpen = false;
+                    _stagePickerOpen = false;
+                }
+            }
+            if (GUILayout.Button("Open Log", _resetBtnStyle, GUILayout.Width(68), GUILayout.Height(22)))
+            {
+                string logDir = Path.GetDirectoryName(AgaDebugLog.LogFilePath);
+                if (File.Exists(AgaDebugLog.LogFilePath))
+                {
+                    try { System.Diagnostics.Process.Start("notepad.exe", "\"" + AgaDebugLog.LogFilePath + "\""); }
+                    catch { WindowsFolderPicker.OpenFolderInExplorer(logDir); }
+                }
+                else
+                {
+                    WindowsFolderPicker.OpenFolderInExplorer(logDir);
+                }
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        private void DrawDebugLogPanel()
+        {
+            GUILayout.BeginArea(_debugLogRect, _panelStyle);
+
+            GUILayout.BeginHorizontal();
+            GUILayout.Label($"Debug Console ({AgaDebugLog.EntryCount} entries | {AgaDebugLog.ErrorCount} err | {AgaDebugLog.WarnCount} warn)", _headerStyle, GUILayout.ExpandWidth(true));
+            if (GUILayout.Button("✕", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(22)))
+                _debugLogOpen = false;
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal();
+            bool nextDbg = GUILayout.Toggle(AgaDebugLog.Enabled, " Write File", GUILayout.Width(90));
+            if (nextDbg != AgaDebugLog.Enabled)
+                AgaDebugLog.Enabled = nextDbg;
+            if (GUILayout.Button("All", !_debugLogErrorsOnly ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(44), GUILayout.Height(21)))
+                _debugLogErrorsOnly = false;
+            if (GUILayout.Button("Warn/Err", _debugLogErrorsOnly ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(70), GUILayout.Height(21)))
+                _debugLogErrorsOnly = true;
+            if (GUILayout.Button("Copy", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(21)))
+            {
+                GUIUtility.systemCopyBuffer = AgaDebugLog.BuildFullText();
+                _statusText = "Copied debug log to clipboard.";
+            }
+            if (GUILayout.Button("Clear", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(21)))
+                AgaDebugLog.Clear();
+            GUILayout.EndHorizontal();
+
+            GUILayout.Label($"File: {AgaDebugLog.LogFilePath}", _smallLabelStyle);
+
+            var snap = AgaDebugLog.GetSnapshot();
+            _debugLogScroll = GUILayout.BeginScrollView(_debugLogScroll);
+            Color prevColor = GUI.contentColor;
+            for (int i = snap.Length - 1; i >= 0; i--)
+            {
+                var e = snap[i];
+                bool isErr = e.Type == LogType.Error || e.Type == LogType.Exception || e.Type == LogType.Assert;
+                bool isWarn = e.Type == LogType.Warning;
+                if (_debugLogErrorsOnly && !isErr && !isWarn)
+                    continue;
+
+                GUI.contentColor = isErr ? new Color(1f, 0.45f, 0.45f, 1f)
+                                 : isWarn ? new Color(1f, 0.85f, 0.40f, 1f)
+                                 : new Color(0.86f, 0.90f, 0.96f, 1f);
+                GUILayout.Label($"[{e.Timestamp}] [{e.Category}] {e.Message}", _labelStyle);
+            }
+            GUI.contentColor = prevColor;
+            GUILayout.EndScrollView();
+
+            GUILayout.EndArea();
         }
 
         private void DrawTimelineBar()
