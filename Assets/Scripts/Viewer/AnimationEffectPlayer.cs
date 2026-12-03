@@ -295,58 +295,256 @@ namespace AgaViewer.Viewer
 
         private void ApplyFxShaders(GameObject root)
         {
+            if (root == null) return;
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                Material[] mats = r.materials;
+                bool isOpaqueToonProp = false;
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    if (mats[i] == null) continue;
+                    bool keptAsToon = FixFxMaterial(mats[i], _bundles, r);
+                    if (keptAsToon) isOpaqueToonProp = true;
+                }
+                r.materials = mats;
+
+                // Also fix ParticleSystemRenderer trail materials (previously left pink/broken!)
+                if (r is ParticleSystemRenderer psr && psr.trailMaterial != null)
+                {
+                    Material trailMat = new Material(psr.trailMaterial);
+                    FixFxMaterial(trailMat, _bundles, null);
+                    psr.trailMaterial = trailMat;
+                }
+
+                if (!isOpaqueToonProp)
+                {
+                    r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                    r.receiveShadows = false;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Repairs native AGA VFX / DynamicEffect / StageFX materials for DX11, DX12, and Vulkan:
+        /// - Keeps opaque Toon/Matcap props (deff1_* bowls/whisks/props) on Toon shaders instead of additive FX!
+        /// - Disables DistortionPlane screen-grab quads that have no _MainTex (eliminating solid white squares).
+        /// - Preserves exact Alice/FX_Standard blend states (_BlendSrc/_BlendDst/_BlendOp/_Cull/_ZWrite),
+        ///   distortion, UV scrolling gating (_Use_Dist_And_Scr), dissolve clipping, and sanitizes NaN floats.
+        /// - Maps legacy Alice/eff_* (Add, Alpha, PreMultiplied, Distotion, Fresnel, Animate) accurately.
+        /// Returns true if the material is an opaque Toon/Map prop (not a transparent VFX).
+        /// </summary>
+        public static bool FixFxMaterial(Material mat, AssetBundleManager bundles, Renderer ownerRenderer = null)
+        {
+            if (mat == null) return false;
+            string shName = mat.shader != null ? mat.shader.name : string.Empty;
+            string shLower = shName.ToLowerInvariant();
+            string matLower = mat.name.ToLowerInvariant();
+
+            // 1. Opaque/alpha-toon props inside hd/avatar/dynamiceffect (e.g. deff_whisk, deff_bowl, deff_cream)
+            if (shLower.Contains("toon") || shLower.Contains("eyebrows") || shLower.Contains("simpleglasses") || shLower.Contains("alice_map_01"))
+            {
+                Shader toonSh = bundles != null ? bundles.FindShader(shName) : AssetBundleManager.FindCompatShader(shName);
+                if (toonSh != null)
+                    mat.shader = toonSh;
+                if (mat.HasProperty("_AmbientColor") && mat.GetColor("_AmbientColor").maxColorComponent < 0.01f)
+                    mat.SetColor("_AmbientColor", Color.white);
+                return !shLower.Contains("alpha");
+            }
+
+            // 2. Screen-grab DistortionPlane quads have no _MainTex; swapping them to FX_Standard draws a giant white square!
+            if (shLower.Contains("distortionplane") || (shLower.Contains("distort") && !mat.HasProperty("_MainTex")))
+            {
+                if (ownerRenderer != null)
+                    ownerRenderer.enabled = false;
+                return false;
+            }
+
+            // 3. Determine whether this material needs DX11/DX12/Vulkan FX shader replacement
+            bool isOpenGLCore = SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.OpenGLCore;
+            bool isAlreadyCompat = shName.StartsWith("AgaViewer/", StringComparison.Ordinal);
+            bool needsReplace = !isAlreadyCompat && (
+                mat.shader == null ||
+                !mat.shader.isSupported ||
+                !isOpenGLCore ||
+                shLower.Contains("error") ||
+                shLower.Contains("hidden/") ||
+                shLower.Contains("alice") ||
+                shLower.Contains("fx_") ||
+                shLower.Contains("eff_"));
+
+            if (!needsReplace)
+                return false;
+
             Shader fxShader = Shader.Find("AgaViewer/Alice_FX_Standard")
                 ?? Shader.Find("AgaViewer/Alice_Map_Transparent")
                 ?? Shader.Find("Sprites/Default");
-            if (fxShader == null) return;
+            if (fxShader == null)
+                return false;
 
-            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            bool isFxStandard = shLower.Contains("fx_standard") || matLower.EndsWith("_fxs") || mat.HasProperty("_BlendSrc");
+
+            if (isFxStandard)
             {
-                Material[] mats = r.materials;
-                for (int i = 0; i < mats.Length; i++)
-                {
-                    Material mat = mats[i];
-                    if (mat == null) continue;
+                // Preserve exact Alice/FX_Standard properties by swapping directly to matching property names
+                mat.shader = fxShader;
 
-                    string shName = mat.shader != null ? mat.shader.name : string.Empty;
-                    bool needsReplace = mat.shader == null ||
-                        !mat.shader.isSupported ||
-                        shName.IndexOf("Error", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shName.IndexOf("Alice", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shName.IndexOf("FX_", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shName.IndexOf("eff_", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shName.IndexOf("Hidden/", StringComparison.OrdinalIgnoreCase) >= 0;
+                // Ensure _TintColor stays neutral white so it never darkens _Color
+                if (mat.HasProperty("_TintColor"))
+                    mat.SetColor("_TintColor", Color.white);
 
-                    if (needsReplace)
-                    {
-                        Texture mainTex = mat.HasProperty("_MainTex") ? mat.GetTexture("_MainTex") : null;
-                        Color col = Color.white;
-                        if (mat.HasProperty("_Color")) col = mat.GetColor("_Color");
-                        else if (mat.HasProperty("_TintColor")) col = mat.GetColor("_TintColor");
+                // Sanitize invalid/NaN floats present in official AGA bundles (e.g. eff_2132_tex_explosion01_fxs _Cutoff=NaN)
+                SanitizeFloat(mat, "_Cutoff", 0.5f, 0f, 1f);
+                SanitizeFloat(mat, "_Clipping", 0f, 0f, 1f);
+                SanitizeFloat(mat, "_ClippingEdgeWidth", 0.03f, 0.005f, 1f);
+                SanitizeFloat(mat, "_DistPwr", 0f, -2f, 2f);
+                SanitizeFloat(mat, "_RgbBurst", 1f, 0.05f, 6f);
+                SanitizeFloat(mat, "_OverExpPwr", 7f, 1f, 32f);
+                SanitizeFloat(mat, "_OverExpScl", 0f, 0f, 4f);
 
-                        Vector4 scrSpd = mat.HasProperty("_ScrSpd") ? mat.GetVector("_ScrSpd") : Vector4.zero;
-
-                        mat.shader = fxShader;
-                        if (mainTex != null && mat.HasProperty("_MainTex"))
-                            mat.SetTexture("_MainTex", mainTex);
-                        if (mat.HasProperty("_Color"))
-                            mat.SetColor("_Color", col);
-                        if (mat.HasProperty("_ScrSpd"))
-                            mat.SetVector("_ScrSpd", scrSpd);
-
-                        string mn = mat.name.ToLowerInvariant();
-                        bool useAlphaBlend = mn.Contains("smoke") || mn.Contains("dust") || mn.Contains("alpha") || mn.Contains("shadow") || mn.Contains("dark");
-                        if (mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
-                        {
-                            mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
-                            mat.SetFloat("_DstBlend", (float)(useAlphaBlend
-                                ? UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha
-                                : UnityEngine.Rendering.BlendMode.One));
-                        }
-                    }
-                }
-                r.materials = mats;
+                // Validate blend modes
+                float bSrc = mat.HasProperty("_BlendSrc") ? mat.GetFloat("_BlendSrc") : 5f;
+                float bDst = mat.HasProperty("_BlendDst") ? mat.GetFloat("_BlendDst") : 1f;
+                if (float.IsNaN(bSrc) || bSrc < 0f || bSrc > 10f) mat.SetFloat("_BlendSrc", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                if (float.IsNaN(bDst) || bDst < 0f || bDst > 10f) mat.SetFloat("_BlendDst", (float)UnityEngine.Rendering.BlendMode.One);
+                return false;
             }
+
+            // 4. Legacy Alice/eff_* (eff_Add_*, eff_Alpha_*, eff_PreMultiplied_*, Distotion, Fresnel, Animate) & Particles/*
+            Texture mainTex = mat.HasProperty("_MainTex") ? mat.GetTexture("_MainTex") : null;
+            Vector2 mainScale = mat.HasProperty("_MainTex") ? mat.GetTextureScale("_MainTex") : Vector2.one;
+            Vector2 mainOffset = mat.HasProperty("_MainTex") ? mat.GetTextureOffset("_MainTex") : Vector2.zero;
+            Texture distTex = mat.HasProperty("_DistotionTex") ? mat.GetTexture("_DistotionTex")
+                            : (mat.HasProperty("_DistTex") ? mat.GetTexture("_DistTex") : null);
+            float distPwr = mat.HasProperty("_DistotionPower") ? mat.GetFloat("_DistotionPower") : 0f;
+            Vector4 uvAnim = mat.HasProperty("_UV_Anim_Vec") ? mat.GetVector("_UV_Anim_Vec")
+                           : (mat.HasProperty("_ScrSpd") ? mat.GetVector("_ScrSpd") : Vector4.zero);
+            Color baseCol = mat.HasProperty("_Color") ? mat.GetColor("_Color") : Color.white;
+            Color tintCol = mat.HasProperty("_TintColor") ? mat.GetColor("_TintColor") : Color.white;
+            Color addCol = mat.HasProperty("_AddColor") ? mat.GetColor("_AddColor") : Color.clear;
+            Color emisCol = mat.HasProperty("_EmissionColor") ? mat.GetColor("_EmissionColor") : Color.clear;
+            float emisBurst = mat.HasProperty("_Emission_Burst") ? mat.GetFloat("_Emission_Burst") : 1f;
+            float fresnelExp = mat.HasProperty("_Fresnel_Exp") ? mat.GetFloat("_Fresnel_Exp") : 0f;
+            float fresnelPwr = mat.HasProperty("_Fresnel_Power") ? mat.GetFloat("_Fresnel_Power") : 0f;
+
+            // Resolve true blend mode from original shader name first, then material name suffixes
+            bool isPreMul = shLower.Contains("premultipl") || matLower.Contains("_pre");
+            bool isSub = shLower.Contains("sub") && !shLower.Contains("subshader");
+            bool isMul = shLower.Contains("multiply") || matLower.EndsWith("_mul");
+            bool isAlpha = shLower.Contains("eff_alpha") || shLower.Contains("alpha blended") || shLower.Contains("transparent") ||
+                           matLower.Contains("_alp") || matLower.Contains("smoke") || matLower.Contains("dust") || matLower.Contains("shadow") || matLower.Contains("dark");
+            bool isAdd = shLower.Contains("eff_add") || shLower.Contains("additive") || shLower.Contains("_add") || matLower.Contains("_add");
+            bool useCull = shLower.Contains("cull");
+            bool useZWrite = shLower.Contains("zwrite");
+            bool useFresnel = shLower.Contains("fresnel") && (Mathf.Abs(fresnelExp) > 0.05f || Mathf.Abs(fresnelPwr) > 0.05f);
+            bool useDist = distTex != null && (shLower.Contains("distot") || shLower.Contains("distort")) && Mathf.Abs(distPwr) > 0.001f;
+            bool useAnim = (shLower.Contains("animate") || matLower.Contains("_ani")) && uvAnim.sqrMagnitude > 0.0001f;
+
+            // Unity Legacy Particles/Additive uses 2x * _TintColor (where 0.5 gray = 1.0x)
+            bool isLegacyParticle = shLower.Contains("particles/");
+            if (isLegacyParticle)
+                tintCol = new Color(tintCol.r * 2f, tintCol.g * 2f, tintCol.b * 2f, Mathf.Clamp01(tintCol.a * 2f));
+
+            mat.shader = fxShader;
+            if (mainTex != null)
+            {
+                mat.SetTexture("_MainTex", mainTex);
+                mat.SetTextureScale("_MainTex", mainScale);
+                mat.SetTextureOffset("_MainTex", mainOffset);
+            }
+            mat.SetColor("_Color", baseCol);
+            mat.SetColor("_TintColor", tintCol);
+            mat.SetColor("_AddColor", addCol);
+            mat.SetColor("_EmissionColor", emisCol);
+
+            float burstVal = (float.IsNaN(emisBurst) || emisBurst <= 0.05f) ? 1f : Mathf.Clamp(emisBurst, 0.25f, 3.5f);
+            mat.SetFloat("_RgbBurst", burstVal);
+            mat.SetFloat("_OverExpScl", 0f);
+            mat.SetFloat("_Use_Cutoff", 0f);
+            mat.SetFloat("_Use_Clipping", 0f);
+            mat.SetFloat("_MoveAlphaToRGB", 0f);
+            mat.SetFloat("_ClampTex", 0f);
+            mat.SetFloat("_Cull", useCull ? (float)UnityEngine.Rendering.CullMode.Back : (float)UnityEngine.Rendering.CullMode.Off);
+            mat.SetFloat("_ZWrite", useZWrite ? 1f : 0f);
+
+            if (isPreMul)
+            {
+                mat.SetFloat("_BlendSrc", (float)UnityEngine.Rendering.BlendMode.One);
+                mat.SetFloat("_BlendDst", (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+                mat.SetFloat("_BlendOp", (float)UnityEngine.Rendering.BlendOp.Add);
+                mat.SetFloat("_MulRGB2A", 1f);
+            }
+            else if (isSub)
+            {
+                mat.SetFloat("_BlendSrc", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                mat.SetFloat("_BlendDst", (float)UnityEngine.Rendering.BlendMode.One);
+                mat.SetFloat("_BlendOp", (float)UnityEngine.Rendering.BlendOp.ReverseSubtract);
+                mat.SetFloat("_MulRGB2A", 0f);
+            }
+            else if (isMul)
+            {
+                mat.SetFloat("_BlendSrc", (float)UnityEngine.Rendering.BlendMode.DstColor);
+                mat.SetFloat("_BlendDst", (float)UnityEngine.Rendering.BlendMode.Zero);
+                mat.SetFloat("_BlendOp", (float)UnityEngine.Rendering.BlendOp.Add);
+                mat.SetFloat("_MulRGB2A", 0f);
+            }
+            else if (isAlpha && !isAdd)
+            {
+                mat.SetFloat("_BlendSrc", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                mat.SetFloat("_BlendDst", (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+                mat.SetFloat("_BlendOp", (float)UnityEngine.Rendering.BlendOp.Add);
+                mat.SetFloat("_MulRGB2A", 0f);
+            }
+            else
+            {
+                // Default luminous energy additive
+                mat.SetFloat("_BlendSrc", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                mat.SetFloat("_BlendDst", (float)UnityEngine.Rendering.BlendMode.One);
+                mat.SetFloat("_BlendOp", (float)UnityEngine.Rendering.BlendOp.Add);
+                mat.SetFloat("_MulRGB2A", 0f);
+            }
+
+            if (useDist || useAnim)
+            {
+                mat.SetFloat("_Use_Dist_And_Scr", 1f);
+                if (useDist)
+                {
+                    mat.SetTexture("_DistTex", distTex);
+                    mat.SetFloat("_DistPwr", Mathf.Clamp(float.IsNaN(distPwr) ? 0f : distPwr * 0.25f, -0.5f, 0.5f));
+                }
+                else
+                {
+                    mat.SetFloat("_DistPwr", 0f);
+                }
+                mat.SetVector("_ScrSpd", useAnim ? new Vector4(uvAnim.x, uvAnim.y, uvAnim.x * 0.5f, uvAnim.y * 0.5f) : Vector4.zero);
+            }
+            else
+            {
+                mat.SetFloat("_Use_Dist_And_Scr", 0f);
+                mat.SetFloat("_DistPwr", 0f);
+                mat.SetVector("_ScrSpd", Vector4.zero);
+            }
+
+            if (useFresnel)
+            {
+                mat.SetFloat("_Rim_BB_Mode", 1f);
+                mat.SetVector("_RimParam", new Vector4(Mathf.Max(0.5f, Mathf.Abs(fresnelExp)), fresnelPwr, 1f, 0f));
+            }
+            else
+            {
+                mat.SetFloat("_Rim_BB_Mode", 0f);
+            }
+            return false;
+        }
+
+        private static void SanitizeFloat(Material mat, string prop, float fallback, float minVal, float maxVal)
+        {
+            if (!mat.HasProperty(prop)) return;
+            float v = mat.GetFloat(prop);
+            if (float.IsNaN(v) || float.IsInfinity(v))
+                mat.SetFloat(prop, fallback);
+            else if (v < minVal || v > maxVal)
+                mat.SetFloat(prop, Mathf.Clamp(v, minVal, maxVal));
         }
 
         private static bool TryClassifyClipEffect(string stem, out string role, out string attachBone, out Vector3 localOffset)

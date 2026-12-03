@@ -21,14 +21,20 @@ namespace AgaViewer.Viewer
     /// </summary>
     public sealed class AvatarAssembler
     {
+        public const int MaxAccessorySlots = 4;
+
         private readonly AssetBundleManager _bundles;
         private readonly AgaCatalog _catalog;
 
         private readonly Dictionary<string, Transform> _boneMap = new Dictionary<string, Transform>(StringComparer.Ordinal);
         private readonly Dictionary<PartCategory, List<GameObject>> _attachedParts = new Dictionary<PartCategory, List<GameObject>>();
+        private readonly IndexedPart[] _accessorySlots = new IndexedPart[MaxAccessorySlots];
+        private readonly List<GameObject>[] _attachedAccessorySlots = new List<GameObject>[MaxAccessorySlots];
         private readonly List<GameObject> _bodyArmMeshes = new List<GameObject>();
         private readonly List<GameObject> _bodyLegMeshes = new List<GameObject>();
         private readonly List<GameObject> _gearSkillPropObjects = new List<GameObject>();
+        private readonly List<Animator> _topGearAnimators = new List<Animator>();
+        private readonly List<Animator> _bottomGearAnimators = new List<Animator>();
         private bool _topGearHasArmMesh;
         private bool _bottomGearHasLegMesh;
 
@@ -45,6 +51,10 @@ namespace AgaViewer.Viewer
         public AvatarDisplayMode DisplayMode { get; private set; } = AvatarDisplayMode.Home;
         public bool UseBlendShapeFaceInBattle { get; set; } = true;
         public bool ShowGearSkillProps { get; set; } = false;
+        public bool TopGearOpen { get; private set; } = false;
+        public bool BottomGearOpen { get; private set; } = false;
+        public bool HasTopGearToggle => _topGearAnimators.Count > 0;
+        public bool HasBottomGearToggle => _bottomGearAnimators.Count > 0;
 
         public IndexedPart CurrentBody { get; private set; }
         public IndexedPart CurrentFace { get; private set; }
@@ -53,7 +63,43 @@ namespace AgaViewer.Viewer
         public IndexedPart CurrentBottomGear { get; private set; }
         public IndexedPart CurrentShotWeapon { get; private set; }
         public IndexedPart CurrentMeleeWeapon { get; private set; }
-        public IndexedPart CurrentAccessory { get; private set; }
+        public IndexedPart CurrentAccessory
+        {
+            get
+            {
+                for (int i = 0; i < MaxAccessorySlots; i++)
+                    if (_accessorySlots[i] != null) return _accessorySlots[i];
+                return null;
+            }
+        }
+        public IReadOnlyList<IndexedPart> AccessorySlots => _accessorySlots;
+
+        public IndexedPart GetAccessorySlot(int slotIndex)
+        {
+            return (slotIndex >= 0 && slotIndex < MaxAccessorySlots) ? _accessorySlots[slotIndex] : null;
+        }
+
+        public int FindAccessorySlotIndex(string partId)
+        {
+            if (string.IsNullOrEmpty(partId)) return -1;
+            for (int i = 0; i < MaxAccessorySlots; i++)
+            {
+                if (_accessorySlots[i] != null && string.Equals(_accessorySlots[i].partId, partId, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+            return -1;
+        }
+
+        public int EquippedAccessoryCount
+        {
+            get
+            {
+                int c = 0;
+                for (int i = 0; i < MaxAccessorySlots; i++)
+                    if (_accessorySlots[i] != null) c++;
+                return c;
+            }
+        }
 
         public event Action OnAvatarChanged;
 
@@ -254,7 +300,95 @@ namespace AgaViewer.Viewer
 
         public IEnumerator AttachPartAsync(IndexedPart part, Action<string> onStatus = null)
         {
+            if (part != null && part.category == PartCategory.Accessory)
+                return AttachAccessoryToSlotAsync(part, 0, onStatus);
             return AttachPartInternalAsync(part, deferFinalize: false, onStatus);
+        }
+
+        public IEnumerator AttachAccessoryToSlotAsync(IndexedPart part, int slotIndex, Action<string> onStatus = null)
+        {
+            if (CharacterRoot == null || part == null)
+                yield break;
+
+            int slot = Mathf.Clamp(slotIndex, 0, MaxAccessorySlots - 1);
+            RemoveAccessorySlot(slot, notify: false);
+
+            onStatus?.Invoke($"Attaching Acc #{slot + 1}: {part.partId}...");
+            _bundles.PrefetchBundle(part.bundleFile);
+
+            GameObject prefab = null;
+            yield return LoadPrefabAsync(part, p => prefab = p);
+            if (prefab == null)
+            {
+                onStatus?.Invoke($"Failed to load {part.partId}");
+                yield break;
+            }
+
+            var spawned = new List<GameObject>();
+            _attachedAccessorySlots[slot] = spawned;
+            _accessorySlots[slot] = part;
+
+            AttachMultiSocketPart(prefab, "acs_top", spawned);
+            RebuildBoneMap();
+
+            foreach (var go in spawned)
+            {
+                if (go == null) continue;
+                ApplyShaders(go);
+                EnableOffscreenSkinning(go);
+                foreach (var rsm in go.GetComponentsInChildren<RelocatedSkinMeshObj>(true))
+                    rsm.RebindTo(_boneMap, CharacterRoot.transform);
+            }
+
+            ApplyDisplayMode(DisplayMode);
+            RebuildGenericAvatar();
+            if (Animator != null)
+            {
+                bool keepHuman = Animator.avatar != null && Animator.avatar.isHuman;
+                EnsureAvatarRig(keepHuman);
+            }
+            RefreshPhysics();
+            OnAvatarChanged?.Invoke();
+            onStatus?.Invoke($"Equipped Acc #{slot + 1}: {part.displayName}");
+        }
+
+        public void RemoveAccessorySlot(int slotIndex, bool notify = true)
+        {
+            if (slotIndex < 0 || slotIndex >= MaxAccessorySlots) return;
+            var list = _attachedAccessorySlots[slotIndex];
+            if (list != null)
+            {
+                foreach (var go in list)
+                {
+                    if (go != null)
+                    {
+                        _gearSkillPropObjects.Remove(go);
+                        UnityEngine.Object.Destroy(go);
+                    }
+                }
+                list.Clear();
+                _attachedAccessorySlots[slotIndex] = null;
+            }
+            _accessorySlots[slotIndex] = null;
+
+            if (notify && CharacterRoot != null)
+            {
+                ApplyDisplayMode(DisplayMode);
+                RefreshPhysics();
+                OnAvatarChanged?.Invoke();
+            }
+        }
+
+        public void ClearAllAccessories(bool notify = true)
+        {
+            for (int i = 0; i < MaxAccessorySlots; i++)
+                RemoveAccessorySlot(i, notify: false);
+            if (notify && CharacterRoot != null)
+            {
+                ApplyDisplayMode(DisplayMode);
+                RefreshPhysics();
+                OnAvatarChanged?.Invoke();
+            }
         }
 
         private IEnumerator AttachPartInternalAsync(IndexedPart part, bool deferFinalize, Action<string> onStatus)
@@ -307,7 +441,7 @@ namespace AgaViewer.Viewer
                         GameObject optPrefab = null;
                         yield return LoadPrefabAsync(opt, p => optPrefab = p);
                         if (optPrefab != null)
-                            AttachGearOptionPart(optPrefab, spawned);
+                            AttachGearOptionPart(optPrefab, part.category, spawned);
                     }
                     break;
                 case PartCategory.ShotWeapon:
@@ -371,6 +505,12 @@ namespace AgaViewer.Viewer
 
         public void RemoveCategory(PartCategory category)
         {
+            if (category == PartCategory.Accessory)
+            {
+                ClearAllAccessories(notify: true);
+                return;
+            }
+
             if (_attachedParts.TryGetValue(category, out var list))
             {
                 foreach (var go in list)
@@ -387,9 +527,17 @@ namespace AgaViewer.Viewer
 
             SetCurrentSlot(category, null);
             if (category == PartCategory.TopGear)
+            {
                 _topGearHasArmMesh = false;
+                _topGearAnimators.Clear();
+                TopGearOpen = false;
+            }
             else if (category == PartCategory.BottomGear)
+            {
                 _bottomGearHasLegMesh = false;
+                _bottomGearAnimators.Clear();
+                BottomGearOpen = false;
+            }
             if (category == PartCategory.Face)
             {
                 FaceRenderer = null;
@@ -589,6 +737,15 @@ namespace AgaViewer.Viewer
                 if (!ShowGearSkillProps || isHome)
                     prop.SetActive(false);
             }
+
+            // 6. Re-sync Top/Bottom Gear Open/Close states after Battle mode re-enables gear GameObjects
+            if (!isHome)
+            {
+                if (TopGearOpen && _topGearAnimators.Count > 0)
+                    DriveGearAnimators(_topGearAnimators, true, isTop: true, instant: true);
+                if (BottomGearOpen && _bottomGearAnimators.Count > 0)
+                    DriveGearAnimators(_bottomGearAnimators, true, isTop: false, instant: true);
+            }
         }
 
         private void AttachSimpleToNode(GameObject prefab, string nodeName, List<GameObject> spawned, bool applyFaceScale)
@@ -770,13 +927,114 @@ namespace AgaViewer.Viewer
                    lower.StartsWith("sp_eff_");
         }
 
-        private void AttachGearOptionPart(GameObject optPrefab, List<GameObject> spawned)
+        public void SetTopGearOpen(bool open, bool instant = false)
+        {
+            TopGearOpen = open;
+            DriveGearAnimators(_topGearAnimators, open, isTop: true, instant: instant);
+        }
+
+        public void SetBottomGearOpen(bool open, bool instant = false)
+        {
+            BottomGearOpen = open;
+            DriveGearAnimators(_bottomGearAnimators, open, isTop: false, instant: instant);
+        }
+
+        private static bool TrySetTrigger(Animator anim, string paramName)
+        {
+            foreach (var p in anim.parameters)
+            {
+                if (p.type == AnimatorControllerParameterType.Trigger && p.name == paramName)
+                {
+                    anim.SetTrigger(paramName);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void TryResetTrigger(Animator anim, string paramName)
+        {
+            foreach (var p in anim.parameters)
+            {
+                if (p.type == AnimatorControllerParameterType.Trigger && p.name == paramName)
+                {
+                    anim.ResetTrigger(paramName);
+                    return;
+                }
+            }
+        }
+
+        private static void DriveGearAnimators(List<Animator> animators, bool open, bool isTop, bool instant)
+        {
+            string p = isTop ? "k" : "l";
+            string closedIdle = p + "01";
+            string openTrans = p + "02";
+            string openIdle = p + "03";
+            string closeTrans = p + "04";
+
+            for (int i = animators.Count - 1; i >= 0; i--)
+            {
+                Animator anim = animators[i];
+                if (anim == null || anim.runtimeAnimatorController == null)
+                {
+                    animators.RemoveAt(i);
+                    continue;
+                }
+                if (!anim.gameObject.activeInHierarchy) continue;
+
+                anim.enabled = true;
+                anim.speed = 1f;
+                TryResetTrigger(anim, "on");
+                TryResetTrigger(anim, "off");
+
+                if (open)
+                {
+                    if (instant)
+                    {
+                        if (anim.HasState(0, Animator.StringToHash(openIdle)))
+                            anim.Play(openIdle, 0, 0f);
+                        else if (anim.HasState(0, Animator.StringToHash("moveBlendTree")))
+                            anim.Play("moveBlendTree", 0, 0f);
+                        else if (anim.HasState(0, Animator.StringToHash(openTrans)))
+                            anim.Play(openTrans, 0, 1f);
+                    }
+                    else
+                    {
+                        if (anim.HasState(0, Animator.StringToHash(openTrans)))
+                            anim.CrossFade(openTrans, 0.05f, 0, 0f);
+                        else if (!TrySetTrigger(anim, "on") && anim.HasState(0, Animator.StringToHash(openIdle)))
+                            anim.Play(openIdle, 0, 0f);
+                    }
+                }
+                else
+                {
+                    if (instant)
+                    {
+                        if (anim.HasState(0, Animator.StringToHash(closedIdle)))
+                            anim.Play(closedIdle, 0, 0f);
+                    }
+                    else
+                    {
+                        if (anim.HasState(0, Animator.StringToHash(closeTrans)))
+                            anim.CrossFade(closeTrans, 0.05f, 0, 0f);
+                        else if (!TrySetTrigger(anim, "off") && anim.HasState(0, Animator.StringToHash(closedIdle)))
+                            anim.Play(closedIdle, 0, 0f);
+                    }
+                }
+            }
+        }
+
+        private void AttachGearOptionPart(GameObject optPrefab, PartCategory category, List<GameObject> spawned)
         {
             GameObject instance = UnityEngine.Object.Instantiate(optPrefab);
             instance.name = optPrefab.name;
 
             // Apply shaders before reparenting children away from the prefab root
             ApplyShaders(instance);
+
+            var targetAnimList = category == PartCategory.TopGear ? _topGearAnimators
+                               : category == PartCategory.BottomGear ? _bottomGearAnimators
+                               : null;
 
             // Each direct child is named after its target socket (e.g. @opt_arm_L, @opt_arm_R, @opt_arm_L_arm,
             // @opt_leg_back, @opt_leg_L_thigh, @opt_leg_R_thigh, @opt_leg_L_mecha_shin)
@@ -788,12 +1046,13 @@ namespace AgaViewer.Viewer
             foreach (var ch in children)
             {
                 bool isSkillProp = IsGearSkillPropSocket(ch.name);
+                bool hasLocalAnimator = ch.GetComponent<Animator>() != null || ch.GetComponent<Animation>() != null;
                 Transform target = FindNode(ch.name);
                 if (target != null)
                 {
-                    // Reparent children directly under the matching @opt_* socket (preserving exact local transforms
-                    // and avoiding double @opt_arm_L/@opt_arm_L wrappers or nested Animators!)
-                    if (ch.GetComponent<Renderer>() == null && ch.childCount > 0)
+                    // Preserve GameObjects carrying a native gear AnimatorController (ctrl_arm1_* / ctrl_leg1_*)
+                    // so Top/Bottom Gear Open/Close states (k01..k04 / l01..l04) animate properly!
+                    if (!hasLocalAnimator && ch.GetComponent<Renderer>() == null && ch.childCount > 0)
                     {
                         var grandChildren = new List<Transform>(ch.childCount);
                         for (int c = 0; c < ch.childCount; c++)
@@ -804,6 +1063,7 @@ namespace AgaViewer.Viewer
                             spawned.Add(gc.gameObject);
                             if (isSkillProp)
                                 _gearSkillPropObjects.Add(gc.gameObject);
+                            RegisterGearAnimators(gc.gameObject, targetAnimList);
                         }
                         UnityEngine.Object.Destroy(ch.gameObject);
                     }
@@ -816,6 +1076,7 @@ namespace AgaViewer.Viewer
                         spawned.Add(ch.gameObject);
                         if (isSkillProp)
                             _gearSkillPropObjects.Add(ch.gameObject);
+                        RegisterGearAnimators(ch.gameObject, targetAnimList);
                     }
                     reparentedAny = true;
                 }
@@ -833,6 +1094,23 @@ namespace AgaViewer.Viewer
                 instance.transform.localRotation = Quaternion.identity;
                 instance.transform.localScale = Vector3.one;
                 spawned.Add(instance);
+                RegisterGearAnimators(instance, targetAnimList);
+            }
+
+            // Re-apply current Open/Close preference if user already toggled it
+            if (category == PartCategory.TopGear && TopGearOpen && _topGearAnimators.Count > 0)
+                DriveGearAnimators(_topGearAnimators, true, isTop: true, instant: true);
+            else if (category == PartCategory.BottomGear && BottomGearOpen && _bottomGearAnimators.Count > 0)
+                DriveGearAnimators(_bottomGearAnimators, true, isTop: false, instant: true);
+        }
+
+        private static void RegisterGearAnimators(GameObject root, List<Animator> list)
+        {
+            if (root == null || list == null) return;
+            foreach (var anim in root.GetComponentsInChildren<Animator>(true))
+            {
+                if (anim != null && anim.runtimeAnimatorController != null && !list.Contains(anim))
+                    list.Add(anim);
             }
         }
 
@@ -1024,6 +1302,18 @@ namespace AgaViewer.Viewer
                     if (!fixedMats.Contains(mat))
                     {
                         string currName = mat.shader != null ? mat.shader.name : string.Empty;
+                        string currLower = currName.ToLowerInvariant();
+
+                        // Properly fix energy/glow/particle VFX materials attached to gears, weapons, and accessories
+                        if (currLower.Contains("fx_standard") || currLower.Contains("eff_") ||
+                            currLower.Contains("distortionplane") || currLower.Contains("particles/") ||
+                            rend is ParticleSystemRenderer || rend is TrailRenderer || rend is LineRenderer)
+                        {
+                            AnimationEffectPlayer.FixFxMaterial(mat, _bundles, rend);
+                            fixedMats.Add(mat);
+                            continue;
+                        }
+
                         bool needsReplace = mat.shader == null
                                          || currName == "Hidden/InternalErrorShader"
                                          || !mat.shader.isSupported
@@ -1056,6 +1346,15 @@ namespace AgaViewer.Viewer
                     // Ensure _AmbientColor is not completely black if stage lighting wasn't initialized
                     if (mat.HasProperty("_AmbientColor") && mat.GetColor("_AmbientColor").maxColorComponent < 0.01f)
                         mat.SetColor("_AmbientColor", Color.white);
+
+                    // Tag anime face meshes so Gakuen Idolmaster shading uses smooth bump-free head ellipsoid normals
+                    if (mat.HasProperty("_IsFaceMesh"))
+                    {
+                        string rName = rend.gameObject.name.ToLowerInvariant();
+                        string mName = mat.name.ToLowerInvariant();
+                        bool isFace = (rName.Contains("face") || mName.StartsWith("fce")) && !mName.Contains("eyebrow");
+                        mat.SetFloat("_IsFaceMesh", isFace ? 1f : 0f);
+                    }
                 }
             }
         }
@@ -1142,7 +1441,7 @@ namespace AgaViewer.Viewer
                 case PartCategory.BottomGear: CurrentBottomGear = part; break;
                 case PartCategory.ShotWeapon: CurrentShotWeapon = part; break;
                 case PartCategory.MeleeWeapon: CurrentMeleeWeapon = part; break;
-                case PartCategory.Accessory: CurrentAccessory = part; break;
+                case PartCategory.Accessory: _accessorySlots[0] = part; break;
             }
         }
 
@@ -1169,9 +1468,24 @@ namespace AgaViewer.Viewer
                     if (go != null) UnityEngine.Object.Destroy(go);
             }
             _attachedParts.Clear();
+            for (int i = 0; i < MaxAccessorySlots; i++)
+            {
+                if (_attachedAccessorySlots[i] != null)
+                {
+                    foreach (var go in _attachedAccessorySlots[i])
+                        if (go != null) UnityEngine.Object.Destroy(go);
+                    _attachedAccessorySlots[i].Clear();
+                    _attachedAccessorySlots[i] = null;
+                }
+                _accessorySlots[i] = null;
+            }
             _bodyArmMeshes.Clear();
             _bodyLegMeshes.Clear();
             _gearSkillPropObjects.Clear();
+            _topGearAnimators.Clear();
+            _bottomGearAnimators.Clear();
+            TopGearOpen = false;
+            BottomGearOpen = false;
             _topGearHasArmMesh = false;
             _bottomGearHasLegMesh = false;
             _boneMap.Clear();
@@ -1193,7 +1507,7 @@ namespace AgaViewer.Viewer
             FaceRenderer = null;
             HomeFaceObject = null;
             _btlFaceObjects.Clear();
-            CurrentBody = CurrentFace = CurrentHair = CurrentTopGear = CurrentBottomGear = CurrentShotWeapon = CurrentMeleeWeapon = CurrentAccessory = null;
+            CurrentBody = CurrentFace = CurrentHair = CurrentTopGear = CurrentBottomGear = CurrentShotWeapon = CurrentMeleeWeapon = null;
         }
     }
 }

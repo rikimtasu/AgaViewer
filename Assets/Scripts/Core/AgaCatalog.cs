@@ -153,7 +153,7 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, IndexedPart> _firstFaceByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedPart> _firstHairByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
 
-        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v8.json");
+        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v9.json");
 
         private sealed class MasterNameBank
         {
@@ -952,7 +952,8 @@ namespace AgaViewer.Core
                 if (!string.IsNullOrEmpty(exact.actressNum)) actressNum = exact.actressNum;
                 if (!string.IsNullOrEmpty(exact.actressName)) actressName = exact.actressName;
                 subTag = exact.subTag;
-                return;
+                if (!string.IsNullOrEmpty(itemName) || cat != PartCategory.Accessory)
+                    return;
             }
 
             // Optional sub-parts (arm1_003_01_opt -> arm1_003_01_001) or SP sub-parts (spa1_014_70_05 -> spa1_014_70)
@@ -1313,6 +1314,7 @@ namespace AgaViewer.Core
                 var weaponMsgTbl = LoadTable(tableBundle, "assets/weapon_message.json.bytes");
                 var acsMsg1Tbl = LoadTable(tableBundle, "assets/accessory_message.json.bytes");
                 var acsMsg2Tbl = LoadTable(tableBundle, "assets/accessory_message2.json.bytes");
+                var acsBaseTbl = LoadTable(tableBundle, "assets/accessory_base.json.bytes");
                 var skillMsgTbl = LoadTable(tableBundle, "assets/skill_message.json.bytes");
                 var costumeTbl = LoadTable(tableBundle, "assets/costume_base.json.bytes");
                 var avatarPartsTbl = LoadTable(tableBundle, "assets/avatarparts.json.bytes");
@@ -1551,9 +1553,113 @@ namespace AgaViewer.Core
                     }
                 }
 
-                // 7. Accessories message index (ACSRY_MSG_NAME_XXX_YY -> jp)
+                // 7. Accessories message index (ACSRY_MSG_NAME_XXX_YY -> jp) + Actress ownership from accessory_base.json.bytes
                 IndexAccessoryMessageTable(acsMsg1Tbl, "ACSRY_MSG_NAME_", bank.AccessoryMsgByKey);
                 IndexAccessoryMessageTable(acsMsg2Tbl, "ACSRY_MSG2_NAME_", bank.AccessoryMsgByKey);
+
+                if (acsBaseTbl != null)
+                {
+                    int abAtt = acsBaseTbl.GetColumnIndex("attachmentId");
+                    int abAct = acsBaseTbl.GetColumnIndex("actressId");
+                    int abName = acsBaseTbl.GetColumnIndex("name");
+                    int abDef = acsBaseTbl.GetColumnIndex("isDefault");
+                    int am1Jp = acsMsg1Tbl != null ? acsMsg1Tbl.GetColumnIndex("jp") : -1;
+                    int am2Jp = acsMsg2Tbl != null ? acsMsg2Tbl.GetColumnIndex("jp") : -1;
+
+                    var acsActressSets = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+                    var acsDefaultOwner = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    var acsFirstName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (string key in acsBaseTbl.RowKeys)
+                    {
+                        var cells = acsBaseTbl.GetRowCells(key);
+                        string attId = MsgPackTableReader.ReadCellString(cells, abAtt);
+                        string modelName = (!string.IsNullOrEmpty(attId) && attToModel.TryGetValue(attId, out string mn))
+                            ? mn
+                            : string.Empty;
+
+                        if (string.IsNullOrEmpty(modelName))
+                        {
+                            // Fallback: accessory_XXX_YY(_NNN) -> acs1_XXX_YY
+                            string[] ks = key.Split('_');
+                            if (ks.Length >= 3 && ks[0].Equals("accessory", StringComparison.OrdinalIgnoreCase))
+                                modelName = $"acs1_{ks[1]}_{ks[2]}";
+                        }
+                        if (string.IsNullOrEmpty(modelName))
+                            continue;
+
+                        // Resolve actress owner (supports string "actress_052_001", uint CRC32 hash, or key suffix)
+                        string actNum = string.Empty;
+                        string actStr = MsgPackTableReader.ReadCellString(cells, abAct);
+                        if (!string.IsNullOrEmpty(actStr))
+                        {
+                            actNum = ExtractActressNumber(actStr);
+                        }
+                        else
+                        {
+                            uint actHash = MsgPackTableReader.ReadCellUInt(cells, abAct);
+                            if (actHash != 0 && bank.ActressByHash.TryGetValue(actHash, out var ah))
+                                actNum = ah.num;
+                        }
+                        if (string.IsNullOrEmpty(actNum))
+                        {
+                            string[] ks = key.Split('_');
+                            if (ks.Length >= 4 && ks[3].Length == 3 && bank.ActressByNum.ContainsKey(ks[3]))
+                                actNum = ks[3];
+                        }
+
+                        if (!acsActressSets.TryGetValue(modelName, out var set))
+                        {
+                            set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            acsActressSets[modelName] = set;
+                        }
+                        if (!string.IsNullOrEmpty(actNum) && bank.ActressByNum.ContainsKey(actNum))
+                        {
+                            set.Add(actNum);
+                            int isDef = MsgPackTableReader.ReadCellInt(cells, abDef);
+                            if (isDef != 0 && !acsDefaultOwner.ContainsKey(modelName))
+                                acsDefaultOwner[modelName] = actNum;
+                        }
+
+                        if (!acsFirstName.ContainsKey(modelName))
+                        {
+                            string nk = MsgPackTableReader.ReadCellString(cells, abName);
+                            string jp = string.Empty;
+                            if (!string.IsNullOrEmpty(nk))
+                            {
+                                if (acsMsg1Tbl != null) jp = ReadMsgJp(acsMsg1Tbl, nk, am1Jp);
+                                if (string.IsNullOrEmpty(jp) && acsMsg2Tbl != null) jp = ReadMsgJp(acsMsg2Tbl, nk, am2Jp);
+                            }
+                            if (!string.IsNullOrEmpty(jp))
+                                acsFirstName[modelName] = jp;
+                        }
+                    }
+
+                    foreach (var kv in acsActressSets)
+                    {
+                        string modelName = kv.Key;
+                        if (bank.ModelMeta.ContainsKey(modelName)) continue;
+                        var owners = kv.Value;
+
+                        string chosenActNum = string.Empty;
+                        if (owners.Count == 1)
+                        {
+                            foreach (string only in owners) chosenActNum = only;
+                        }
+                        else if (acsDefaultOwner.TryGetValue(modelName, out string defOwner) && owners.Count <= 2)
+                        {
+                            chosenActNum = defOwner;
+                        }
+
+                        string chosenActName = (!string.IsNullOrEmpty(chosenActNum) && bank.ActressByNum.TryGetValue(chosenActNum, out string an))
+                            ? an
+                            : string.Empty;
+                        acsFirstName.TryGetValue(modelName, out string jpName);
+
+                        if (!string.IsNullOrEmpty(chosenActNum) || !string.IsNullOrEmpty(jpName))
+                            bank.ModelMeta[modelName] = (jpName ?? string.Empty, chosenActNum, chosenActName, string.Empty);
+                    }
+                }
 
                 // 8. Home stage time slots & Photo backgrounds
                 if (homeStageTbl != null)
@@ -1941,16 +2047,13 @@ namespace AgaViewer.Core
 
             string stem = Path.GetFileNameWithoutExtension(entryClipPath);
             string pairedStem = null;
+            // Only Home Entry -> Loop pairs (nXX->oXX, pXX->qXX) seamlessly continue into a loop clip.
+            // Battle Win clips (b27..b30) are full 4s animated sequences whose battleAnimController transitions to 'end';
+            // b32..b34 are separate static Result Screen poses at different root offsets and must NOT be chained onto b27..b29.
             if (stem.StartsWith("anim_n", StringComparison.OrdinalIgnoreCase) && stem.Length > 6 && char.IsDigit(stem[6]))
                 pairedStem = "anim_o" + stem.Substring(6);
             else if (stem.StartsWith("anim_p", StringComparison.OrdinalIgnoreCase) && stem.Length > 6 && char.IsDigit(stem[6]))
                 pairedStem = "anim_q" + stem.Substring(6);
-            else if (stem.StartsWith("anim_b27_", StringComparison.OrdinalIgnoreCase))
-                pairedStem = "anim_b32_" + stem.Substring(9);
-            else if (stem.StartsWith("anim_b28_", StringComparison.OrdinalIgnoreCase))
-                pairedStem = "anim_b33_" + stem.Substring(9);
-            else if (stem.StartsWith("anim_b29_", StringComparison.OrdinalIgnoreCase))
-                pairedStem = "anim_b34_" + stem.Substring(9);
 
             if (string.IsNullOrEmpty(pairedStem))
                 return false;
@@ -1968,7 +2071,7 @@ namespace AgaViewer.Core
         /// Finds the official Battle Intro (b23..b26 or actress-specific u01) or Battle Win (b27..b30 or actress-specific u02)
         /// clip in the local cache matching Assembly-CSharp's StageStart (b23/b24/b25/b26) and StageEnd (b27/b28/b29/b30) order.
         /// </summary>
-        public bool TryFindBattleDemoClip(bool isWin, string actressId, int squadSlotIndex, out string bundleFile, out string clipPath)
+        public bool TryFindBattleDemoClip(bool isWin, string actressId, int squadSlotIndex, out string bundleFile, out string clipPath, string shotWeaponSubTag = null)
         {
             bundleFile = null;
             clipPath = null;
@@ -1980,11 +2083,20 @@ namespace AgaViewer.Core
             if (clampedSlot == 0 && !string.IsNullOrEmpty(actressId))
                 candidates.Add(isWin ? $"anim_u02_{actressId}_chr_001" : $"anim_u01_{actressId}_chr_001");
 
+            // Match equipped Shot Weapon animation pack when applicable (Bazooka -> 002, Dual -> 003, Rifle/Sniper -> 001)
+            if (!string.IsNullOrEmpty(shotWeaponSubTag))
+            {
+                if (shotWeaponSubTag.IndexOf("Bazooka", StringComparison.OrdinalIgnoreCase) >= 0)
+                    candidates.Add($"anim_{code}_002_chr_001");
+                else if (shotWeaponSubTag.IndexOf("Dual", StringComparison.OrdinalIgnoreCase) >= 0)
+                    candidates.Add($"anim_{code}_003_chr_001");
+            }
+
             candidates.Add($"anim_{code}_001_chr_001");
             candidates.Add($"anim_{code}_002_chr_001");
             candidates.Add($"anim_{code}_003_chr_001");
             if (isWin)
-                candidates.Add("anim_b32_001_chr_001");
+                candidates.Add("anim_b31_001_chr_001");
 
             foreach (string stem in candidates)
             {

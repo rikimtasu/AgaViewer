@@ -32,14 +32,14 @@ Shader "AgaViewer/SupersampleDownsample"
                     return tex2D(_MainTex, uv);
 
                 // High-quality 4x4 (16-tap) box/Gaussian supersample resolve for 2.5x - 4.0x SSAA
-                // so every sub-pixel contributes to final anti-aliasing instead of bilinear skipping 75% of samples.
+                // (unrolled without local static arrays for clean DX11/DX12/Vulkan SPIR-V compilation)
                 if (_Scale > 2.25)
                 {
-                    float stepMul = _Scale * 0.25; // covers the full source footprint of 1 screen pixel
+                    float s = _Scale * 0.25;
                     float4 acc = 0;
                     float wSum = 0;
-                    static const float offs[4] = { -1.5, -0.5, 0.5, 1.5 };
-                    static const float wts[4]  = { 0.85, 1.15, 1.15, 0.85 };
+                    float offs[4] = { -1.5, -0.5, 0.5, 1.5 };
+                    float wts[4]  = { 0.85, 1.15, 1.15, 0.85 };
                     [unroll]
                     for (int y = 0; y < 4; y++)
                     {
@@ -47,7 +47,7 @@ Shader "AgaViewer/SupersampleDownsample"
                         for (int x = 0; x < 4; x++)
                         {
                             float w = wts[x] * wts[y];
-                            float2 sampleUv = uv + float2(offs[x], offs[y]) * tx * stepMul;
+                            float2 sampleUv = uv + float2(offs[x], offs[y]) * tx * s;
                             acc += tex2D(_MainTex, sampleUv) * w;
                             wSum += w;
                         }

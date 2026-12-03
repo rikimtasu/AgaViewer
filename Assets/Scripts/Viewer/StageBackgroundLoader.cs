@@ -40,6 +40,18 @@ namespace AgaViewer.Viewer
 
         public List<StageSpawnSpot> SpawnSpots { get; } = new List<StageSpawnSpot>();
         public int ActiveSpotIndex { get; private set; } = -1;
+        public Transform DefaultStageCamera { get; private set; }
+        public Transform DefaultStageLookAt { get; private set; }
+        public bool HasInGameCamera
+        {
+            get
+            {
+                if (DefaultStageCamera != null) return true;
+                for (int i = 0; i < SpawnSpots.Count; i++)
+                    if (SpawnSpots[i].CameraNode != null) return true;
+                return false;
+            }
+        }
 
         public Vector3 StageOffset { get; set; } = Vector3.zero;
         public float Yaw { get; set; } = 0f;
@@ -107,6 +119,8 @@ namespace AgaViewer.Viewer
         {
             SpawnSpots.Clear();
             ActiveSpotIndex = -1;
+            DefaultStageCamera = null;
+            DefaultStageLookAt = null;
             if (_stageRoot == null) return;
 
             var allTransforms = _stageRoot.GetComponentsInChildren<Transform>(true);
@@ -117,8 +131,16 @@ namespace AgaViewer.Viewer
                     byName[tr.name] = tr;
             }
 
+            // Discover stage-wide fallback embedded Camera & LookAt (handles bg_accessory, cut_gacha_*, Scenario stages, etc.)
+            DefaultStageCamera = FindBestCameraInSubtree(_stageRoot.transform);
+            if (byName.TryGetValue("lookAt1", out Transform la1)) DefaultStageLookAt = la1;
+            else if (byName.TryGetValue("lookAt2", out Transform la2)) DefaultStageLookAt = la2;
+            else if (byName.TryGetValue("lookAt3", out Transform la3)) DefaultStageLookAt = la3;
+            else if (byName.TryGetValue("camera_LookAt0", out Transform cla0)) DefaultStageLookAt = cla0;
+            else if (byName.TryGetValue("camera_LookAt", out Transform cla)) DefaultStageLookAt = cla;
+
             // Collect standard AGA Home stage character nodes (chara_node0..N, assist_chara_node0)
-            // PLUS Dressing Room / Mirror stage nodes (chara_node_dress) and Photo/Generic chara nodes!
+            // PLUS Dressing Room / Mirror stage nodes (chara_node_dress) and Photo/Gacha/Scenario nodes!
             var candidates = new List<Transform>();
             for (int i = 0; i < 8; i++)
             {
@@ -132,6 +154,30 @@ namespace AgaViewer.Viewer
             if (candidates.Count == 0 && byName.TryGetValue("chara_node", out Transform genericCn))
                 candidates.Add(genericCn);
 
+            // Extended stage spot discovery (bg_accessory, cut_gacha_*, Scenario/Amusement/Festa/Lab/Intro stages)
+            if (candidates.Count == 0)
+            {
+                if (byName.TryGetValue("AvatarRoot", out Transform avRoot))
+                    candidates.Add(avRoot);
+                for (int i = 1; i <= 4; i++)
+                {
+                    if (byName.TryGetValue($"chr_position_0{i}", out Transform gachaPos))
+                        candidates.Add(gachaPos);
+                }
+                if (candidates.Count == 0 && byName.TryGetValue("avatar_model_h_root", out Transform gachaRoot))
+                    candidates.Add(gachaRoot);
+                if (candidates.Count == 0)
+                {
+                    for (int i = 0; i <= 4; i++)
+                    {
+                        if (byName.TryGetValue($"chara{i}", out Transform scChara))
+                            candidates.Add(scChara);
+                    }
+                }
+                if (candidates.Count == 0 && byName.TryGetValue("charaAnimNode0", out Transform animChara))
+                    candidates.Add(animChara);
+            }
+
             foreach (var node in candidates)
             {
                 string n = node.name;
@@ -139,23 +185,28 @@ namespace AgaViewer.Viewer
                     ? n.Substring("chara_node".Length)
                     : string.Empty;
 
+                Transform camRoot = null;
                 Transform camNode = null;
                 Transform lookNode = null;
+
                 if (n.Equals("chara_node_dress", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (byName.TryGetValue("camera_node_dress", out Transform dressCamRoot))
+                    if (byName.TryGetValue("camera_node_dress", out camRoot))
                     {
-                        // In dstg1_*, camera_node_dress/camera sits ~1.26m back looking at camera_LookAt3 & the mirror!
-                        Transform nestedCam = dressCamRoot.Find("camera");
-                        camNode = nestedCam != null ? nestedCam : dressCamRoot;
+                        camNode = FindBestCameraInSubtree(camRoot) ?? camRoot.Find("camera") ?? camRoot;
+                        lookNode = FindBestLookAtInSubtree(camRoot);
                     }
-                    byName.TryGetValue("camera_LookAt3", out lookNode);
+                    if (lookNode == null) byName.TryGetValue("camera_LookAt3", out lookNode);
                     if (lookNode == null) byName.TryGetValue("camera_LookAt_dress", out lookNode);
                 }
                 else if (!string.IsNullOrEmpty(suffix))
                 {
-                    byName.TryGetValue($"camera_node{suffix}", out camNode);
-                    byName.TryGetValue($"camera_LookAt{suffix}", out lookNode);
+                    if (byName.TryGetValue($"camera_node{suffix}", out camRoot))
+                    {
+                        camNode = FindBestCameraInSubtree(camRoot) ?? camRoot.Find("camera") ?? camRoot;
+                        lookNode = FindBestLookAtInSubtree(camRoot);
+                    }
+                    if (lookNode == null) byName.TryGetValue($"camera_LookAt{suffix}", out lookNode);
                 }
                 else if (n.Equals("assist_chara_node0", StringComparison.OrdinalIgnoreCase))
                 {
@@ -163,18 +214,40 @@ namespace AgaViewer.Viewer
                 }
                 else if (n.Equals("chara_node", StringComparison.OrdinalIgnoreCase))
                 {
-                    byName.TryGetValue("camera_node", out camNode);
-                    byName.TryGetValue("camera_LookAt", out lookNode);
+                    if (byName.TryGetValue("camera_node", out camRoot))
+                    {
+                        camNode = FindBestCameraInSubtree(camRoot) ?? camRoot.Find("camera") ?? camRoot;
+                        lookNode = FindBestLookAtInSubtree(camRoot);
+                    }
+                    if (lookNode == null) byName.TryGetValue("camera_LookAt", out lookNode);
                 }
 
-                string spotName = n.Equals("chara_node_dress", StringComparison.OrdinalIgnoreCase)
-                    ? "Mirror Spot"
-                    : n.Replace("chara_node", "Spot ").Replace("assist_Spot ", "Assist ");
+                // Fallback to stage-wide camera/lookAt (e.g. bg_accessory StageCamera, cut_gacha cut_camera, ScenarioCamera)
+                if (camNode == null)
+                    camNode = DefaultStageCamera;
+                if (lookNode == null && camNode == DefaultStageCamera)
+                    lookNode = DefaultStageLookAt;
+
+                string spotName;
+                if (n.Equals("chara_node_dress", StringComparison.OrdinalIgnoreCase))
+                    spotName = "Mirror Spot";
+                else if (n.Equals("AvatarRoot", StringComparison.OrdinalIgnoreCase) || n.Equals("avatar_model_h_root", StringComparison.OrdinalIgnoreCase))
+                    spotName = "Stage Spot";
+                else if (n.StartsWith("chr_position_", StringComparison.OrdinalIgnoreCase))
+                    spotName = "Gacha Spot " + n.Substring("chr_position_".Length).TrimStart('0');
+                else if (n.StartsWith("chara_node", StringComparison.OrdinalIgnoreCase))
+                    spotName = n.Replace("chara_node", "Spot ");
+                else if (n.StartsWith("assist_chara_node", StringComparison.OrdinalIgnoreCase))
+                    spotName = n.Replace("assist_chara_node", "Assist ");
+                else if (n.StartsWith("chara", StringComparison.OrdinalIgnoreCase))
+                    spotName = "Spot " + n.Substring("chara".Length);
+                else
+                    spotName = n;
 
                 var ambComp = node.GetComponentInChildren<NodeAmbientColor>(true);
                 SpawnSpots.Add(new StageSpawnSpot
                 {
-                    Name = spotName,
+                    Name = spotName.Trim(),
                     Node = node,
                     CameraNode = camNode,
                     CameraLookAt = lookNode,
@@ -185,6 +258,100 @@ namespace AgaViewer.Viewer
 
             if (SpawnSpots.Count > 0)
                 ActiveSpotIndex = 0;
+        }
+
+        private static Transform FindBestCameraInSubtree(Transform root)
+        {
+            if (root == null) return null;
+            Camera bestCam = null;
+            int bestScore = int.MinValue;
+            foreach (var cam in root.GetComponentsInChildren<Camera>(true))
+            {
+                if (cam == null) continue;
+                string low = cam.gameObject.name.ToLowerInvariant();
+                if (low.Contains("mirror") || low.Contains("fx_cam") || low.Contains("fxcam") ||
+                    low.Contains("posteffect") || low.Contains("cameraeffect") || low.Contains("bgcamera"))
+                    continue;
+                // Skip 2D UI/ADV overlay orthographic cameras positioned at pixel coordinates (e.g. 568, 320, -10)
+                if (cam.orthographic || cam.transform.localPosition.magnitude > 200f)
+                    continue;
+
+                int score = 10;
+                if (low == "camera") score = 100;
+                else if (low == "stagecamera" || low == "cut_camera") score = 95;
+                else if (low.Contains("scenariocamera1") || low.Contains("scenariocamera0") || low.Contains("cameratrans")) score = 80;
+                else if (low.Contains("main")) score = 70;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestCam = cam;
+                }
+            }
+            return bestCam != null ? bestCam.transform : null;
+        }
+
+        private static Transform FindBestLookAtInSubtree(Transform camRoot)
+        {
+            if (camRoot == null) return null;
+            Transform fallback = null;
+            foreach (var tr in camRoot.GetComponentsInChildren<Transform>(true))
+            {
+                if (tr == null || tr == camRoot) continue;
+                string low = tr.name.ToLowerInvariant();
+                if (low.Contains("collabo")) continue;
+                if (low == "camera_lookat" || low.StartsWith("camera_lookat"))
+                    return tr;
+                if (fallback == null && low.Contains("lookat"))
+                    fallback = tr;
+            }
+            return fallback;
+        }
+
+        public bool TryGetInGameCameraPose(int spotIndex, Vector3 actressFallbackPos, out Vector3 camPos, out Vector3 lookPos)
+        {
+            camPos = Vector3.zero;
+            lookPos = Vector3.zero;
+            if (_stageRoot == null) return false;
+
+            Transform camNode = null;
+            Transform lookNode = null;
+            Transform spotNode = null;
+
+            if (spotIndex >= 0 && spotIndex < SpawnSpots.Count)
+            {
+                var sp = SpawnSpots[spotIndex];
+                camNode = sp.CameraNode;
+                lookNode = sp.CameraLookAt;
+                spotNode = sp.Node;
+            }
+            if (camNode == null)
+            {
+                camNode = DefaultStageCamera;
+                if (lookNode == null) lookNode = DefaultStageLookAt;
+            }
+            if (camNode == null)
+                return false;
+
+            camPos = camNode.position;
+
+            // 1. Prefer explicit LookAt node when separated from camera position
+            if (lookNode != null && Vector3.Distance(camPos, lookNode.position) >= 0.08f)
+            {
+                lookPos = lookNode.position;
+                return true;
+            }
+
+            // 2. Otherwise aim from the in-game camera at the actress spot (chest height ~0.95m)
+            Vector3 charFocus = (spotNode != null ? spotNode.position : actressFallbackPos) + Vector3.up * 0.95f;
+            if (Vector3.Distance(camPos, charFocus) >= 0.15f)
+            {
+                lookPos = charFocus;
+                return true;
+            }
+
+            // 3. Final fallback: use camera's authored forward direction
+            lookPos = camPos + camNode.forward * 2.5f;
+            return true;
         }
 
         public bool TryGetSpotPose(int spotIndex, out Vector3 worldPos, out Quaternion worldRot, out StageSpawnSpot spot)
@@ -409,6 +576,10 @@ namespace AgaViewer.Viewer
             foreach (var rend in root.GetComponentsInChildren<Renderer>(true))
             {
                 if (rend == null) continue;
+                // Stage interiors already have baked lighting; disable shadow casting so ceilings/walls
+                // never block the directional light on actresses, while keeping shadow receiving ON!
+                rend.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                rend.receiveShadows = true;
                 var mats = rend.sharedMaterials;
                 for (int i = 0; i < mats.Length; i++)
                 {
@@ -416,7 +587,24 @@ namespace AgaViewer.Viewer
                     if (mat == null) continue;
 
                     string currName = mat.shader != null ? mat.shader.name : string.Empty;
+                    string currLower = currName.ToLowerInvariant();
                     string matLower = mat.name.ToLowerInvariant();
+
+                    // Properly preserve & repair native AGA VFX / Particles / Distortion shaders on 3D stages!
+                    if (currLower.Contains("fx_standard") || currLower.Contains("eff_") ||
+                        currLower.Contains("distortionplane") || currLower.Contains("particles/") ||
+                        rend is ParticleSystemRenderer || rend is TrailRenderer || rend is LineRenderer)
+                    {
+                        AnimationEffectPlayer.FixFxMaterial(mat, _bundles, rend);
+                        if (rend is ParticleSystemRenderer psr && psr.trailMaterial != null)
+                        {
+                            Material trailMat = new Material(psr.trailMaterial);
+                            AnimationEffectPlayer.FixFxMaterial(trailMat, _bundles, null);
+                            psr.trailMaterial = trailMat;
+                        }
+                        continue;
+                    }
+
                     bool isMirrorOverMat = matLower.Contains("mirrorover") || mat.HasProperty("_Clip_Mask");
                     bool needsReplace = isMirrorOverMat
                                      || mat.shader == null

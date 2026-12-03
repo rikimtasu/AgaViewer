@@ -31,26 +31,33 @@ Shader "AgaViewer/Alice_Map_Transparent"
             float4 _Color;
             float4 _BaseColor;
             float4 _EmissionColor;
+            float _AgaStyleMode;
 
             struct appdata
             {
                 float4 vertex : POSITION;
+                float3 normal : NORMAL;
                 float2 uv     : TEXCOORD0;
                 float4 color  : COLOR;
             };
 
             struct v2f
             {
-                float4 pos   : SV_POSITION;
-                float2 uv    : TEXCOORD0;
-                float4 color : COLOR;
+                float4 pos      : SV_POSITION;
+                float2 uv       : TEXCOORD0;
+                float3 worldPos : TEXCOORD1;
+                float3 wn       : TEXCOORD2;
+                float4 color    : COLOR;
             };
 
             v2f vert(appdata v)
             {
                 v2f o;
+                float4 wp = mul(unity_ObjectToWorld, v.vertex);
                 o.pos = UnityObjectToClipPos(v.vertex);
                 o.uv = TRANSFORM_TEX(v.uv, _MainTex);
+                o.worldPos = wp.xyz;
+                o.wn = UnityObjectToWorldNormal(v.normal);
                 o.color = v.color;
                 return o;
             }
@@ -64,6 +71,17 @@ Shader "AgaViewer/Alice_Map_Transparent"
                 float3 col = tex.rgb * tint + _EmissionColor.rgb;
                 float a = tex.a * mask * _Color.a * _BaseColor.a;
                 if (a < 0.01) discard;
+
+                if (_AgaStyleMode > 0.5)
+                {
+                    float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
+                    float brightSurface = smoothstep(0.18, 0.55, lum);
+                    float camDist = length(_WorldSpaceCameraPos.xyz - i.worldPos);
+                    float fogAmt = smoothstep(12.0, 68.0, camDist) * 0.12 * brightSurface;
+                    col = lerp(col, float3(0.86, 0.90, 0.97), fogAmt);
+                    col = lerp(float3(lum, lum, lum), col, 1.05);
+                }
+
                 return fixed4(col, a);
             }
             ENDCG

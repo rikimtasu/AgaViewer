@@ -32,3 +32,4 @@ sysinfo.txt
 *.unitypackage
 *.app
 crashlytics-build.properties
+/ThirdParty/NVIDIA/*.dll

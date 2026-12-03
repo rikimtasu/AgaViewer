@@ -227,7 +227,7 @@ namespace AgaViewer.Viewer
             // Use Unity's exact native motion type (covers all 17,995 clips accurately, including non-humanoid _hom stubs)
             bool needsHumanoid = primary.isHumanMotion;
 
-            // 1. Auto-load paired seamless Loop clip for Home Entry (nXX->oXX, pXX->qXX) AND Battle Win Entry (b27->b32, b28->b33, b29->b34)
+            // 1. Auto-load paired seamless Loop clip for Home Entry (nXX->oXX, pXX->qXX)
             AnimationClip pairedLoop = null;
             if (AutoChainEntryToLoop && catalog != null)
             {
@@ -291,8 +291,8 @@ namespace AgaViewer.Viewer
             // 3c. Auto-toggle overlapping Shot vs Melee weapon visibility when both are equipped simultaneously
             ClipLabelInfo primaryInfo = AnimationLabeler.Describe(primary.name);
             string pCode = primaryInfo.Code ?? string.Empty;
-            bool isShotAnim = pCode.StartsWith("a") || pCode.StartsWith("y") ||
-                              (pCode.StartsWith("b") && !primaryInfo.IsBattleIntro && !primaryInfo.IsBattleWin);
+            bool isShotAnim = pCode.StartsWith("a") || pCode.StartsWith("b") || pCode.StartsWith("y") ||
+                              pCode == "u01" || pCode == "u02" || pCode == "u101";
             bool isMeleeAnim = pCode.StartsWith("c") || pCode.StartsWith("d") || pCode.StartsWith("x");
             assembler.SyncWeaponVisibilityForClip(isShotAnim, isMeleeAnim);
 
@@ -558,7 +558,9 @@ namespace AgaViewer.Viewer
                             }
                         }
 
-                        _primaryPlayable.SetTime(Math.Min(pTime, pLen));
+                        double clampedPrimary = Math.Min(pTime, pLen);
+                        _primaryPlayable.SetTime(clampedPrimary);
+                        SyncGearLayerTimes(clampedPrimary);
                     }
                     else
                     {
@@ -575,6 +577,7 @@ namespace AgaViewer.Viewer
                             IsPlaying = false;
                         }
                         _secondaryPlayable.SetTime(sTime);
+                        SyncGearLayerTimes(sTime);
                     }
                 }
                 else

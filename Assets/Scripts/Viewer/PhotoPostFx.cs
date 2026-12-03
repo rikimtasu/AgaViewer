@@ -13,8 +13,12 @@ namespace AgaViewer.Viewer
         public float Contrast = 1.0f;
         public float Saturation = 1.0f;
         public float Vignette = 0.0f;
+        public float Bloom = 0.0f;
+        public float BackgroundBokeh = 0.0f;
+        public float FocusDistance = 2.6f;
         public Color Tint = Color.white;
 
+        private Camera _cam;
         private Material _mat;
 
         public bool IsNeutral =>
@@ -22,6 +26,8 @@ namespace AgaViewer.Viewer
             Mathf.Abs(Contrast - 1f) < 0.001f &&
             Mathf.Abs(Saturation - 1f) < 0.001f &&
             Vignette < 0.001f &&
+            Bloom < 0.001f &&
+            BackgroundBokeh < 0.001f &&
             Mathf.Abs(Tint.r - 1f) < 0.001f &&
             Mathf.Abs(Tint.g - 1f) < 0.001f &&
             Mathf.Abs(Tint.b - 1f) < 0.001f;
@@ -32,7 +38,20 @@ namespace AgaViewer.Viewer
             Contrast = 1.0f;
             Saturation = 1.0f;
             Vignette = 0.0f;
+            Bloom = 0.0f;
+            BackgroundBokeh = 0.0f;
             Tint = Color.white;
+        }
+
+        private void Awake()
+        {
+            _cam = GetComponent<Camera>();
+        }
+
+        private void OnPreRender()
+        {
+            if (BackgroundBokeh > 0.001f && _cam != null)
+                _cam.depthTextureMode |= DepthTextureMode.Depth;
         }
 
         private void OnRenderImage(RenderTexture src, RenderTexture dst)
@@ -60,6 +79,9 @@ namespace AgaViewer.Viewer
             _mat.SetFloat("_Contrast", Contrast);
             _mat.SetFloat("_Saturation", Saturation);
             _mat.SetFloat("_Vignette", Vignette);
+            _mat.SetFloat("_Bloom", Bloom);
+            _mat.SetFloat("_Bokeh", Mathf.Clamp01(BackgroundBokeh));
+            _mat.SetFloat("_FocusDist", Mathf.Max(0.4f, FocusDistance));
             _mat.SetColor("_Tint", Tint);
             Graphics.Blit(src, dst, _mat);
         }

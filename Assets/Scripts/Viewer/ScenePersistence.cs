@@ -23,10 +23,13 @@ namespace AgaViewer.Viewer
         public string shotWeaponPartId;
         public string meleeWeaponPartId;
         public string accessoryPartId;
+        public string[] accessoryPartIds;
 
         public int displayMode; // 0 = Home, 1 = Battle
         public bool useBlendShapeFaceInBattle = true;
         public bool showGearSkillProps;
+        public bool topGearOpen;
+        public bool bottomGearOpen;
 
         public Vector3 position;
         public Vector3 defaultPosition;
@@ -86,11 +89,26 @@ namespace AgaViewer.Viewer
         public float lightIntensity = 1.15f;
         public float sceneAmbient = 0.80f;
 
+        public int shadingStyleMode; // 0 = Original AGA, 1 = Gakuen Idolmaster (GakuMas)
+        public float gakuShadowStrength = 0.72f;
+        public float gakuRimStrength = 0.65f;
+        public float gakuSssWarmth = 0.65f;
+        public float gakuShadowSoftness = 0.28f;
+        public float gakuShadowOffset = 0.14f;
+        public int shadowResolution; // 0 = Off, 512, 1024, 2048, 4096, 8192
+        public bool shadowSelfEnabled;
+        public float shadowCastStrength = 0.55f;
+        public float shadowDistance = 12f;
+        public float shadowBias = 0.015f;
+        public float shadowNormalBias = 0.35f;
+
         public int fxPresetIdx;
         public float photoBrightness = 1f;
         public float photoContrast = 1f;
         public float photoSaturation = 1f;
         public float photoVignette;
+        public float photoBloom;
+        public float photoBokeh;
         public Color photoTint = Color.white;
 
         public bool physicsEnabled = true;

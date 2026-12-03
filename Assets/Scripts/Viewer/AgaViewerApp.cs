@@ -152,6 +152,8 @@ namespace AgaViewer.Viewer
             public float Contrast;
             public float Saturation;
             public float Vignette;
+            public float Bloom;
+            public float Bokeh;
             public Color Tint;
         }
 
@@ -185,15 +187,15 @@ namespace AgaViewer.Viewer
             new InGameLightPreset { Label = "シルエット",        AmbientColor = new Color(0.000f, 0.000f, 0.000f, 1f), RimScale = 1.6f, FillLight = 0.00f }
         };
 
-        // BattleSnapMode.PostFx-inspired Photo Mode color grading presets
+        // BattleSnapMode.PostFx-inspired Photo Mode color grading presets + balanced GakuMas grade
         private static readonly PhotoFxPreset[] FxPresets =
         {
-            new PhotoFxPreset { Label = "Default",     Brightness = 1.00f, Contrast = 1.00f, Saturation = 1.00f, Vignette = 0.00f, Tint = Color.white },
-            new PhotoFxPreset { Label = "Vivid Anime", Brightness = 1.04f, Contrast = 1.10f, Saturation = 1.20f, Vignette = 0.15f, Tint = Color.white },
-            new PhotoFxPreset { Label = "Warm Photo",  Brightness = 1.03f, Contrast = 1.05f, Saturation = 1.08f, Vignette = 0.25f, Tint = new Color(1.04f, 0.97f, 0.90f, 1f) },
-            new PhotoFxPreset { Label = "Cool Sci-Fi", Brightness = 1.00f, Contrast = 1.12f, Saturation = 0.95f, Vignette = 0.30f, Tint = new Color(0.92f, 0.97f, 1.06f, 1f) },
-            new PhotoFxPreset { Label = "Soft Pastel", Brightness = 1.08f, Contrast = 0.90f, Saturation = 0.90f, Vignette = 0.10f, Tint = new Color(1.02f, 1.00f, 1.02f, 1f) },
-            new PhotoFxPreset { Label = "Monochrome",  Brightness = 1.02f, Contrast = 1.15f, Saturation = 0.00f, Vignette = 0.35f, Tint = Color.white }
+            new PhotoFxPreset { Label = "Default",     Brightness = 1.00f, Contrast = 1.00f, Saturation = 1.00f, Vignette = 0.00f, Bloom = 0.00f, Bokeh = 0.00f, Tint = Color.white },
+            new PhotoFxPreset { Label = "学マス Idol",  Brightness = 1.00f, Contrast = 1.02f, Saturation = 1.04f, Vignette = 0.04f, Bloom = 0.00f, Bokeh = 0.18f, Tint = Color.white },
+            new PhotoFxPreset { Label = "Vivid Anime", Brightness = 1.02f, Contrast = 1.08f, Saturation = 1.16f, Vignette = 0.12f, Bloom = 0.08f, Bokeh = 0.00f, Tint = Color.white },
+            new PhotoFxPreset { Label = "Warm Photo",  Brightness = 1.01f, Contrast = 1.04f, Saturation = 1.06f, Vignette = 0.22f, Bloom = 0.08f, Bokeh = 0.00f, Tint = new Color(1.03f, 0.97f, 0.91f, 1f) },
+            new PhotoFxPreset { Label = "Cool Sci-Fi", Brightness = 0.99f, Contrast = 1.10f, Saturation = 0.95f, Vignette = 0.26f, Bloom = 0.10f, Bokeh = 0.00f, Tint = new Color(0.93f, 0.97f, 1.05f, 1f) },
+            new PhotoFxPreset { Label = "Soft Pastel", Brightness = 1.03f, Contrast = 0.93f, Saturation = 0.94f, Vignette = 0.08f, Bloom = 0.12f, Bokeh = 0.15f, Tint = new Color(1.01f, 1.00f, 1.01f, 1f) }
         };
 
         private AssetBundleManager _bundles;
@@ -264,6 +266,7 @@ namespace AgaViewer.Viewer
         private readonly HashSet<string> _expandedActressGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private bool _groupPartsByActress = true;
         private bool _onlyActiveActressParts;
+        private int _activeAccessorySlot;
         private int _totalCategoryParts;
         private int _visibleActressGroupCount;
         private bool _partsDirty = true;
@@ -305,7 +308,19 @@ namespace AgaViewer.Viewer
         private int _clipsVisFirst, _clipsVisLast = -1;
         private int _stagesVisFirst, _stagesVisLast = -1;
 
-        // Lighting & Photo state
+        // Lighting, Shading Style & Photo state
+        private int _shadingStyleMode; // 0 = Original AGA, 1 = Gakuen Idolmaster (学マス)
+        private float _gakuShadowStrength = 0.72f;
+        private float _gakuRimStrength = 0.65f;
+        private float _gakuSssWarmth = 0.65f;
+        private float _gakuShadowSoftness = 0.28f;
+        private float _gakuShadowOffset = 0.14f;
+        private int _shadowResolution; // 0 = Off, 512, 1024, 2048, 4096, 8192
+        private bool _shadowSelfEnabled;
+        private float _shadowCastStrength = 0.55f;
+        private float _shadowDistance = 12f;
+        private float _shadowBias = 0.015f;
+        private float _shadowNormalBias = 0.35f;
         private int _lightPresetIdx;
         private int _fxPresetIdx;
         private Color _agaAmbientColor = Color.white;
@@ -412,6 +427,30 @@ namespace AgaViewer.Viewer
                     _sceneSaveDirty = false;
                     SaveSceneNow();
                 }
+            }
+        }
+
+        private readonly Vector4[] _actressPosBuffer = new Vector4[6];
+
+        private void LateUpdate()
+        {
+            // Push active actress foot positions to 3D stage shader for GakuMas Capsule Contact AO grounding
+            int count = 0;
+            for (int i = 0; i < _slots.Count && count < 6; i++)
+            {
+                var s = _slots[i];
+                if (s == null || !s.Visible || s.Assembler?.CharacterRoot == null || !s.Assembler.CharacterRoot.activeInHierarchy)
+                    continue;
+                Vector3 wp = s.Assembler.CharacterRoot.transform.position;
+                _actressPosBuffer[count++] = new Vector4(wp.x, wp.y, wp.z, 1f);
+            }
+            Shader.SetGlobalFloat("_AgaActressCount", count);
+            Shader.SetGlobalVectorArray("_AgaActressPos", _actressPosBuffer);
+
+            // Sync GakuMas custom Background DOF focus distance with the live orbit camera distance
+            if (_photoFx != null && _orbitCam != null)
+            {
+                _photoFx.FocusDistance = _orbitCam.Distance;
             }
         }
 
@@ -663,6 +702,8 @@ namespace AgaViewer.Viewer
                         if (mat.HasProperty("_AmbientColor")) mat.SetColor("_AmbientColor", Color.white);
                         if (mat.HasProperty("_Glossiness")) mat.SetFloat("_Glossiness", 0.2f);
                         rend.sharedMaterial = mat;
+                        rend.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                        rend.receiveShadows = true;
                     }
                 }
             }
@@ -1120,6 +1161,26 @@ namespace AgaViewer.Viewer
 
             if (!_groupPartsByActress)
             {
+                if (_selectedCategory == PartCategory.Accessory)
+                {
+                    string curAct = ActiveSlot?.Assembler?.CurrentBody?.actressId ?? string.Empty;
+                    _filteredParts.Sort((a, b) =>
+                    {
+                        bool aCur = !string.IsNullOrEmpty(curAct) && string.Equals(a.actressId, curAct, StringComparison.OrdinalIgnoreCase);
+                        bool bCur = !string.IsNullOrEmpty(curAct) && string.Equals(b.actressId, curAct, StringComparison.OrdinalIgnoreCase);
+                        if (aCur != bCur) return aCur ? -1 : 1;
+                        bool aHas = !string.IsNullOrEmpty(a.actressId);
+                        bool bHas = !string.IsNullOrEmpty(b.actressId);
+                        if (aHas != bHas) return aHas ? -1 : 1;
+                        if (aHas)
+                        {
+                            int cmpA = string.Compare(a.actressId, b.actressId, StringComparison.OrdinalIgnoreCase);
+                            if (cmpA != 0) return cmpA;
+                        }
+                        return string.Compare(a.partId, b.partId, StringComparison.OrdinalIgnoreCase);
+                    });
+                }
+
                 for (int i = 0; i < _filteredParts.Count; i++)
                 {
                     var p = _filteredParts[i];
@@ -1150,9 +1211,18 @@ namespace AgaViewer.Viewer
                 bucket.items.Add(p);
             }
 
-            // Sort actress groups cleanly by actress ID (Shared / Generic always at bottom)
+            // Sort actress groups cleanly: Active Actress first (for Acc), then other Actress groups, Shared / Generic at bottom
+            string curActGroup = (_selectedCategory == PartCategory.Accessory && ActiveSlot?.Assembler?.CurrentBody != null)
+                ? GetPartGroupKey(ActiveSlot.Assembler.CurrentBody)
+                : null;
             orderedKeys.Sort((a, b) =>
             {
+                if (curActGroup != null)
+                {
+                    bool aCur = string.Equals(a, curActGroup, StringComparison.OrdinalIgnoreCase);
+                    bool bCur = string.Equals(b, curActGroup, StringComparison.OrdinalIgnoreCase);
+                    if (aCur != bCur) return aCur ? -1 : 1;
+                }
                 bool aShared = string.Equals(a, "_shared", StringComparison.OrdinalIgnoreCase);
                 bool bShared = string.Equals(b, "_shared", StringComparison.OrdinalIgnoreCase);
                 if (aShared != bShared) return aShared ? 1 : -1;
@@ -1716,11 +1786,26 @@ namespace AgaViewer.Viewer
                 lightIntensity = _lightIntensity,
                 sceneAmbient = _sceneAmbient,
 
+                shadingStyleMode = _shadingStyleMode,
+                gakuShadowStrength = _gakuShadowStrength,
+                gakuRimStrength = _gakuRimStrength,
+                gakuSssWarmth = _gakuSssWarmth,
+                gakuShadowSoftness = _gakuShadowSoftness,
+                gakuShadowOffset = _gakuShadowOffset,
+                shadowResolution = _shadowResolution,
+                shadowSelfEnabled = _shadowSelfEnabled,
+                shadowCastStrength = _shadowCastStrength,
+                shadowDistance = _shadowDistance,
+                shadowBias = _shadowBias,
+                shadowNormalBias = _shadowNormalBias,
+
                 fxPresetIdx = _fxPresetIdx,
                 photoBrightness = _photoFx != null ? _photoFx.Brightness : 1f,
                 photoContrast = _photoFx != null ? _photoFx.Contrast : 1f,
                 photoSaturation = _photoFx != null ? _photoFx.Saturation : 1f,
                 photoVignette = _photoFx != null ? _photoFx.Vignette : 0f,
+                photoBloom = _photoFx != null ? _photoFx.Bloom : 0f,
+                photoBokeh = _photoFx != null ? _photoFx.BackgroundBokeh : 0f,
                 photoTint = _photoFx != null ? _photoFx.Tint : Color.white,
 
                 physicsEnabled = PhysBone.Body.GlobalPhysicsEnabled,
@@ -1747,11 +1832,20 @@ namespace AgaViewer.Viewer
                     bottomGearPartId = asm.CurrentBottomGear?.partId ?? string.Empty,
                     shotWeaponPartId = asm.CurrentShotWeapon?.partId ?? string.Empty,
                     meleeWeaponPartId = asm.CurrentMeleeWeapon?.partId ?? string.Empty,
-                    accessoryPartId = asm.CurrentAccessory?.partId ?? string.Empty,
+                    accessoryPartId = asm.GetAccessorySlot(0)?.partId ?? string.Empty,
+                    accessoryPartIds = new[]
+                    {
+                        asm.GetAccessorySlot(0)?.partId ?? string.Empty,
+                        asm.GetAccessorySlot(1)?.partId ?? string.Empty,
+                        asm.GetAccessorySlot(2)?.partId ?? string.Empty,
+                        asm.GetAccessorySlot(3)?.partId ?? string.Empty
+                    },
 
                     displayMode = (int)asm.DisplayMode,
                     useBlendShapeFaceInBattle = asm.UseBlendShapeFaceInBattle,
                     showGearSkillProps = asm.ShowGearSkillProps,
+                    topGearOpen = asm.TopGearOpen,
+                    bottomGearOpen = asm.BottomGearOpen,
 
                     position = s.Position,
                     defaultPosition = s.DefaultPosition,
@@ -1815,6 +1909,21 @@ namespace AgaViewer.Viewer
             _sceneAmbient = state.sceneAmbient;
             ApplyLighting();
 
+            _shadingStyleMode = Mathf.Clamp(state.shadingStyleMode, 0, 1);
+            _gakuShadowStrength = state.gakuShadowStrength > 0.001f ? state.gakuShadowStrength : 0.72f;
+            _gakuRimStrength = state.gakuRimStrength > 0.001f ? state.gakuRimStrength : 0.65f;
+            _gakuSssWarmth = state.gakuSssWarmth > 0.001f ? state.gakuSssWarmth : 0.65f;
+            _gakuShadowSoftness = state.gakuShadowSoftness > 0.005f ? Mathf.Clamp(state.gakuShadowSoftness, 0.02f, 0.65f) : 0.28f;
+            _gakuShadowOffset = Mathf.Clamp(state.gakuShadowOffset, -0.25f, 0.45f);
+            if (Mathf.Approximately(_gakuShadowOffset, 0f) && state.gakuShadowSoftness <= 0.005f) _gakuShadowOffset = 0.14f;
+            _shadowResolution = Mathf.Clamp(state.shadowResolution, 0, 8192);
+            _shadowSelfEnabled = state.shadowSelfEnabled;
+            _shadowCastStrength = state.shadowCastStrength > 0.001f ? Mathf.Clamp01(state.shadowCastStrength) : 0.55f;
+            _shadowDistance = state.shadowDistance > 1f ? Mathf.Clamp(state.shadowDistance, 4f, 50f) : 12f;
+            _shadowBias = state.shadowBias > 0.0001f ? Mathf.Clamp(state.shadowBias, 0f, 0.1f) : 0.015f;
+            _shadowNormalBias = state.shadowNormalBias > 0.0001f ? Mathf.Clamp(state.shadowNormalBias, 0f, 1.5f) : 0.35f;
+            ApplyLighting();
+
             if (_photoFx != null)
             {
                 _fxPresetIdx = Mathf.Clamp(state.fxPresetIdx, 0, FxPresets.Length - 1);
@@ -1822,6 +1931,8 @@ namespace AgaViewer.Viewer
                 _photoFx.Contrast = state.photoContrast;
                 _photoFx.Saturation = state.photoSaturation;
                 _photoFx.Vignette = state.photoVignette;
+                _photoFx.Bloom = state.photoBloom;
+                _photoFx.BackgroundBokeh = Mathf.Clamp01(state.photoBokeh);
                 _photoFx.Tint = state.photoTint;
             }
 
@@ -1898,7 +2009,7 @@ namespace AgaViewer.Viewer
                 string[] attachIds =
                 {
                     ss.facePartId, ss.hairPartId, ss.topGearPartId, ss.bottomGearPartId,
-                    ss.shotWeaponPartId, ss.meleeWeaponPartId, ss.accessoryPartId
+                    ss.shotWeaponPartId, ss.meleeWeaponPartId
                 };
                 for (int p = 0; p < attachIds.Length; p++)
                 {
@@ -1906,7 +2017,25 @@ namespace AgaViewer.Viewer
                         yield return slot.Assembler.AttachPartAsync(part, msg => _statusText = msg);
                 }
 
+                // Restore multi-slot Accessories (Slots 1..4, falling back to legacy single accessoryPartId)
+                if (ss.accessoryPartIds != null && ss.accessoryPartIds.Length > 0)
+                {
+                    int accCount = Mathf.Min(ss.accessoryPartIds.Length, AvatarAssembler.MaxAccessorySlots);
+                    for (int a = 0; a < accCount; a++)
+                    {
+                        string aid = ss.accessoryPartIds[a];
+                        if (!string.IsNullOrEmpty(aid) && _catalog.PartById.TryGetValue(aid, out var accPart))
+                            yield return slot.Assembler.AttachAccessoryToSlotAsync(accPart, a, msg => _statusText = msg);
+                    }
+                }
+                else if (!string.IsNullOrEmpty(ss.accessoryPartId) && _catalog.PartById.TryGetValue(ss.accessoryPartId, out var legacyAcc))
+                {
+                    yield return slot.Assembler.AttachAccessoryToSlotAsync(legacyAcc, 0, msg => _statusText = msg);
+                }
+
                 slot.Assembler.SetDisplayMode((AvatarDisplayMode)Mathf.Clamp(ss.displayMode, 0, 1));
+                if (ss.topGearOpen) slot.Assembler.SetTopGearOpen(true, instant: true);
+                if (ss.bottomGearOpen) slot.Assembler.SetBottomGearOpen(true, instant: true);
                 slot.ApplyTransform();
                 slot.SyncLookAt();
 
@@ -1992,7 +2121,23 @@ namespace AgaViewer.Viewer
             var slot = ActiveSlot;
             if (_isBusy || slot == null) yield break;
             _isBusy = true;
-            yield return slot.Assembler.AttachPartAsync(part, msg => _statusText = msg);
+            if (part != null && part.category == PartCategory.Accessory)
+            {
+                var curInSlot = slot.Assembler.GetAccessorySlot(_activeAccessorySlot);
+                if (curInSlot != null && string.Equals(curInSlot.partId, part.partId, StringComparison.OrdinalIgnoreCase))
+                {
+                    slot.Assembler.RemoveAccessorySlot(_activeAccessorySlot);
+                    _statusText = $"Removed Acc #{_activeAccessorySlot + 1}";
+                }
+                else
+                {
+                    yield return slot.Assembler.AttachAccessoryToSlotAsync(part, _activeAccessorySlot, msg => _statusText = msg);
+                }
+            }
+            else
+            {
+                yield return slot.Assembler.AttachPartAsync(part, msg => _statusText = msg);
+            }
             _isBusy = false;
             MarkSceneDirty();
         }
@@ -2037,7 +2182,8 @@ namespace AgaViewer.Viewer
             if (_isBusy || slot == null || _catalog == null) yield break;
 
             string actressId = slot.Assembler?.CurrentBody?.actressId;
-            if (!_catalog.TryFindBattleDemoClip(isWin, actressId, _activeSlotIdx, out string bundleFile, out string clipPath))
+            string shotWeaponHint = slot.Assembler?.CurrentShotWeapon?.displayName;
+            if (!_catalog.TryFindBattleDemoClip(isWin, actressId, _activeSlotIdx, out string bundleFile, out string clipPath, shotWeaponHint))
             {
                 _statusText = isWin
                     ? "No Battle Win clip (anim_b27..b30 / u02) found in local cache."
@@ -2079,8 +2225,8 @@ namespace AgaViewer.Viewer
                 else if (_stageLoader.TryGetSpotPose(0, out Vector3 spotPos, out _, out StageSpawnSpot firstSpot))
                 {
                     // Stage-only custom folder: still frame the in-game stage camera / mirror room properly!
-                    if (firstSpot.CameraNode != null && firstSpot.CameraLookAt != null)
-                        _orbitCam.AlignToInGameCamera(firstSpot.CameraNode.position, firstSpot.CameraLookAt.position);
+                    if (_stageLoader.TryGetInGameCameraPose(0, spotPos, out Vector3 camPos, out Vector3 lookPos))
+                        _orbitCam.AlignToInGameCamera(camPos, lookPos);
                     else
                         _orbitCam.FocusGroup(spotPos + Vector3.up * 0.85f, 0.9f);
                 }
@@ -2092,7 +2238,11 @@ namespace AgaViewer.Viewer
                     AssignInitialPlacementForNewSlot(_slots[i], i);
                     _slots[i].ApplyTransform();
                 }
-                FocusCameraOnGroup();
+                Vector3 fbPos = ActiveSlot != null ? ActiveSlot.Position : Vector3.zero;
+                if (_stageLoader.TryGetInGameCameraPose(-1, fbPos, out Vector3 camPos, out Vector3 lookPos))
+                    _orbitCam.AlignToInGameCamera(camPos, lookPos);
+                else
+                    FocusCameraOnGroup();
             }
 
             _isBusy = false;
@@ -2119,8 +2269,8 @@ namespace AgaViewer.Viewer
 
             if (alignCamera)
             {
-                if (spot.CameraNode != null && spot.CameraLookAt != null)
-                    _orbitCam.AlignToInGameCamera(spot.CameraNode.position, spot.CameraLookAt.position);
+                if (_stageLoader.TryGetInGameCameraPose(spotIndex, pos, out Vector3 camPos, out Vector3 lookPos))
+                    _orbitCam.AlignToInGameCamera(camPos, lookPos);
                 else
                     _orbitCam.FocusFullBody();
             }
@@ -2136,8 +2286,63 @@ namespace AgaViewer.Viewer
             ApplyLighting();
         }
 
+        private void ApplyShadingStylePreset(int mode)
+        {
+            _shadingStyleMode = Mathf.Clamp(mode, 0, 1);
+            if (_shadingStyleMode == 1)
+            {
+                // Authentic Gakuen Idolmaster (学マス / GakumasSample) energy-conserving preset:
+                // MatCap-space studio light (0.34, 0.57, 0.74), smooth anti-aliased cel ramp,
+                // cool cloth / warm peach skin shade colors, tight ViewSpace rim (pow 8.5), and zero blowout!
+                _gakuShadowStrength = 0.72f;
+                _gakuRimStrength = 0.65f;
+                _gakuSssWarmth = 0.65f;
+                _gakuShadowSoftness = 0.28f;
+                _gakuShadowOffset = 0.14f;
+                if (_shadowResolution == 0) _shadowResolution = 2048;
+                _lightYaw = 152f;
+                _lightPitch = 34f;
+                _agaAmbientColor = Color.white;
+                _agaFillLight = 0.0f;
+                _agaRimScale = 1.0f;
+                _toonBrightness = 0.98f;
+                _outlineScale = 0.90f;
+                ApplyPhotoFxPreset(1); // Neutral balanced exposure (Brightness=1.0, Bloom=0.0)
+                _statusText = "Shading Style: 学マス Gakuen Idolmaster";
+            }
+            else
+            {
+                _shadowResolution = 0;
+                _shadowSelfEnabled = false;
+                _lightYaw = 155f;
+                _lightPitch = 38f;
+                _agaAmbientColor = LightPresets[_lightPresetIdx].AmbientColor;
+                _agaFillLight = LightPresets[_lightPresetIdx].FillLight;
+                _agaRimScale = LightPresets[_lightPresetIdx].RimScale;
+                _toonBrightness = 1.0f;
+                _outlineScale = 1.0f;
+                if (_fxPresetIdx == 1)
+                    ApplyPhotoFxPreset(0);
+                _statusText = "Shading Style: Original Alice Gear Aegis";
+            }
+            ApplyLighting();
+            MarkSceneDirty();
+        }
+
         private void ResetAllLighting()
         {
+            _shadingStyleMode = 0;
+            _gakuShadowStrength = 0.72f;
+            _gakuRimStrength = 0.65f;
+            _gakuSssWarmth = 0.65f;
+            _gakuShadowSoftness = 0.28f;
+            _gakuShadowOffset = 0.14f;
+            _shadowResolution = 0;
+            _shadowSelfEnabled = false;
+            _shadowCastStrength = 0.55f;
+            _shadowDistance = 12f;
+            _shadowBias = 0.015f;
+            _shadowNormalBias = 0.35f;
             _lightPresetIdx = 0;
             _agaAmbientColor = LightPresets[0].AmbientColor;
             _agaFillLight = 0f;
@@ -2154,11 +2359,48 @@ namespace AgaViewer.Viewer
 
         private void ApplyLighting()
         {
+            Vector3 lightDirToLight = new Vector3(0.35f, 0.55f, 0.75f).normalized;
+            int clampedShadowRes = _shadowResolution > 0
+                ? Mathf.Clamp(_shadowResolution, 512, Mathf.Min(8192, SystemInfo.maxTextureSize))
+                : 0;
+
+            if (clampedShadowRes > 0)
+            {
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowCascades = 4;
+                QualitySettings.shadowProjection = ShadowProjection.StableFit;
+                QualitySettings.shadowDistance = Mathf.Clamp(_shadowDistance, 4f, 50f);
+                if (clampedShadowRes <= 512) QualitySettings.shadowResolution = ShadowResolution.Low;
+                else if (clampedShadowRes <= 1024) QualitySettings.shadowResolution = ShadowResolution.Medium;
+                else if (clampedShadowRes <= 2048) QualitySettings.shadowResolution = ShadowResolution.High;
+                else QualitySettings.shadowResolution = ShadowResolution.VeryHigh;
+            }
+            else
+            {
+                QualitySettings.shadows = ShadowQuality.Disable;
+            }
+
             if (_mainLight != null)
             {
                 _mainLight.transform.rotation = Quaternion.Euler(_lightPitch, _lightYaw, 0f);
                 _mainLight.intensity = _lightIntensity;
                 _mainLight.color = Color.white;
+                if (clampedShadowRes > 0)
+                {
+                    _mainLight.shadows = LightShadows.Soft;
+                    _mainLight.shadowResolution = UnityEngine.Rendering.LightShadowResolution.FromQualitySettings;
+                    _mainLight.shadowCustomResolution = clampedShadowRes;
+                    _mainLight.shadowStrength = 1f;
+                    _mainLight.shadowBias = Mathf.Clamp(_shadowBias, 0f, 0.1f);
+                    _mainLight.shadowNormalBias = Mathf.Clamp(_shadowNormalBias, 0f, 1.5f);
+                    _mainLight.shadowNearPlane = 0.15f;
+                }
+                else
+                {
+                    _mainLight.shadows = LightShadows.None;
+                    _mainLight.shadowCustomResolution = 0;
+                }
+                lightDirToLight = (-_mainLight.transform.forward).normalized;
             }
 
             RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
@@ -2172,6 +2414,16 @@ namespace AgaViewer.Viewer
             Shader.SetGlobalFloat("_AgaGlobalOutlineScale", _outlineScale);
             Shader.SetGlobalFloat("_AgaGlobalCheekBoost", _cheekBlush);
             Shader.SetGlobalFloat("_AgaForceOpaque", _forceOpaqueGear ? 1f : 0f);
+
+            Shader.SetGlobalFloat("_AgaStyleMode", _shadingStyleMode);
+            Shader.SetGlobalVector("_AgaLightDir", new Vector4(lightDirToLight.x, lightDirToLight.y, lightDirToLight.z, 0f));
+            Shader.SetGlobalFloat("_AgaGakuShadowStrength", _gakuShadowStrength);
+            Shader.SetGlobalFloat("_AgaGakuRimStrength", _gakuRimStrength);
+            Shader.SetGlobalFloat("_AgaGakuSssWarmth", _gakuSssWarmth);
+            Shader.SetGlobalFloat("_AgaGakuShadowSoftness", Mathf.Clamp(_gakuShadowSoftness, 0.02f, 0.65f));
+            Shader.SetGlobalFloat("_AgaGakuShadowOffset", Mathf.Clamp(_gakuShadowOffset, -0.25f, 0.45f));
+            Shader.SetGlobalFloat("_AgaCastShadowStrength", clampedShadowRes > 0 ? Mathf.Clamp01(_shadowCastStrength) : 0f);
+            Shader.SetGlobalFloat("_AgaSelfShadowEnabled", _shadowSelfEnabled ? 1f : 0f);
         }
 
         private void ApplyPhotoFxPreset(int idx)
@@ -2183,7 +2435,61 @@ namespace AgaViewer.Viewer
             _photoFx.Contrast = p.Contrast;
             _photoFx.Saturation = p.Saturation;
             _photoFx.Vignette = p.Vignette;
+            _photoFx.Bloom = p.Bloom;
+            _photoFx.BackgroundBokeh = p.Bokeh;
             _photoFx.Tint = p.Tint;
+        }
+
+        private void SwitchGraphicsApiAndRelaunch(string forceFlag, string apiLabel)
+        {
+#if UNITY_EDITOR
+            _statusText = $"GPU API switch ({apiLabel}) is available in the standalone Windows build.";
+            return;
+#else
+            try
+            {
+                if (_autoSaveScene)
+                    SaveSceneNow();
+
+                string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+                if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
+                {
+                    _statusText = $"Could not locate executable to relaunch with {apiLabel}.";
+                    return;
+                }
+
+                // Preserve --asset-dir if explicitly provided on command line; strip any previous -force-* graphics flag
+                var passArgs = new List<string> { forceFlag };
+                string[] rawArgs = Environment.GetCommandLineArgs();
+                for (int i = 1; i < rawArgs.Length; i++)
+                {
+                    string a = rawArgs[i];
+                    if (a.StartsWith("-force-", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (string.Equals(a, "--asset-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < rawArgs.Length)
+                    {
+                        passArgs.Add("--asset-dir");
+                        passArgs.Add("\"" + rawArgs[i + 1].Trim('"') + "\"");
+                        i++;
+                    }
+                }
+
+                AgaDebugLog.Info("Render", $"Relaunching '{exePath}' with {forceFlag} ({apiLabel})...");
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = string.Join(" ", passArgs),
+                    UseShellExecute = true
+                };
+                System.Diagnostics.Process.Start(psi);
+                Application.Quit();
+            }
+            catch (Exception ex)
+            {
+                _statusText = $"Failed switching GPU API to {apiLabel}: {ex.Message}";
+                AgaDebugLog.Error("Render", _statusText);
+            }
+#endif
         }
 
         private bool IsPointerOverDrawerOrBar(Vector2 guiPos)
@@ -2911,6 +3217,49 @@ namespace AgaViewer.Viewer
             }
             GUILayout.EndHorizontal();
 
+            // Top / Bottom Gear Open & Close Switch (drives native ctrl_arm1_* k01..k04 & ctrl_leg1_* l01..l04 controllers)
+            if (_assembler.CurrentTopGear != null || _assembler.CurrentBottomGear != null)
+            {
+                GUILayout.BeginHorizontal();
+                if (_assembler.CurrentTopGear != null)
+                {
+                    GUILayout.Label("Top Gear:", _smallLabelStyle, GUILayout.Width(60));
+                    bool topOpen = _assembler.TopGearOpen;
+                    bool hasTopAnim = _assembler.HasTopGearToggle;
+                    if (GUILayout.Button("Close", !topOpen ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
+                    {
+                        _assembler.SetTopGearOpen(false);
+                        _statusText = hasTopAnim ? "Top Gear: Closed" : "Top Gear has no open/close animation";
+                        MarkSceneDirty();
+                    }
+                    if (GUILayout.Button(hasTopAnim ? "Open" : "Open (N/A)", topOpen ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
+                    {
+                        _assembler.SetTopGearOpen(true);
+                        _statusText = hasTopAnim ? "Top Gear: Opened / Deployed" : "Top Gear has no open/close animation";
+                        MarkSceneDirty();
+                    }
+                }
+                if (_assembler.CurrentBottomGear != null)
+                {
+                    GUILayout.Label("Btm Gear:", _smallLabelStyle, GUILayout.Width(60));
+                    bool btmOpen = _assembler.BottomGearOpen;
+                    bool hasBtmAnim = _assembler.HasBottomGearToggle;
+                    if (GUILayout.Button("Close", !btmOpen ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
+                    {
+                        _assembler.SetBottomGearOpen(false);
+                        _statusText = hasBtmAnim ? "Bottom Gear: Closed" : "Bottom Gear has no open/close animation";
+                        MarkSceneDirty();
+                    }
+                    if (GUILayout.Button(hasBtmAnim ? "Open" : "Open (N/A)", btmOpen ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
+                    {
+                        _assembler.SetBottomGearOpen(true);
+                        _statusText = hasBtmAnim ? "Bottom Gear: Opened / Deployed" : "Bottom Gear has no open/close animation";
+                        MarkSceneDirty();
+                    }
+                }
+                GUILayout.EndHorizontal();
+            }
+
             for (int row = 0; row < 2; row++)
             {
                 GUILayout.BeginHorizontal();
@@ -2946,8 +3295,54 @@ namespace AgaViewer.Viewer
                 _partsDirty = true;
             }
             if (_selectedCategory != PartCategory.Body && GUILayout.Button("Clear", _resetBtnStyle, GUILayout.Width(44)))
-                _assembler.RemoveCategory(_selectedCategory);
+            {
+                if (_selectedCategory == PartCategory.Accessory)
+                    _assembler.RemoveAccessorySlot(_activeAccessorySlot);
+                else
+                    _assembler.RemoveCategory(_selectedCategory);
+                MarkSceneDirty();
+            }
             GUILayout.EndHorizontal();
+
+            // Multi-Slot Accessory Selector (4 slots matching original Alice Gear Aegis Dressing Room)
+            if (_selectedCategory == PartCategory.Accessory)
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Acc Slot:", _smallLabelStyle, GUILayout.Width(58));
+                for (int s = 0; s < AvatarAssembler.MaxAccessorySlots; s++)
+                {
+                    bool hasItem = _assembler.GetAccessorySlot(s) != null;
+                    string sLabel = hasItem ? $"#{s + 1}●" : $"#{s + 1}";
+                    if (GUILayout.Button(sLabel, _activeAccessorySlot == s ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
+                        _activeAccessorySlot = s;
+                }
+                if (_assembler.EquippedAccessoryCount > 0 && GUILayout.Button("Clear All", _resetBtnStyle, GUILayout.Width(62), GUILayout.Height(21)))
+                {
+                    _assembler.ClearAllAccessories();
+                    _statusText = "Cleared all accessory slots.";
+                    MarkSceneDirty();
+                }
+                GUILayout.EndHorizontal();
+
+                if (_assembler.EquippedAccessoryCount > 0)
+                {
+                    for (int s = 0; s < AvatarAssembler.MaxAccessorySlots; s++)
+                    {
+                        var eq = _assembler.GetAccessorySlot(s);
+                        if (eq == null) continue;
+                        GUILayout.BeginHorizontal();
+                        bool isCur = _activeAccessorySlot == s;
+                        if (GUILayout.Button($"#{s + 1}: {eq.displayName}", isCur ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20), GUILayout.ExpandWidth(true)))
+                            _activeAccessorySlot = s;
+                        if (GUILayout.Button("×", _resetBtnStyle, GUILayout.Width(22), GUILayout.Height(20)))
+                        {
+                            _assembler.RemoveAccessorySlot(s);
+                            MarkSceneDirty();
+                        }
+                        GUILayout.EndHorizontal();
+                    }
+                }
+            }
 
             if (_partsDirty && Event.current.type == EventType.Layout)
                 RebuildFilteredParts();
@@ -3032,10 +3427,16 @@ namespace AgaViewer.Viewer
                     else
                     {
                         var p = row.Part;
-                        bool isSelected = string.Equals(activeId, p.partId, StringComparison.OrdinalIgnoreCase);
+                        int accSlotIdx = _selectedCategory == PartCategory.Accessory
+                            ? _assembler.FindAccessorySlotIndex(p.partId)
+                            : -1;
+                        bool isSelected = _selectedCategory == PartCategory.Accessory
+                            ? accSlotIdx >= 0
+                            : string.Equals(activeId, p.partId, StringComparison.OrdinalIgnoreCase);
+                        string rowText = accSlotIdx >= 0 ? $"[#{accSlotIdx + 1}] {row.Label}" : row.Label;
                         var st = isSelected ? _btnActiveStyle : _btnStyle;
                         st.alignment = TextAnchor.MiddleLeft;
-                        if (GUILayout.Button(row.Label, st, GUILayout.Height(rowHeight)))
+                        if (GUILayout.Button(rowText, st, GUILayout.Height(rowHeight)))
                         {
                             if (_selectedCategory == PartCategory.Body)
                                 StartCoroutine(LoadBodyTask(p));
@@ -3503,16 +3904,32 @@ namespace AgaViewer.Viewer
             DrawStageCategoryAndFilterControls();
             DrawStageVirtualList(ref _stageListScroll, ref _stagesVisFirst, ref _stagesVisLast, 210f, useFixedHeight: true);
 
-            // In-Game Stage Spawn Spots
-            if (_stageLoader != null && _stageLoader.SpawnSpots.Count > 0 && slot != null)
+            // In-Game Stage Spawn Spots & In-Game Camera
+            if (_stageLoader != null && _stageLoader.HasStage && (_stageLoader.SpawnSpots.Count > 0 || _stageLoader.HasInGameCamera) && slot != null)
             {
                 GUILayout.Space(4);
                 GUILayout.BeginHorizontal();
-                GUILayout.Label($"Move {slot.ShortLabel} to Spot:", _smallLabelStyle);
-                if (GUILayout.Button("In-Game Cam", _resetBtnStyle, GUILayout.Width(84)))
+                GUILayout.Label(_stageLoader.SpawnSpots.Count > 0
+                    ? $"Move {slot.ShortLabel} to Spot:"
+                    : "Stage Camera:", _smallLabelStyle);
+                if (GUILayout.Button("In-Game Cam", _resetBtnStyle, GUILayout.Width(86)))
                 {
-                    int idx = Mathf.Max(0, slot.AssignedSpotIndex);
-                    SnapSlotToStageSpot(slot, idx, alignCamera: true);
+                    if (_stageLoader.SpawnSpots.Count > 0)
+                    {
+                        int idx = Mathf.Clamp(slot.AssignedSpotIndex, 0, _stageLoader.SpawnSpots.Count - 1);
+                        if (_stageLoader.TryGetInGameCameraPose(idx, slot.Position, out Vector3 camPos, out Vector3 lookPos))
+                            _orbitCam.AlignToInGameCamera(camPos, lookPos);
+                        else
+                            SnapSlotToStageSpot(slot, idx, alignCamera: true);
+                    }
+                    else if (_stageLoader.TryGetInGameCameraPose(-1, slot.Position, out Vector3 camPos, out Vector3 lookPos))
+                    {
+                        _orbitCam.AlignToInGameCamera(camPos, lookPos);
+                    }
+                    else
+                    {
+                        _orbitCam.FocusFullBody();
+                    }
                 }
                 GUILayout.EndHorizontal();
 
@@ -3597,8 +4014,63 @@ namespace AgaViewer.Viewer
                 }
             }
 
-            // 3. Official In-Game Lighting
+            // 3. Shading Style Preset (Original AGA vs Gakuen Idolmaster) & Official In-Game Lighting
             GUILayout.Space(8);
+            GUILayout.Label("Shading Style Preset", _headerStyle);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Original AGA", _shadingStyleMode == 0 ? _btnActiveStyle : _btnStyle, GUILayout.Height(24)))
+                ApplyShadingStylePreset(0);
+            if (GUILayout.Button("学マス Gakuen Idolmaster", _shadingStyleMode == 1 ? _btnActiveStyle : _btnStyle, GUILayout.Height(24)))
+                ApplyShadingStylePreset(1);
+            GUILayout.EndHorizontal();
+
+            if (_shadingStyleMode == 1)
+            {
+                bool gakuChanged = false;
+                gakuChanged |= DrawSliderWithReset("Cel Shadow", ref _gakuShadowStrength, 0f, 1f, 0.72f);
+                gakuChanged |= DrawSliderWithReset("Shadow Softness", ref _gakuShadowSoftness, 0.02f, 0.65f, 0.28f);
+                gakuChanged |= DrawSliderWithReset("Shadow Offset", ref _gakuShadowOffset, -0.25f, 0.45f, 0.14f);
+                gakuChanged |= DrawSliderWithReset("SSS Warmth", ref _gakuSssWarmth, 0f, 1.5f, 0.65f);
+                gakuChanged |= DrawSliderWithReset("Idol Rim", ref _gakuRimStrength, 0f, 1.5f, 0.65f);
+                if (gakuChanged) ApplyLighting();
+            }
+
+            // 3b. Real-Time Shadow Map Resolution & Fine-Tuning
+            GUILayout.Space(6);
+            GUILayout.Label($"Shadow Quality ({(_shadowResolution > 0 ? _shadowResolution + "px" : "Off")})", _headerStyle);
+            bool shadowChanged = false;
+            GUILayout.BeginHorizontal();
+            int[] shResOpts = { 0, 512, 1024, 2048, 4096, 8192 };
+            string[] shResLabels = { "Off", "512", "1K", "2K", "4K", "8K" };
+            for (int i = 0; i < shResOpts.Length; i++)
+            {
+                bool active = _shadowResolution == shResOpts[i];
+                if (GUILayout.Button(shResLabels[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                {
+                    _shadowResolution = shResOpts[i];
+                    shadowChanged = true;
+                    AgaDebugLog.Info("Shadow", $"Shadow map resolution set to {(_shadowResolution > 0 ? _shadowResolution + "px" : "Off")}.");
+                }
+            }
+            GUILayout.EndHorizontal();
+
+            if (_shadowResolution > 0)
+            {
+                bool prevSelf = _shadowSelfEnabled;
+                _shadowSelfEnabled = GUILayout.Toggle(_shadowSelfEnabled, " Character Self-Shadowing (uses shadow map)");
+                if (_shadowSelfEnabled != prevSelf) shadowChanged = true;
+                shadowChanged |= DrawSliderWithReset("Cast Strength", ref _shadowCastStrength, 0f, 1f, 0.55f);
+                shadowChanged |= DrawSliderWithReset("Shadow Dist", ref _shadowDistance, 4f, 40f, 12f);
+                shadowChanged |= DrawSliderWithReset("Depth Bias", ref _shadowBias, 0f, 0.10f, 0.015f);
+                shadowChanged |= DrawSliderWithReset("Normal Bias", ref _shadowNormalBias, 0f, 1.50f, 0.35f);
+            }
+            if (shadowChanged)
+            {
+                ApplyLighting();
+                MarkSceneDirty();
+            }
+
+            GUILayout.Space(6);
             GUILayout.BeginHorizontal();
             GUILayout.Label("In-Game Lighting (AvatarAmbientColor)", _headerStyle);
             if (GUILayout.Button("Reset All", _resetBtnStyle, GUILayout.Width(68))) ResetAllLighting();
@@ -3726,6 +4198,15 @@ namespace AgaViewer.Viewer
                     _supersampler.DlaaSharpness = 0.35f;
                     PlanarMirrorRenderer.GlobalMirrorScale = 1.0f;
                     PlanarMirrorRenderer.GlobalMirrorGlassSheen = true;
+                    _shadowResolution = _shadingStyleMode == 1 ? 2048 : 0;
+                    _shadowSelfEnabled = false;
+                    _shadowCastStrength = 0.55f;
+                    _shadowDistance = 12f;
+                    _shadowBias = 0.015f;
+                    _shadowNormalBias = 0.35f;
+                    _gakuShadowSoftness = 0.28f;
+                    _gakuShadowOffset = 0.14f;
+                    ApplyLighting();
                 }
                 GUILayout.EndHorizontal();
 
@@ -3756,16 +4237,34 @@ namespace AgaViewer.Viewer
                 }
                 GUILayout.EndHorizontal();
 
-                // DLAA (Native Temporal AA + RCAS Sharpening)
+                // DLAA: Off | NVIDIA Native (RTX NGX Tensor) | Shader TAA + RCAS
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("DLAA:", _smallLabelStyle, GUILayout.Width(48));
-                bool dlaaOn = _supersampler.DlaaEnabled;
-                if (GUILayout.Button(dlaaOn ? "DLAA: ON (Temporal AA + Sharpen)" : "DLAA: OFF", dlaaOn ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                DlaaMode curDlaa = _supersampler.CurrentDlaaMode;
+                if (GUILayout.Button("Off", curDlaa == DlaaMode.Off ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                 {
-                    _supersampler.DlaaEnabled = !dlaaOn;
-                    AgaDebugLog.Info("Render", $"DLAA Temporal AA {(_supersampler.DlaaEnabled ? "ENABLED" : "DISABLED")}.");
+                    _supersampler.SetDlaaMode(DlaaMode.Off);
+                    AgaDebugLog.Info("Render", "DLAA disabled.");
+                }
+                string nvLabel = _supersampler.IsNvidiaDlaaRunning
+                    ? "NVIDIA RTX ✓"
+                    : (_supersampler.IsNvidiaDlaaSupported ? "NVIDIA Native" : "NVIDIA (N/A)");
+                if (GUILayout.Button(nvLabel, curDlaa == DlaaMode.NvidiaNative ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                {
+                    _supersampler.SetDlaaMode(DlaaMode.NvidiaNative);
+                    AgaDebugLog.Info("Render", $"DLAA set to NVIDIA Native ({_supersampler.NvidiaDlaaStatus}).");
+                }
+                if (GUILayout.Button("Shader TAA", curDlaa == DlaaMode.ShaderTaa ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                {
+                    _supersampler.SetDlaaMode(DlaaMode.ShaderTaa);
+                    AgaDebugLog.Info("Render", "DLAA set to Shader Temporal AA + RCAS.");
                 }
                 GUILayout.EndHorizontal();
+
+                if (curDlaa == DlaaMode.NvidiaNative)
+                {
+                    GUILayout.Label($"  NGX Status: {_supersampler.NvidiaDlaaStatus}", _smallLabelStyle);
+                }
 
                 if (_supersampler.DlaaEnabled)
                 {
@@ -3788,6 +4287,43 @@ namespace AgaViewer.Viewer
                 PlanarMirrorRenderer.GlobalMirrorGlassSheen = GUILayout.Toggle(PlanarMirrorRenderer.GlobalMirrorGlassSheen, " Sheen", GUILayout.Width(64));
                 GUILayout.EndHorizontal();
 
+                // Real-Time Shadow Map Resolution & Smoothness Quick Controls
+                bool photoShadowChg = false;
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Shadow:", _smallLabelStyle, GUILayout.Width(48));
+                int[] pShOpts = { 0, 512, 1024, 2048, 4096, 8192 };
+                string[] pShLbls = { "Off", "512", "1K", "2K", "4K", "8K" };
+                for (int i = 0; i < pShOpts.Length; i++)
+                {
+                    bool active = _shadowResolution == pShOpts[i];
+                    if (GUILayout.Button(pShLbls[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                    {
+                        _shadowResolution = pShOpts[i];
+                        photoShadowChg = true;
+                        AgaDebugLog.Info("Shadow", $"Shadow map resolution set to {(_shadowResolution > 0 ? _shadowResolution + "px" : "Off")}.");
+                    }
+                }
+                bool prevSelfP = _shadowSelfEnabled;
+                _shadowSelfEnabled = GUILayout.Toggle(_shadowSelfEnabled, " Self", GUILayout.Width(50));
+                if (_shadowSelfEnabled != prevSelfP) photoShadowChg = true;
+                GUILayout.EndHorizontal();
+
+                if (_shadingStyleMode == 1)
+                {
+                    photoShadowChg |= DrawSliderWithReset("Shadow Soft", ref _gakuShadowSoftness, 0.02f, 0.65f, 0.28f);
+                    photoShadowChg |= DrawSliderWithReset("Shadow Offset", ref _gakuShadowOffset, -0.25f, 0.45f, 0.14f);
+                }
+                if (_shadowResolution > 0)
+                {
+                    photoShadowChg |= DrawSliderWithReset("Shadow Dist", ref _shadowDistance, 4f, 40f, 12f);
+                    photoShadowChg |= DrawSliderWithReset("Normal Bias", ref _shadowNormalBias, 0f, 1.50f, 0.35f);
+                }
+                if (photoShadowChg)
+                {
+                    ApplyLighting();
+                    MarkSceneDirty();
+                }
+
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Display:", _smallLabelStyle, GUILayout.Width(54));
                 bool isWin = Screen.fullScreenMode == FullScreenMode.Windowed;
@@ -3799,6 +4335,21 @@ namespace AgaViewer.Viewer
                     SetDisplayMode(FullScreenMode.FullScreenWindow);
                 if (GUILayout.Button("Exclusive", isExclusive ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                     SetDisplayMode(FullScreenMode.ExclusiveFullScreen);
+                GUILayout.EndHorizontal();
+
+                // Graphics Backend Switcher (Vulkan default / Direct3D 12 / Direct3D 11)
+                var currApi = SystemInfo.graphicsDeviceType;
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("GPU API:", _smallLabelStyle, GUILayout.Width(54));
+                bool isVk = currApi == UnityEngine.Rendering.GraphicsDeviceType.Vulkan;
+                bool isDx12 = currApi == UnityEngine.Rendering.GraphicsDeviceType.Direct3D12;
+                bool isDx11 = currApi == UnityEngine.Rendering.GraphicsDeviceType.Direct3D11;
+                if (GUILayout.Button(isVk ? "Vulkan ✓" : "Vulkan", isVk ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)) && !isVk)
+                    SwitchGraphicsApiAndRelaunch("-force-vulkan", "Vulkan");
+                if (GUILayout.Button(isDx12 ? "DX12 ✓" : "DX12", isDx12 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)) && !isDx12)
+                    SwitchGraphicsApiAndRelaunch("-force-d3d12", "Direct3D 12");
+                if (GUILayout.Button(isDx11 ? "DX11 ✓" : "DX11", isDx11 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)) && !isDx11)
+                    SwitchGraphicsApiAndRelaunch("-force-d3d11", "Direct3D 11");
                 GUILayout.EndHorizontal();
 
 #if !UNITY_EDITOR
@@ -3857,10 +4408,19 @@ namespace AgaViewer.Viewer
                 foreach (var s in _slots) s.AnimPlayer?.SetPlaying(true);
             GUILayout.EndHorizontal();
 
-            // 4. Post-FX Color Grading (BattleSnapMode.PostFx)
+            // 4. Shading Style & Post-FX Color Grading (BattleSnapMode.PostFx + Gakuen Idolmaster)
             if (_photoFx != null)
             {
                 GUILayout.Space(8);
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Shading Style:", _smallLabelStyle, GUILayout.Width(96));
+                if (GUILayout.Button("Original AGA", _shadingStyleMode == 0 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                    ApplyShadingStylePreset(0);
+                if (GUILayout.Button("学マス GakuMas", _shadingStyleMode == 1 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                    ApplyShadingStylePreset(1);
+                GUILayout.EndHorizontal();
+
+                GUILayout.Space(4);
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Photo Post-FX Filters", _headerStyle);
                 if (GUILayout.Button("Reset FX", _resetBtnStyle, GUILayout.Width(68)))
@@ -3884,6 +4444,8 @@ namespace AgaViewer.Viewer
                 DrawSliderWithReset("FX Brightness", ref _photoFx.Brightness, 0.5f, 1.5f, defFx.Brightness);
                 DrawSliderWithReset("FX Contrast", ref _photoFx.Contrast, 0.5f, 1.6f, defFx.Contrast);
                 DrawSliderWithReset("FX Saturation", ref _photoFx.Saturation, 0f, 1.8f, defFx.Saturation);
+                DrawSliderWithReset("Bloom Glow", ref _photoFx.Bloom, 0f, 1.0f, defFx.Bloom);
+                DrawSliderWithReset("BG Bokeh (DOF)", ref _photoFx.BackgroundBokeh, 0f, 1.0f, defFx.Bokeh);
                 DrawSliderWithReset("Vignette", ref _photoFx.Vignette, 0f, 1.5f, defFx.Vignette);
                 float tr = _photoFx.Tint.r, tg = _photoFx.Tint.g, tb = _photoFx.Tint.b;
                 bool tintChg = false;
@@ -4078,7 +4640,7 @@ namespace AgaViewer.Viewer
                 case PartCategory.BottomGear: return _assembler.CurrentBottomGear?.partId;
                 case PartCategory.ShotWeapon: return _assembler.CurrentShotWeapon?.partId;
                 case PartCategory.MeleeWeapon: return _assembler.CurrentMeleeWeapon?.partId;
-                case PartCategory.Accessory: return _assembler.CurrentAccessory?.partId;
+                case PartCategory.Accessory: return _assembler.GetAccessorySlot(_activeAccessorySlot)?.partId;
                 default: return null;
             }
         }
