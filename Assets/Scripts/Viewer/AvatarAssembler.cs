@@ -1347,13 +1347,18 @@ namespace AgaViewer.Viewer
                     if (mat.HasProperty("_AmbientColor") && mat.GetColor("_AmbientColor").maxColorComponent < 0.01f)
                         mat.SetColor("_AmbientColor", Color.white);
 
-                    // Tag anime face meshes so Gakuen Idolmaster shading uses smooth bump-free head ellipsoid normals
+                    // Tag anime face & hair meshes so Gakuen Idolmaster shading uses smooth face normals & anisotropic hair sheen
+                    string rName = rend.gameObject.name.ToLowerInvariant();
+                    string mName = mat.name.ToLowerInvariant();
                     if (mat.HasProperty("_IsFaceMesh"))
                     {
-                        string rName = rend.gameObject.name.ToLowerInvariant();
-                        string mName = mat.name.ToLowerInvariant();
                         bool isFace = (rName.Contains("face") || mName.StartsWith("fce")) && !mName.Contains("eyebrow");
                         mat.SetFloat("_IsFaceMesh", isFace ? 1f : 0f);
+                    }
+                    if (mat.HasProperty("_IsHairMesh"))
+                    {
+                        bool isHair = rName.Contains("hair") || mName.Contains("hair") || mName.StartsWith("hir");
+                        mat.SetFloat("_IsHairMesh", isHair ? 1f : 0f);
                     }
                 }
             }

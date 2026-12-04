@@ -75,15 +75,46 @@ namespace AgaViewer.Viewer
                 return;
             }
 
+            float bokeh = Mathf.Clamp01(BackgroundBokeh);
             _mat.SetFloat("_Brightness", Brightness);
             _mat.SetFloat("_Contrast", Contrast);
             _mat.SetFloat("_Saturation", Saturation);
             _mat.SetFloat("_Vignette", Vignette);
             _mat.SetFloat("_Bloom", Bloom);
-            _mat.SetFloat("_Bokeh", Mathf.Clamp01(BackgroundBokeh));
+            _mat.SetFloat("_Bokeh", bokeh);
             _mat.SetFloat("_FocusDist", Mathf.Max(0.4f, FocusDistance));
             _mat.SetColor("_Tint", Tint);
-            Graphics.Blit(src, dst, _mat);
+
+            if (bokeh > 0.001f)
+            {
+                int hw = Mathf.Max(1, src.width / 2);
+                int hh = Mathf.Max(1, src.height / 2);
+                RenderTexture rtPrefilter = RenderTexture.GetTemporary(hw, hh, 0, src.format);
+                RenderTexture rtBlur = RenderTexture.GetTemporary(hw, hh, 0, src.format);
+                RenderTexture rtPost = RenderTexture.GetTemporary(hw, hh, 0, src.format);
+                try
+                {
+                    rtPrefilter.filterMode = FilterMode.Bilinear;
+                    rtBlur.filterMode = FilterMode.Bilinear;
+                    rtPost.filterMode = FilterMode.Bilinear;
+
+                    Graphics.Blit(src, rtPrefilter, _mat, 0);
+                    Graphics.Blit(rtPrefilter, rtBlur, _mat, 1);
+                    Graphics.Blit(rtBlur, rtPost, _mat, 2);
+                    _mat.SetTexture("_BokehTex", rtPost);
+                    Graphics.Blit(src, dst, _mat, 3);
+                }
+                finally
+                {
+                    RenderTexture.ReleaseTemporary(rtPrefilter);
+                    RenderTexture.ReleaseTemporary(rtBlur);
+                    RenderTexture.ReleaseTemporary(rtPost);
+                }
+            }
+            else
+            {
+                Graphics.Blit(src, dst, _mat, 3);
+            }
         }
 
         private void OnDestroy()

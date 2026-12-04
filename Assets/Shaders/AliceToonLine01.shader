@@ -16,6 +16,7 @@ Shader "AgaViewer/Alice_Toon_Line_01_Home"
         _Matcap ("Matcap", 2D) = "black" {}
         _MaskTex ("Mask Tex", 2D) = "black" {}
         _IsFaceMesh ("Is Face Mesh", Float) = 0
+        _IsHairMesh ("Is Hair Mesh", Float) = 0
     }
 
     SubShader
@@ -48,6 +49,7 @@ Shader "AgaViewer/Alice_Toon_Line_01_Home"
             float4 _CheekColor;
             float _Cutoff;
             float _IsFaceMesh;
+            float _IsHairMesh;
 
             // Global viewer / in-game lighting controls (set from AgaViewerApp)
             float4 _AgaAmbientColor;
@@ -142,6 +144,7 @@ Shader "AgaViewer/Alice_Toon_Line_01_Home"
                 if (_AgaStyleMode > 0.5)
                 {
                     bool isFace = _IsFaceMesh > 0.5;
+                    bool isHair = !isFace && (_IsHairMesh > 0.5);
                     // On anime face meshes, use the smooth bump-free head ellipsoid normal so eye sockets,
                     // nose bridge, and mouth crease NEVER cast ugly dark blotches!
                     float3 shadeN = isFace ? normalize(i.faceSmoothNormal) : N;
@@ -165,15 +168,20 @@ Shader "AgaViewer/Alice_Toon_Line_01_Home"
                     float worldNoL = dot(shadeN, worldL);
                     float NoL = lerp(matcapNoL, worldNoL, isFace ? 0.25 : 0.35);
 
-                    // 2. Smooth, screen-space anti-aliased GakuMas cel ramp (eliminates rough low-poly shadow edges!)
+                    // Smooth C1 skin-vs-cloth transition (eliminates harsh color stepping on translucent fabrics over skin)
+                    float skinLike = isFace
+                        ? 1.0
+                        : smoothstep(0.02, 0.22, gakuBase.r - gakuBase.b) * smoothstep(0.32, 0.68, gakuBase.r);
+
+                    // 2. Smooth, screen-space anti-aliased GakuMas cel ramp (softer feather on skin, crisp-smooth on cloth/gear)
                     float shadowOffset = isFace ? 0.04 : _AgaGakuShadowOffset;
                     float baseLighting = saturate(NoL * 0.5 + 0.5 - shadowOffset);
                     float fw = fwidth(baseLighting) * 1.5;
                     float userSoft = (_AgaGakuShadowSoftness > 0.001) ? _AgaGakuShadowSoftness : 0.28;
                     float halfW = isFace
                         ? max(max(userSoft * 0.65, 0.18), fw)
-                        : max(userSoft * 0.50, fw);
-                    float center = isFace ? 0.31 : 0.45;
+                        : max(lerp(userSoft * 0.52, max(userSoft * 0.75, 0.19), skinLike), fw);
+                    float center = isFace ? 0.31 : lerp(0.45, 0.39, skinLike);
                     float rampShadow = 1.0 - smoothstep(center - halfW, center + halfW, baseLighting);
 
                     // Optional high-res self-shadowing (only in GakuMas mode when Self toggle is enabled)
@@ -185,12 +193,8 @@ Shader "AgaViewer/Alice_Toon_Line_01_Home"
                         castSelf = (1.0 - shadowAtten) * saturate(_AgaCastShadowStrength) * litFront * (isFace ? 0.22 : 0.75);
                     }
                     float combinedShadow = max(rampShadow, castSelf);
-                    float shadowIntensity = saturate(_AgaGakuShadowStrength) * (isFace ? 0.38 : 1.0);
+                    float shadowIntensity = saturate(_AgaGakuShadowStrength) * (isFace ? 0.38 : lerp(1.0, 0.72, skinLike));
 
-                    // Smooth C1 skin-vs-cloth transition (eliminates harsh color stepping on translucent fabrics over skin)
-                    float skinLike = isFace
-                        ? 1.0
-                        : smoothstep(0.02, 0.22, gakuBase.r - gakuBase.b) * smoothstep(0.32, 0.68, gakuBase.r);
                     float3 clothShadeMul = float3(0.76, 0.78, 0.88);
                     float3 skinShadeMul  = isFace ? float3(0.93, 0.82, 0.80) : float3(0.89, 0.76, 0.75);
                     float3 shadeMul = lerp(clothShadeMul, skinShadeMul, skinLike);
@@ -207,10 +211,27 @@ Shader "AgaViewer/Alice_Toon_Line_01_Home"
                     float lumR = dot(ramped, float3(0.2126, 0.7152, 0.0722));
                     ramped = lerp(float3(lumR, lumR, lumR), ramped, 1.0 + 0.05 * skinLike);
 
-                    // 3. Energy-conserving G_BRDFData diffuse + subtle GGX direct specular (disabled on face skin!)
+                    // 3. Energy-conserving diffuse + Hair Anisotropic (_RENDERMODE_ANISOTROPIC) / GGX specular
                     float3 diffuse = ramped * (isFace ? 1.0 : 0.96);
                     float3 specular = float3(0.0, 0.0, 0.0);
-                    if (!isFace)
+                    if (isHair)
+                    {
+                        // Kajiya-Kay shifted-tangent hair angel-ring highlight (CampusActorShader Hair)
+                        float3 upRef = (abs(N.y) > 0.95) ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+                        float3 hairT = normalize(upRef - N * dot(upRef, N));
+                        float3 H_hair = normalize(worldL + V);
+                        float3 t1 = normalize(hairT - N * 0.14);
+                        float3 t2 = normalize(hairT + N * 0.08);
+                        float th1 = dot(t1, H_hair);
+                        float th2 = dot(t2, H_hair);
+                        float sinTH1 = sqrt(saturate(1.0 - th1 * th1));
+                        float sinTH2 = sqrt(saturate(1.0 - th2 * th2));
+                        float hairSpec1 = pow(sinTH1, 28.0) * 0.26;
+                        float hairSpec2 = pow(sinTH2, 12.0) * 0.12;
+                        float hairGate = (1.0 - combinedShadow * 0.75) * smoothstep(-0.15, 0.45, NoL) * lerp(0.25, 1.0, i.color.g);
+                        specular = (hairSpec1 * float3(1.0, 0.98, 0.96) + hairSpec2 * gakuBase * 1.35) * hairGate;
+                    }
+                    else if (!isFace)
                     {
                         float3 H = normalize(matcapLight + float3(0.0, 0.0, 1.0));
                         float NoH = saturate(dot(normalMatS, H));
@@ -223,12 +244,13 @@ Shader "AgaViewer/Alice_Toon_Line_01_Home"
                         specular = float3(0.04, 0.04, 0.04) * min(ggx, 2.5) * specGate;
                     }
 
-                    // 4. Exact GakuMas View-Space Rim Light (soft jawline-only on faces!)
+                    // 4. Exact GakuMas View-Space Rim Light (CampusActorRim: rimAngle + rimBaseColorRatio)
                     float3 normalVS = normalize(mul((float3x3)UNITY_MATRIX_V, shadeN));
                     float3 rimDirVS = normalize(float3(-0.40, -0.26, 0.87));
                     float rimRaw = saturate(1.0 - dot(normalVS, rimDirVS));
                     float rimPow = pow(rimRaw, 8.5);
-                    float rimMask = lerp(0.35, 1.0, i.color.g) * saturate(_AgaGakuRimStrength) * (isFace ? 0.22 : 1.0);
+                    float rimAngleGate = smoothstep(-0.25, 0.35, NoL + 0.30);
+                    float rimMask = lerp(0.35, 1.0, i.color.g) * saturate(_AgaGakuRimStrength) * rimAngleGate * (isFace ? 0.22 : 1.0);
                     float3 rimColGaku = lerp(float3(0.85, 0.88, 0.96), ramped * 1.15, 0.85) * (rimPow * rimMask * 0.42);
 
                     float3 gakuFinal = diffuse + specular + rimColGaku + _AmbientLight.rgb + _AgaAmbientLight.rgb;
