@@ -968,3 +968,12 @@ namespace AgaViewer.Viewer
         }
     }
 }
+
+/// <summary>
+/// Matches AGA's global-namespace MapSetting MonoBehaviour on battle stage prefabs (stg1_*)
+/// so Unity deserializes the stage's 6-sided skyboxMaterial and its referenced textures.
+/// </summary>
+public class MapSetting : UnityEngine.MonoBehaviour
+{
+    public UnityEngine.Material skyboxMaterial;
+}

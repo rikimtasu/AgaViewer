@@ -52,6 +52,21 @@ namespace AgaViewer.Core
             Match m = ClipRegex.Match(raw);
             if (!m.Success)
             {
+                if (raw.StartsWith("hom_", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool isLoop = raw.IndexOf("loop", StringComparison.OrdinalIgnoreCase) >= 0;
+                    return new ClipLabelInfo
+                    {
+                        RawName = raw,
+                        Code = raw,
+                        DisplayLabel = isLoop
+                            ? $"Home Pose ({raw}) [Loop] [{targetTag}]"
+                            : $"Home Pose ({raw}) [{targetTag}]",
+                        Category = AnimCategory.HomePose,
+                        IsGearSubClip = isGearSub,
+                        IsHomeHumanoid = true
+                    };
+                }
                 return new ClipLabelInfo
                 {
                     RawName = raw,
@@ -140,8 +155,9 @@ namespace AgaViewer.Core
                     groupLabel = specific ?? DescribeSkillCode(num);
                     break;
                 case "s":
+                    // Official battleAnimController state: interlockCombat (s01..s05 + s06..s11)
                     cat = AnimCategory.SkillAndSp;
-                    groupLabel = specific ?? $"SP Signature Attack #{num}";
+                    groupLabel = specific ?? $"Interlock / Linked Combat #{num}";
                     break;
                 case "v":
                     cat = AnimCategory.SkillAndSp;
@@ -153,11 +169,27 @@ namespace AgaViewer.Core
                     break;
                 case "x":
                     cat = AnimCategory.SkillAndSp;
-                    groupLabel = specific ?? $"SP Melee Combo #{num}";
+                    groupLabel = specific ?? (num >= 81 && num <= 85 ? $"SP Melee Combo 2 #{num - 80}" : $"SP Melee Combo #{num}");
                     break;
                 case "y":
                     cat = AnimCategory.SkillAndSp;
                     groupLabel = specific ?? $"SP Shot Combo #{num}";
+                    break;
+                case "z":
+                    // Official homeAnimController state: homeMove (z01, z02, z09, z10)
+                    cat = AnimCategory.HomePose;
+                    groupLabel = specific ?? $"Home Walk / Move #{num}";
+                    break;
+                case "aa":
+                case "ab":
+                case "ac":
+                case "ad":
+                case "ae":
+                case "af":
+                case "ag":
+                case "ah":
+                    cat = AnimCategory.HomePose;
+                    groupLabel = $"Custom / Photo Pose {code.ToUpperInvariant()}";
                     break;
                 case "u":
                     if (num == 1 || num == 101)
@@ -231,7 +263,7 @@ namespace AgaViewer.Core
         {
             switch (code)
             {
-                // Shot movement / flight (a*)
+                // Shot movement / flight (a* — official shootingMove BlendTree a01..a05)
                 case "a01": return "Shot Flight Pose (Idle) [Pose]";
                 case "a02": return "Shot Flight Pose (Forward) [Pose]";
                 case "a03": return "Shot Flight Pose (Back) [Pose]";
@@ -242,19 +274,25 @@ namespace AgaViewer.Core
                 case "a08": return "Shot Boost Start (Left)";
                 case "a09": return "Shot Boost Start (Right)";
                 case "a10": return "Shot Long Dash / Arrival";
-                case "a11": return "Vernier Boost Loop";
+                case "a11": return "Shot Hover / Boost Loop";
+                case "a12": return "Shot Guard / Boost Loop A";
+                case "a13": return "Shot Turn / Boost Start";
+                case "a14": return "Shot Guard / Boost Loop B";
+                case "a15": return "Shot Guard / Evade Recovery";
+                case "a16": return "Shot Guard / Boost Hold Loop";
 
                 // Shot weapon attacks, combat moves & Battle Intro/Win demos (b*)
-                case "b01": return "Shot Fire Burst (Neutral)";
-                case "b02": return "Shot Fire Burst (Forward)";
-                case "b03": return "Shot Fire Burst (Back)";
-                case "b04": return "Shot Fire Burst (Left)";
-                case "b05": return "Shot Fire Burst (Right)";
-                case "b06": return "Shot Rapid Fire (Neutral)";
-                case "b07": return "Shot Rapid Fire (Forward)";
-                case "b08": return "Shot Rapid Fire (Back)";
-                case "b09": return "Shot Rapid Fire (Left)";
-                case "b10": return "Shot Rapid Fire (Right)";
+                // Official battleAnimController: movingShot = b01..b05, movingFinish = b06..b10
+                case "b01": return "Moving Shot Fire (Neutral)";
+                case "b02": return "Moving Shot Fire (Forward)";
+                case "b03": return "Moving Shot Fire (Back)";
+                case "b04": return "Moving Shot Fire (Left)";
+                case "b05": return "Moving Shot Fire (Right)";
+                case "b06": return "Moving Shot Finish (Neutral)";
+                case "b07": return "Moving Shot Finish (Forward)";
+                case "b08": return "Moving Shot Finish (Back)";
+                case "b09": return "Moving Shot Finish (Left)";
+                case "b10": return "Moving Shot Finish (Right)";
                 case "b11": return "Charge Shot Fire #1";
                 case "b12": return "Heavy / Full Charge Shot Fire #2";
                 case "b13": return "Shot Recoil / Recovery";
@@ -275,28 +313,38 @@ namespace AgaViewer.Core
                 case "b28": return "Battle Win (Stage Clear) — P2 Wing";
                 case "b29": return "Battle Win (Stage Clear) — P3 Wing";
                 case "b30": return "Battle Win (Stage Clear) — P4 Wing";
-                case "b31": return "Victory Result Pose (Hold)";
-                case "b32": return "Victory Result Idle Loop #1";
-                case "b33": return "Victory Result Idle Loop #2";
-                case "b34": return "Victory Result Idle Loop #3";
+                case "b31": return "Victory Result Entry";
+                case "b32": return "Victory Result Loop #1 [Loop]";
+                case "b33": return "Victory Result Loop #2 [Loop]";
+                case "b34": return "Victory Result Loop #3 [Loop]";
                 case "b35": return "Battle Knockback / Recover";
                 case "b36": return "Tag-Out Back";
                 case "b37": return "Area Clear / Standby [Pose]";
+                case "b38": return "Battle Step / Evade #1";
+                case "b39": return "Battle Step / Evade #2";
                 case "b40": return "Battle Hover Idle Loop";
+                case "b41": return "Battle Hover / Dash Loop";
+                case "b42": return "Battle Boost Loop A";
+                case "b43": return "Battle Boost Loop B";
+                case "b44": return "Battle Boost Loop C";
 
-                // Melee stances & movement (c*)
+                // Melee stances & movement (c* — official combatMove c01..c05, combatMove2 c06..c10)
                 case "c01": return "Melee Stance Pose (Idle) [Pose]";
                 case "c02": return "Melee Lean Pose (Forward) [Pose]";
                 case "c03": return "Melee Lean Pose (Back) [Pose]";
                 case "c04": return "Melee Lean Pose (Left) [Pose]";
                 case "c05": return "Melee Lean Pose (Right) [Pose]";
-                case "c06": return "Melee Dash Loop (Forward)";
-                case "c07": return "Melee Boost Start (Forward)";
-                case "c08": return "Melee Boost Start (Back)";
-                case "c09": return "Melee Boost Start (Left)";
-                case "c10": return "Melee Approach / Turn";
-                case "c11": return "Melee Sprint / Hover Loop";
-                case "c15": return "Melee Guard / Parry Stance";
+                case "c06": return "Melee Combat Move 2 (Idle Loop)";
+                case "c07": return "Melee Combat Move 2 (Forward)";
+                case "c08": return "Melee Combat Move 2 (Back)";
+                case "c09": return "Melee Combat Move 2 (Left)";
+                case "c10": return "Melee Combat Move 2 (Right)";
+                case "c11": return "Melee Hover / Boost Loop";
+                case "c12": return "Melee Guard / Boost Loop A";
+                case "c13": return "Melee Turn / Boost Start";
+                case "c14": return "Melee Guard / Boost Loop B";
+                case "c15": return "Melee Guard / Parry Recovery";
+                case "c16": return "Melee Guard / Boost Hold Loop";
 
                 // Melee combo attacks (d*)
                 case "d01": return "Melee Combo 1st Slash";
@@ -308,9 +356,9 @@ namespace AgaViewer.Core
                 case "d07": return "Melee Dash Attack";
                 case "d12": return "Melee Step Back";
 
-                // Skills & Special Actress Demos (e*, r*, u*, x*, y*)
-                case "e50": return "Skill Activation Pose A";
-                case "e51": return "Skill Activation Pose B";
+                // Skills & Special Actress Demos (e*, r*, s*, u*, x*, y*, z*)
+                case "e50": return "Skill Activation Cut-in A";
+                case "e51": return "Skill Activation Cut-in B";
                 case "e99": return "SP Alt Skill Finish";
                 case "r01": return "SP Skill Standby / Charge";
                 case "r02": return "SP Skill Motion #2";
@@ -318,6 +366,11 @@ namespace AgaViewer.Core
                 case "r04": return "SP Skill Motion #4";
                 case "r05": return "SP Skill Motion #5";
                 case "r06": return "SP Skill Motion #6";
+                case "s01": return "Interlock Combat (Neutral)";
+                case "s02": return "Interlock Combat (Forward)";
+                case "s03": return "Interlock Combat (Back)";
+                case "s04": return "Interlock Combat (Left)";
+                case "s05": return "Interlock Combat (Right)";
                 case "u01": return "Special Battle Intro (Stage Start)";
                 case "u02": return "Special Battle Win (Stage Clear)";
                 case "u101": return "Special Battle Intro Alt";
@@ -325,30 +378,35 @@ namespace AgaViewer.Core
                 case "x98": return "SP Step Back";
                 case "x99": return "SP Melee Combo Finish";
                 case "y99": return "SP Shot Combo Finish";
+                case "z00": return "Home Walk / Move Idle";
+                case "z01": return "Home Walk Forward";
+                case "z02": return "Home Walk Back";
+                case "z09": return "Home Turn Left";
+                case "z10": return "Home Turn Right";
                 default: return null;
             }
         }
 
         private static string DescribeHangarCasual(int num)
         {
-            if (num == 1) return "Hangar Casual Idle Loop";
-            if (num == 2) return "Hangar Casual Select / Greeting";
-            if (num >= 3 && num <= 9) return $"Hangar Casual Reaction #{num}";
-            return $"Hangar Casual Stance #{num}";
+            // Official organizationAnimController i01..i10: Hangar / Team Organization Shot Weapon Stances
+            if (num == 1) return "Hangar Shot Weapon Stance #1";
+            if (num == 2) return "Hangar Shot Weapon Stance #2";
+            return $"Hangar Shot Stance #{num}";
         }
 
         private static string DescribeHangarGear(int num)
         {
-            if (num == 1) return "Hangar Gear Idle Loop";
-            if (num == 2) return "Hangar Gear Ready Stance";
-            if (num >= 3 && num <= 9) return $"Hangar Gear Pose #{num}";
-            return $"Hangar Gear Stance #{num}";
+            // Official organizationAnimController j01..j10: Hangar / Team Organization Melee Weapon Stances
+            if (num == 1) return "Hangar Melee Weapon Stance #1";
+            if (num == 2) return "Hangar Melee Weapon Stance #2";
+            return $"Hangar Melee Stance #{num}";
         }
 
         private static string DescribeBCode(int num)
         {
-            if (num >= 1 && num <= 5) return $"Shot Fire Burst #{num}";
-            if (num >= 6 && num <= 10) return $"Shot Rapid Fire #{num}";
+            if (num >= 1 && num <= 5) return $"Moving Shot Fire #{num}";
+            if (num >= 6 && num <= 10) return $"Moving Shot Finish #{num - 5}";
             if (num >= 11 && num <= 14) return $"Shot Charge / Reload #{num}";
             if (num >= 23 && num <= 26) return $"Battle Intro Demo #{num}";
             if (num >= 27 && num <= 34) return $"Battle Win / Victory Demo #{num}";
@@ -358,8 +416,8 @@ namespace AgaViewer.Core
         private static string DescribeMeleeMoveCode(int num)
         {
             if (num >= 1 && num <= 5) return $"Melee Stance / Lean Pose #{num} [Pose]";
-            if (num >= 6 && num <= 11) return $"Melee Dash / Boost #{num}";
-            if (num >= 12 && num <= 16) return $"Melee Guard / Step #{num}";
+            if (num >= 6 && num <= 10) return $"Melee Combat Move 2 #{num - 5}";
+            if (num >= 11 && num <= 16) return $"Melee Guard / Boost #{num}";
             return $"Melee Stance Motion #{num}";
         }
 
@@ -380,8 +438,15 @@ namespace AgaViewer.Core
 
         private static string DescribeSkillCode(int num)
         {
-            if (num >= 1 && num <= 20) return $"SP / Active Skill Motion #{num}";
             if (num >= 50 && num <= 60) return $"Skill Activation Cut-in #{num}";
+            // Official battleAnimController triplets: e01->e02->e03, e101->e102->e103, etc.
+            int baseNum = num % 100;
+            if (baseNum >= 1 && baseNum <= 21)
+            {
+                int stage = (baseNum - 1) % 3;
+                string stageName = stage == 0 ? "Entry" : (stage == 1 ? "Hold / Loop" : "Finish");
+                return $"SP / Skill Motion #{num} ({stageName})";
+            }
             return $"SP / Active Skill #{num}";
         }
     }

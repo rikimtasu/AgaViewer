@@ -56,6 +56,56 @@ namespace AgaViewer.Viewer
         public bool HasTopGearToggle => _topGearAnimators.Count > 0;
         public bool HasBottomGearToggle => _bottomGearAnimators.Count > 0;
 
+        public sealed class GearRecolorSettings
+        {
+            public bool Enabled;
+            // AGA CS 4-channel custom color (A=Main, B=Sub, C=Frame, D=Glow; alpha = channel strength 0..1)
+            public Color ColorA = new Color(1f, 1f, 1f, 0.85f);
+            public Color ColorB = new Color(0.85f, 0.25f, 0.35f, 0f);
+            public Color ColorC = new Color(0.20f, 0.22f, 0.26f, 0f);
+            public Color ColorD = new Color(0.18f, 0.78f, 1.00f, 0f);
+            public int Finish = 0;             // 0=Matte (000-259), 1=Glossy (260-519), 2=Metallic (520-524)
+            public float HueShift = 0.0f;      // -180..+180 degrees
+            public float Saturation = 1.0f;    // 0..2
+            public float Brightness = 1.0f;    // 0.4..1.6
+            public bool ProtectSkin = true;
+
+            public void Reset()
+            {
+                Enabled = false;
+                ColorA = new Color(1f, 1f, 1f, 0.85f);
+                ColorB = new Color(0.85f, 0.25f, 0.35f, 0f);
+                ColorC = new Color(0.20f, 0.22f, 0.26f, 0f);
+                ColorD = new Color(0.18f, 0.78f, 1.00f, 0f);
+                Finish = 0;
+                HueShift = 0.0f;
+                Saturation = 1.0f;
+                Brightness = 1.0f;
+                ProtectSkin = true;
+            }
+
+            public void CopyFrom(GearRecolorSettings other)
+            {
+                if (other == null) return;
+                Enabled = other.Enabled;
+                ColorA = other.ColorA;
+                ColorB = other.ColorB;
+                ColorC = other.ColorC;
+                ColorD = other.ColorD;
+                Finish = other.Finish;
+                HueShift = other.HueShift;
+                Saturation = other.Saturation;
+                Brightness = other.Brightness;
+                ProtectSkin = other.ProtectSkin;
+            }
+        }
+
+        public GearRecolorSettings ShotWeaponPaint { get; } = new GearRecolorSettings();
+        public GearRecolorSettings MeleeWeaponPaint { get; } = new GearRecolorSettings();
+        public GearRecolorSettings TopGearPaint { get; } = new GearRecolorSettings();
+        public GearRecolorSettings BottomGearPaint { get; } = new GearRecolorSettings();
+        private readonly MaterialPropertyBlock _gearPaintMpb = new MaterialPropertyBlock();
+
         public IndexedPart CurrentBody { get; private set; }
         public IndexedPart CurrentFace { get; private set; }
         public IndexedPart CurrentHair { get; private set; }
@@ -73,6 +123,52 @@ namespace AgaViewer.Viewer
             }
         }
         public IReadOnlyList<IndexedPart> AccessorySlots => _accessorySlots;
+
+        public sealed class AccessoryTransformOffset
+        {
+            public Vector3 Position = Vector3.zero;
+            public Vector3 Rotation = Vector3.zero;
+            public float Scale = 1f;
+
+            public void Reset()
+            {
+                Position = Vector3.zero;
+                Rotation = Vector3.zero;
+                Scale = 1f;
+            }
+        }
+
+        private readonly AccessoryTransformOffset[] _accessoryOffsets =
+        {
+            new AccessoryTransformOffset(),
+            new AccessoryTransformOffset(),
+            new AccessoryTransformOffset(),
+            new AccessoryTransformOffset()
+        };
+
+        public AccessoryTransformOffset GetAccessoryOffset(int slotIndex)
+        {
+            if (slotIndex < 0 || slotIndex >= MaxAccessorySlots) return null;
+            return _accessoryOffsets[slotIndex];
+        }
+
+        public void ApplyAccessoryOffset(int slotIndex)
+        {
+            if (slotIndex < 0 || slotIndex >= MaxAccessorySlots) return;
+            var list = _attachedAccessorySlots[slotIndex];
+            if (list == null) return;
+            var off = _accessoryOffsets[slotIndex];
+            Vector3 sc = Vector3.one * Mathf.Clamp(off.Scale, 0.25f, 2.5f);
+            Quaternion rot = Quaternion.Euler(off.Rotation);
+            for (int i = 0; i < list.Count; i++)
+            {
+                var go = list[i];
+                if (go == null) continue;
+                go.transform.localPosition = off.Position;
+                go.transform.localRotation = rot;
+                go.transform.localScale = sc;
+            }
+        }
 
         public IndexedPart GetAccessorySlot(int slotIndex)
         {
@@ -327,6 +423,7 @@ namespace AgaViewer.Viewer
             var spawned = new List<GameObject>();
             _attachedAccessorySlots[slot] = spawned;
             _accessorySlots[slot] = part;
+            _accessoryOffsets[slot].Reset();
 
             AttachMultiSocketPart(prefab, "acs_top", spawned);
             RebuildBoneMap();
@@ -370,6 +467,7 @@ namespace AgaViewer.Viewer
                 _attachedAccessorySlots[slotIndex] = null;
             }
             _accessorySlots[slotIndex] = null;
+            _accessoryOffsets[slotIndex].Reset();
 
             if (notify && CharacterRoot != null)
             {
@@ -1326,11 +1424,13 @@ namespace AgaViewer.Viewer
                             {
                                 // Infer shader type from AGA material naming conventions
                                 string mn = mat.name.ToLowerInvariant();
-                                if (mn.StartsWith("xx_") || mn.Contains("eyebrow"))
+                                if (mn.Contains("glass") || mat.HasProperty("_GlassColor"))
+                                    hint = "Alice/SimpleGlasses";
+                                else if (mn.StartsWith("xx_") || mn.Contains("eyebrow"))
                                     hint = "Alice/Alice_Toon_Line_01_Eyebrows";
                                 else if (mn.Contains("_mc_") || mn.Contains("matcap"))
                                     hint = "Alice/Alice_Toon_Line_01_Matcap_Home";
-                                else if (mn.Contains("alpha") || mn.Contains("glass"))
+                                else if (mn.Contains("alpha"))
                                     hint = "Alice/Alice_Toon_01_Alpha";
                                 else
                                     hint = "Alice/Alice_Toon_Line_01_Home";
@@ -1435,6 +1535,54 @@ namespace AgaViewer.Viewer
             }
         }
 
+        public void ApplyGearRecolor()
+        {
+            ApplyGearRecolorForCategory(PartCategory.ShotWeapon, ShotWeaponPaint);
+            ApplyGearRecolorForCategory(PartCategory.MeleeWeapon, MeleeWeaponPaint);
+            ApplyGearRecolorForCategory(PartCategory.TopGear, TopGearPaint);
+            ApplyGearRecolorForCategory(PartCategory.BottomGear, BottomGearPaint);
+        }
+
+        private void ApplyGearRecolorForCategory(PartCategory cat, GearRecolorSettings s)
+        {
+            if (!_attachedParts.TryGetValue(cat, out var instances) || instances == null)
+                return;
+
+            _gearPaintMpb.Clear();
+            if (s != null && s.Enabled)
+            {
+                _gearPaintMpb.SetFloat("_GearRecolorActive", 1f);
+                _gearPaintMpb.SetColor("_GearColorA", s.ColorA);
+                _gearPaintMpb.SetColor("_GearColorB", s.ColorB);
+                _gearPaintMpb.SetColor("_GearColorC", s.ColorC);
+                _gearPaintMpb.SetColor("_GearColorD", s.ColorD);
+                _gearPaintMpb.SetVector("_GearRecolorParams", new Vector4(
+                    s.HueShift / 360f,
+                    Mathf.Clamp(s.Saturation, 0f, 2f),
+                    Mathf.Clamp(s.Brightness, 0.35f, 1.75f),
+                    Mathf.Clamp(s.Finish, 0, 2)));
+                _gearPaintMpb.SetFloat("_GearProtectSkin", s.ProtectSkin ? 1f : 0f);
+            }
+            else
+            {
+                _gearPaintMpb.SetFloat("_GearRecolorActive", 0f);
+            }
+
+            for (int i = 0; i < instances.Count; i++)
+            {
+                var go = instances[i];
+                if (go == null) continue;
+                var renderers = go.GetComponentsInChildren<Renderer>(true);
+                for (int r = 0; r < renderers.Length; r++)
+                {
+                    var rend = renderers[r];
+                    if (rend == null) continue;
+                    if (rend is ParticleSystemRenderer || rend is TrailRenderer || rend is LineRenderer) continue;
+                    rend.SetPropertyBlock(_gearPaintMpb);
+                }
+            }
+        }
+
         private void SetCurrentSlot(PartCategory cat, IndexedPart part)
         {
             switch (cat)
@@ -1442,10 +1590,10 @@ namespace AgaViewer.Viewer
                 case PartCategory.Body: CurrentBody = part; break;
                 case PartCategory.Face: CurrentFace = part; break;
                 case PartCategory.Hair: CurrentHair = part; break;
-                case PartCategory.TopGear: CurrentTopGear = part; break;
-                case PartCategory.BottomGear: CurrentBottomGear = part; break;
-                case PartCategory.ShotWeapon: CurrentShotWeapon = part; break;
-                case PartCategory.MeleeWeapon: CurrentMeleeWeapon = part; break;
+                case PartCategory.TopGear: CurrentTopGear = part; TopGearPaint.Reset(); ApplyGearRecolor(); break;
+                case PartCategory.BottomGear: CurrentBottomGear = part; BottomGearPaint.Reset(); ApplyGearRecolor(); break;
+                case PartCategory.ShotWeapon: CurrentShotWeapon = part; ShotWeaponPaint.Reset(); ApplyGearRecolor(); break;
+                case PartCategory.MeleeWeapon: CurrentMeleeWeapon = part; MeleeWeaponPaint.Reset(); ApplyGearRecolor(); break;
                 case PartCategory.Accessory: _accessorySlots[0] = part; break;
             }
         }

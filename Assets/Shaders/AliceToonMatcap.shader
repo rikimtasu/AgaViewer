@@ -13,6 +13,13 @@ Shader "AgaViewer/Alice_Toon_Line_01_Matcap_Home"
         _Cutoff ("Cutoff", Range(0,1)) = 1
         _Ignore_Outline ("Ignore Outline", Float) = 0
         _OutlineWidth ("Outline Width", Float) = 0.0018
+        _GearRecolorActive ("Gear Recolor Active", Float) = 0
+        _GearColorA ("Gear Color A (Main)", Color) = (1,1,1,0)
+        _GearColorB ("Gear Color B (Sub)", Color) = (1,1,1,0)
+        _GearColorC ("Gear Color C (Frame)", Color) = (0.2,0.2,0.25,0)
+        _GearColorD ("Gear Color D (Glow)", Color) = (0.2,0.8,1,0)
+        _GearRecolorParams ("Gear Recolor Params (Hue,Sat,Val,Finish)", Vector) = (0,1,1,0)
+        _GearProtectSkin ("Gear Protect Skin", Float) = 1
     }
 
     SubShader
@@ -58,6 +65,63 @@ Shader "AgaViewer/Alice_Toon_Line_01_Matcap_Home"
             float _AgaGakuShadowOffset;
             float _AgaCastShadowStrength;
             float _AgaSelfShadowEnabled;
+            float _GearRecolorActive;
+            float4 _GearColorA;
+            float4 _GearColorB;
+            float4 _GearColorC;
+            float4 _GearColorD;
+            float4 _GearRecolorParams;
+            float _GearProtectSkin;
+
+            float3 AgaRgbToHsv(float3 c)
+            {
+                float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+                float4 p = lerp(float4(c.bg, K.wz), float4(c.gb, K.xy), step(c.b, c.g));
+                float4 q = lerp(float4(p.xyw, c.r), float4(c.r, p.yzx), step(p.x, c.r));
+                float d = q.x - min(q.w, q.y);
+                float e = 1.0e-5;
+                return float3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+            }
+
+            float3 AgaHsvToRgb(float3 c)
+            {
+                float4 K = float4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+                float3 p = abs(frac(c.xxx + K.xyz) * 6.0 - K.www);
+                return c.z * lerp(K.xxx, saturate(p - K.xxx), c.y);
+            }
+
+            float3 ApplyAgaGearRecolor(float3 baseCol)
+            {
+                if (_GearRecolorActive < 0.5) return baseCol;
+                float skinMask = 0.0;
+                if (_GearProtectSkin > 0.5)
+                {
+                    skinMask = smoothstep(0.05, 0.17, baseCol.r - baseCol.b)
+                             * smoothstep(0.52, 0.76, baseCol.r)
+                             * smoothstep(0.36, 0.64, baseCol.g);
+                }
+                float3 hsv = AgaRgbToHsv(baseCol);
+                float origSat = hsv.y;
+                hsv.x = frac(hsv.x + _GearRecolorParams.x);
+                hsv.y = saturate(hsv.y * _GearRecolorParams.y);
+                hsv.z = saturate(hsv.z * _GearRecolorParams.z);
+                float3 shifted = AgaHsvToRgb(hsv);
+                float luma = dot(shifted, float3(0.2126, 0.7152, 0.0722));
+                float3 painted = shifted;
+                float strA = saturate(_GearColorA.a);
+                float strB = saturate(_GearColorB.a);
+                float subMask = (strB > 0.001) ? smoothstep(0.18, 0.42, origSat) : 0.0;
+                float shadeCurve = lerp(0.18, 1.20, smoothstep(0.04, 0.92, luma));
+                if (strA > 0.001) painted = lerp(painted, _GearColorA.rgb * shadeCurve, strA * (1.0 - subMask));
+                if (strB > 0.001) painted = lerp(painted, _GearColorB.rgb * shadeCurve, strB * subMask);
+                float strC = saturate(_GearColorC.a);
+                if (strC > 0.001)
+                {
+                    float frameMask = 1.0 - smoothstep(0.12, 0.34, luma);
+                    painted = lerp(painted, _GearColorC.rgb * lerp(0.24, 0.96, saturate(luma * 3.0)), frameMask * strC * 0.85);
+                }
+                return lerp(baseCol, saturate(painted), 1.0 - skinMask);
+            }
 
             struct appdata
             {
@@ -107,7 +171,7 @@ Shader "AgaViewer/Alice_Toon_Line_01_Matcap_Home"
                 fixed4 tex = tex2D(_MainTex, i.uv);
                 fixed4 mc = tex2D(_Matcap, i.matcapUV);
 
-                float3 baseCol = tex.rgb * _BaseColor.rgb;
+                float3 baseCol = ApplyAgaGearRecolor(tex.rgb * _BaseColor.rgb);
                 float3 ambCol = _AmbientColor.rgb;
                 if (dot(ambCol, float3(1,1,1)) < 0.01) ambCol = float3(1,1,1);
                 if (_AgaAmbientColor.a > 0.001) ambCol *= _AgaAmbientColor.rgb;
@@ -137,7 +201,7 @@ Shader "AgaViewer/Alice_Toon_Line_01_Matcap_Home"
                         ? normalize(_AgaLightDir.xyz)
                         : matcapLight;
                     float worldNoL = dot(N, worldL);
-                    float NoL = lerp(dot(normalMatS, matcapLight), worldNoL, 0.35);
+                    float NoL = lerp(dot(normalMatS, matcapLight), worldNoL, 0.68);
 
                     float baseLighting = saturate(NoL * 0.5 + 0.5 - _AgaGakuShadowOffset);
                     float fw = fwidth(baseLighting) * 1.5;
@@ -152,21 +216,24 @@ Shader "AgaViewer/Alice_Toon_Line_01_Matcap_Home"
                         castSelf = (1.0 - shadowAtten) * saturate(_AgaCastShadowStrength) * litFront * 0.75;
                     }
                     float combinedShadow = max(rampShadow, castSelf);
-                    float3 ramped = lerp(gakuBase, gakuBase * float3(0.75, 0.78, 0.89), combinedShadow * saturate(_AgaGakuShadowStrength));
+                    float3 sceneTone = lerp(float3(1.0, 1.0, 1.0), ambCol, 0.45);
+                    float3 ramped = lerp(gakuBase, gakuBase * saturate(float3(0.75, 0.78, 0.89) * sceneTone), combinedShadow * saturate(_AgaGakuShadowStrength));
+                    ramped *= lerp(0.95, 1.04, saturate(N.y * 0.5 + 0.5));
 
-                    float3 H = normalize(matcapLight + float3(0.0, 0.0, 1.0));
-                    float NoH = saturate(dot(normalMatS, H));
-                    float LoH = saturate(dot(matcapLight, H));
+                    float3 L_spec = normalize(lerp(worldL, V, 0.18));
+                    float3 H = normalize(L_spec + V);
+                    float NoH = saturate(dot(N, H));
+                    float LoH = saturate(dot(L_spec, H));
                     float r2 = 0.14;
                     float dDenom = NoH * NoH * (r2 - 1.0) + 1.00001;
                     float ggx = r2 / ((dDenom * dDenom) * max(0.1, LoH * LoH) * 3.5);
-                    float3 specular = float3(0.06, 0.06, 0.07) * min(ggx, 2.5) * (1.0 - combinedShadow);
+                    float3 specular = float3(0.075, 0.075, 0.08) * sceneTone * min(ggx, 2.8) * (1.0 - combinedShadow * 0.85) * smoothstep(0.05, 0.55, NoL);
 
-                    float3 normalVS = normalize(mul((float3x3)UNITY_MATRIX_V, N));
-                    float rimRaw = saturate(1.0 - dot(normalVS, normalize(float3(-0.40, -0.26, 0.87))));
-                    float3 rimColGaku = ramped * (pow(rimRaw, 8.5) * saturate(_AgaGakuRimStrength) * 0.45);
+                    float rimNdotV = saturate(1.0 - saturate(dot(N, V)));
+                    float rimAngleGate = smoothstep(-0.22, 0.38, worldNoL + 0.25);
+                    float3 rimColGaku = lerp(sceneTone * 1.05, ramped * 1.18, 0.72) * (pow(rimNdotV, 4.6) * saturate(_AgaGakuRimStrength) * rimAngleGate * 0.46);
 
-                    float3 gakuFinal = ramped * 0.96 + specular + rimColGaku + _AmbientLight.rgb + _AgaAmbientLight.rgb;
+                    float3 gakuFinal = ramped * 0.97 + specular + rimColGaku + _AmbientLight.rgb + _AgaAmbientLight.rgb;
                     col = lerp(matcapTinted + _EmissionColor.rgb, gakuFinal, i.color.a);
                 }
 

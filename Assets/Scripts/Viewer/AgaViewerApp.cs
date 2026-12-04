@@ -267,6 +267,50 @@ namespace AgaViewer.Viewer
         private bool _groupPartsByActress = true;
         private bool _onlyActiveActressParts;
         private int _activeAccessorySlot;
+        private bool _accAdjustOpen;
+        private bool _gearPaintOpen;
+        private int _gearPaintTarget = 0; // 0=All (全体), 1=Shot, 2=Melee, 3=Top, 4=Btm
+        private int _gearPaintChannel = 0; // 0=Color A, 1=Color B, 2=Color C, 3=Color D
+        private int _gearPalettePage = 0; // 0=00-59, 1=60-119
+        private bool _gearActressPaletteOpen;
+        private string _gearColorSearch = string.Empty;
+        private Vector2 _gearColorScroll;
+        private Texture2D _whiteTex;
+        private Color[] _csPaletteColors;
+
+        private static readonly (int Id, string Name, Color Col)[] CsMetallicPresets =
+        {
+            (520, "Gold",     new Color(0.92f, 0.74f, 0.24f)),
+            (521, "Silver",   new Color(0.84f, 0.87f, 0.91f)),
+            (522, "Copper",   new Color(0.80f, 0.45f, 0.26f)),
+            (523, "Gunmetal", new Color(0.28f, 0.31f, 0.36f)),
+            (524, "Titanium", new Color(0.58f, 0.64f, 0.74f)),
+        };
+
+        private void EnsureCsPalette()
+        {
+            if (_csPaletteColors != null) return;
+            _csPaletteColors = new Color[120];
+            // Row 0 (00-09): AGA CS Teal + Greyscale ramp (exact layout of AGA CS Paint page 1)
+            _csPaletteColors[0] = new Color(0.14f, 0.56f, 0.60f);
+            for (int c = 1; c < 10; c++)
+            {
+                float v = Mathf.Lerp(0.18f, 0.98f, (c - 1) / 8f);
+                _csPaletteColors[c] = new Color(v, v, v);
+            }
+            // Rows 1..11: 11 hue families x 10 value/chroma steps (dark -> vivid -> pastel -> muted -> dark)
+            float[] rowHues = { 0.98f, 0.00f, 0.04f, 0.09f, 0.11f, 0.16f, 0.36f, 0.52f, 0.60f, 0.74f, 0.88f };
+            float[] rowBaseSat = { 0.45f, 0.88f, 0.16f, 0.42f, 0.85f, 0.82f, 0.72f, 0.78f, 0.80f, 0.68f, 0.74f };
+            float[] colVal = { 0.22f, 0.40f, 0.58f, 0.76f, 0.94f, 0.96f, 0.74f, 0.56f, 0.38f, 0.20f };
+            float[] colSatMul = { 0.75f, 0.85f, 0.92f, 1.00f, 1.00f, 0.52f, 0.62f, 0.68f, 0.72f, 0.75f };
+            for (int r = 0; r < 11; r++)
+            {
+                for (int c = 0; c < 10; c++)
+                {
+                    _csPaletteColors[(r + 1) * 10 + c] = Color.HSVToRGB(rowHues[r], Mathf.Clamp01(rowBaseSat[r] * colSatMul[c]), colVal[c]);
+                }
+            }
+        }
         private int _totalCategoryParts;
         private int _visibleActressGroupCount;
         private bool _partsDirty = true;
@@ -350,7 +394,9 @@ namespace AgaViewer.Viewer
         private GUIStyle _smallLabelStyle;
         private Texture2D _panelBgTex;
         private Texture2D _btnBgTex;
+        private Texture2D _btnHoverBgTex;
         private Texture2D _btnActiveBgTex;
+        private Texture2D _fieldBgTex;
         private bool _stylesBuilt;
 
         private Rect _drawerRect;
@@ -733,6 +779,7 @@ namespace AgaViewer.Viewer
 
             ClearAllSlots();
             _stageLoader?.UnloadAll();
+            SyncCameraSkyboxMode();
             _bundles?.Dispose();
 
             _bundles = new AssetBundleManager(assetPath);
@@ -1119,6 +1166,23 @@ namespace AgaViewer.Viewer
             }
         }
 
+        private static bool IsEyeglassesAccessory(IndexedPart p)
+        {
+            if (p == null || p.category != PartCategory.Accessory) return false;
+            string s = (p.displayName ?? string.Empty) + " " + (p.partId ?? string.Empty);
+            return s.IndexOf("眼鏡", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("メガネ", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("めがね", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("サングラス", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("ゴーグル", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("グラス", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("アイウェア", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("モノクル", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("バイザー", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("眼帯", StringComparison.Ordinal) >= 0 ||
+                   s.IndexOf("glasses", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private void RebuildFilteredParts()
         {
             _filteredParts.Clear();
@@ -1195,28 +1259,33 @@ namespace AgaViewer.Viewer
                 return;
             }
 
-            // Group parts cleanly under collapsible Actress tabs
+            // Group parts cleanly under collapsible Actress tabs (with dedicated Eyeglasses group under Acc)
             var groups = new Dictionary<string, (string title, List<IndexedPart> items)>(StringComparer.OrdinalIgnoreCase);
             var orderedKeys = new List<string>();
             for (int i = 0; i < _filteredParts.Count; i++)
             {
                 var p = _filteredParts[i];
-                string gk = GetPartGroupKey(p);
+                bool isGlasses = _selectedCategory == PartCategory.Accessory && IsEyeglassesAccessory(p);
+                string gk = isGlasses ? "_eyeglasses" : GetPartGroupKey(p);
                 if (!groups.TryGetValue(gk, out var bucket))
                 {
-                    bucket = (GetPartGroupTitle(p), new List<IndexedPart>());
+                    string title = isGlasses ? "★ Eyeglasses / 眼鏡" : GetPartGroupTitle(p);
+                    bucket = (title, new List<IndexedPart>());
                     groups[gk] = bucket;
                     orderedKeys.Add(gk);
                 }
                 bucket.items.Add(p);
             }
 
-            // Sort actress groups cleanly: Active Actress first (for Acc), then other Actress groups, Shared / Generic at bottom
+            // Sort actress groups cleanly: Eyeglasses & Active Actress first (for Acc), then other Actress groups, Shared / Generic at bottom
             string curActGroup = (_selectedCategory == PartCategory.Accessory && ActiveSlot?.Assembler?.CurrentBody != null)
                 ? GetPartGroupKey(ActiveSlot.Assembler.CurrentBody)
                 : null;
             orderedKeys.Sort((a, b) =>
             {
+                bool aEye = string.Equals(a, "_eyeglasses", StringComparison.OrdinalIgnoreCase);
+                bool bEye = string.Equals(b, "_eyeglasses", StringComparison.OrdinalIgnoreCase);
+                if (aEye != bEye) return aEye ? -1 : 1;
                 if (curActGroup != null)
                 {
                     bool aCur = string.Equals(a, curActGroup, StringComparison.OrdinalIgnoreCase);
@@ -1968,6 +2037,7 @@ namespace AgaViewer.Viewer
                     if (stg != null)
                     {
                         yield return _stageLoader.LoadStageAsync(stg, msg => _statusText = msg);
+                        SyncCameraSkyboxMode();
                         _stageLoader.StageOffset = state.stageOffset;
                         _stageLoader.Yaw = state.stageYaw;
                         _stageLoader.Scale = state.stageScale > 0.05f ? state.stageScale : 1f;
@@ -2087,6 +2157,7 @@ namespace AgaViewer.Viewer
         {
             ScenePersistence.Clear();
             _stageLoader?.UnloadAll();
+            SyncCameraSkyboxMode();
             if (_floorObj != null) _floorObj.SetActive(true);
             ResetAllLighting();
             ApplyPhotoFxPreset(0);
@@ -2203,11 +2274,14 @@ namespace AgaViewer.Viewer
             if (stage.category == StageCategory.HomeBg && _stageLoader.HasStage)
             {
                 yield return _stageLoader.LoadSkyBgAsync(stage, msg => _statusText = msg);
+                AutoApplyStageLightPreset(stage);
                 _isBusy = false;
                 yield break;
             }
 
             yield return _stageLoader.LoadStageAsync(stage, msg => _statusText = msg);
+            SyncCameraSkyboxMode();
+            AutoApplyStageLightPreset(stage);
             if (_floorObj != null)
                 _floorObj.SetActive(!_stageLoader.HasStage);
 
@@ -2274,6 +2348,70 @@ namespace AgaViewer.Viewer
                 else
                     _orbitCam.FocusFullBody();
             }
+        }
+
+        private void AutoApplyStageLightPreset(IndexedStage stage)
+        {
+            if (stage == null) return;
+            int idx = InferInGameLightPresetForStage(stage);
+            ApplyLightPreset(idx);
+        }
+
+        private int InferInGameLightPresetForStage(IndexedStage stage)
+        {
+            string id = (stage.stageId ?? string.Empty).ToLowerInvariant();
+            string name = (stage.displayName ?? string.Empty).ToLowerInvariant();
+
+            string skyTexName = string.Empty;
+            var skyMat = _stageLoader?.StageSkyboxMaterial;
+            if (skyMat != null)
+            {
+                Texture t = (skyMat.HasProperty("_FrontTex") ? skyMat.GetTexture("_FrontTex") : null)
+                         ?? (skyMat.HasProperty("_UpTex") ? skyMat.GetTexture("_UpTex") : null);
+                if (t != null)
+                    skyTexName = t.name.ToLowerInvariant();
+            }
+
+            string combined = $"{id} {name} {skyTexName}";
+
+            // 1. Dark caves / underground / abyss -> 闇 Dark (7)
+            if (combined.Contains("cave") || combined.Contains("洞窟") || combined.Contains("abyss") || combined.Contains("underground") || combined.Contains("dark"))
+                return 7;
+
+            // 2. Sunset / Dusk / Evening glow -> 夕焼け Sunset (3)
+            if (combined.Contains("sunset") || combined.Contains("dusk") || combined.Contains("夕") ||
+                id.StartsWith("bg1_002") || id.StartsWith("bg1_007") || combined.Contains("evening glow"))
+                return 3;
+
+            // 3. Snow / Winter / Ice -> 雪空 Snowy (4)
+            if (combined.Contains("snow") || combined.Contains("winter") || combined.Contains("雪") || combined.Contains("ice"))
+                return 4;
+
+            // 4. Night / Moon / Starry / Late Night / Space Nebula -> 夜 Night (6)
+            if (combined.Contains("night") || combined.Contains("moon") || combined.Contains("starry") || combined.Contains("夜") ||
+                id.StartsWith("bg1_003") || id.EndsWith("_03") ||
+                skyTexName.Contains("space_nebula") || combined.Contains("nebula") || combined.Contains("space") || combined.Contains("orbital") || combined.Contains("asteroid"))
+                return 6;
+
+            // 5. Cloudy / Overcast / Rain / Factory / Industrial -> 曇り空 Cloudy (5)
+            if (combined.Contains("cloud") || combined.Contains("overcast") || combined.Contains("rain") || combined.Contains("曇") ||
+                id.StartsWith("bg1_009") || id.StartsWith("stg1_015") || combined.Contains("factory") || combined.Contains("plant"))
+                return 5;
+
+            // 6. Daytime / Summer Sky / Ocean / Clear Day -> 昼間 Day (1)
+            if (skyTexName.Contains("sky_day") || skyTexName.Contains("summersky") || skyTexName.Contains("bluesky") ||
+                combined.Contains("clear day") || combined.Contains("daytime") || combined.Contains("ocean") ||
+                id.StartsWith("bg1_001") || id.StartsWith("stg1_008") || id.StartsWith("stg1_013") || id.StartsWith("stg1_030"))
+                return 1;
+
+            // 7. Indoor rooms, mirror rooms, hangars, fitting rooms -> 室内 Indoor (2)
+            if (stage.category == StageCategory.HomeRoom || stage.category == StageCategory.HangarOrUi ||
+                id.StartsWith("bg_accessory") || id.StartsWith("gch_stage_0001") || id.StartsWith("gch_stage_0927") ||
+                combined.Contains("office") || combined.Contains("room") || combined.Contains("hangar") || combined.Contains("studio"))
+                return 2;
+
+            // Fallback: Daytime for outdoor/battle, Default otherwise
+            return stage.category == StageCategory.BattleStage ? 1 : 0;
         }
 
         private void ApplyLightPreset(int index)
@@ -2516,13 +2654,17 @@ namespace AgaViewer.Viewer
                     new[] { "Yu Gothic UI", "Meiryo UI", "Meiryo", "MS UI Gothic", "Segoe UI", "Arial" }, 13);
             }
 
-            _panelBgTex = MakeTex(new Color(0.08f, 0.09f, 0.12f, 0.90f));
-            _btnBgTex = MakeTex(new Color(0.18f, 0.20f, 0.26f, 0.95f));
-            _btnActiveBgTex = MakeTex(new Color(0.22f, 0.48f, 0.78f, 0.98f));
+            // AGA in-game UI palette: deep royal-blue header, clean silver-white cards/buttons, sky-cyan active tabs, crimson-magenta accents
+            _panelBgTex = MakeBorderedTex(new Color(0.11f, 0.14f, 0.21f, 0.92f), new Color(0.28f, 0.45f, 0.72f, 0.85f));
+            _btnBgTex = MakeBorderedTex(new Color(0.92f, 0.94f, 0.97f, 0.98f), new Color(0.68f, 0.74f, 0.84f, 1.00f));
+            _btnHoverBgTex = MakeBorderedTex(new Color(0.84f, 0.92f, 0.99f, 1.00f), new Color(0.12f, 0.62f, 0.92f, 1.00f));
+            _btnActiveBgTex = MakeBorderedTex(new Color(0.08f, 0.60f, 0.90f, 1.00f), new Color(0.45f, 0.86f, 1.00f, 1.00f));
+            _fieldBgTex = MakeBorderedTex(new Color(0.96f, 0.97f, 0.99f, 1.00f), new Color(0.55f, 0.64f, 0.76f, 1.00f));
 
             _panelStyle = new GUIStyle(GUI.skin.box)
             {
                 font = _cjkFont,
+                border = new RectOffset(2, 2, 2, 2),
                 normal = { background = _panelBgTex, textColor = Color.white },
                 padding = new RectOffset(12, 12, 10, 10)
             };
@@ -2534,7 +2676,7 @@ namespace AgaViewer.Viewer
                 fontSize = 15,
                 wordWrap = false,
                 clipping = TextClipping.Clip,
-                normal = { textColor = new Color(0.88f, 0.94f, 1f, 1f) }
+                normal = { textColor = new Color(0.96f, 0.98f, 1.00f, 1f) }
             };
 
             _labelStyle = new GUIStyle(GUI.skin.label)
@@ -2542,7 +2684,7 @@ namespace AgaViewer.Viewer
                 font = _cjkFont,
                 fontSize = 14,
                 wordWrap = true,
-                normal = { textColor = new Color(0.93f, 0.94f, 0.96f, 1f) }
+                normal = { textColor = new Color(0.95f, 0.96f, 0.99f, 1f) }
             };
 
             _smallLabelStyle = new GUIStyle(_labelStyle)
@@ -2550,17 +2692,18 @@ namespace AgaViewer.Viewer
                 fontSize = 13,
                 wordWrap = false,
                 clipping = TextClipping.Clip,
-                normal = { textColor = new Color(0.80f, 0.84f, 0.90f, 1f) }
+                normal = { textColor = new Color(0.80f, 0.87f, 0.96f, 1f) }
             };
 
             _btnStyle = new GUIStyle(GUI.skin.button)
             {
                 font = _cjkFont,
                 fontSize = 13,
+                border = new RectOffset(2, 2, 2, 2),
                 clipping = TextClipping.Clip,
                 alignment = TextAnchor.MiddleLeft,
-                normal = { background = _btnBgTex, textColor = new Color(0.95f, 0.96f, 0.99f, 1f) },
-                hover = { background = _btnActiveBgTex, textColor = Color.white },
+                normal = { background = _btnBgTex, textColor = new Color(0.14f, 0.18f, 0.26f, 1f) },
+                hover = { background = _btnHoverBgTex, textColor = new Color(0.06f, 0.25f, 0.48f, 1f) },
                 active = { background = _btnActiveBgTex, textColor = Color.white },
                 padding = new RectOffset(8, 8, 3, 3)
             };
@@ -2568,6 +2711,7 @@ namespace AgaViewer.Viewer
             _btnActiveStyle = new GUIStyle(_btnStyle)
             {
                 normal = { background = _btnActiveBgTex, textColor = Color.white },
+                hover = { background = _btnActiveBgTex, textColor = Color.white },
                 fontStyle = FontStyle.Bold
             };
 
@@ -2581,6 +2725,7 @@ namespace AgaViewer.Viewer
             _resetBtnActiveStyle = new GUIStyle(_resetBtnStyle)
             {
                 normal = { background = _btnActiveBgTex, textColor = Color.white },
+                hover = { background = _btnActiveBgTex, textColor = Color.white },
                 fontStyle = FontStyle.Bold
             };
 
@@ -2588,10 +2733,46 @@ namespace AgaViewer.Viewer
             {
                 font = _cjkFont,
                 fontSize = 12,
+                border = new RectOffset(2, 2, 2, 2),
+                normal = { background = _fieldBgTex, textColor = new Color(0.12f, 0.16f, 0.24f, 1f) },
+                focused = { background = _fieldBgTex, textColor = Color.black },
                 clipping = TextClipping.Clip
             };
 
             _stylesBuilt = true;
+        }
+
+        private void SyncCameraSkyboxMode()
+        {
+            if (_mainCamera == null) return;
+            if (_stageLoader != null && _stageLoader.StageSkyboxMaterial != null)
+            {
+                RenderSettings.skybox = _stageLoader.StageSkyboxMaterial;
+                _mainCamera.clearFlags = CameraClearFlags.Skybox;
+            }
+            else
+            {
+                RenderSettings.skybox = null;
+                _mainCamera.clearFlags = CameraClearFlags.SolidColor;
+                _mainCamera.backgroundColor = BgPresets[Mathf.Clamp(_bgPreset, 0, BgPresets.Length - 1)];
+            }
+        }
+
+        private static Texture2D MakeBorderedTex(Color fill, Color border, int size = 16)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Point;
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    bool isEdge = x == 0 || y == 0 || x == size - 1 || y == size - 1;
+                    tex.SetPixel(x, y, isEdge ? border : fill);
+                }
+            }
+            tex.Apply();
+            return tex;
         }
 
         private static Texture2D MakeTex(Color col)
@@ -2631,7 +2812,7 @@ namespace AgaViewer.Viewer
             GUILayout.BeginArea(_drawerRect, _panelStyle);
 
             GUILayout.BeginHorizontal(GUILayout.MaxWidth(innerW));
-            GUILayout.Label("Alice Gear Aegis", _headerStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(80));
+            GUILayout.Label("ALICE GEAR AEGIS // VIEWER", _headerStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(80));
             bool isBorderless = Screen.fullScreenMode == FullScreenMode.FullScreenWindow;
             if (GUILayout.Button(isBorderless ? "Window" : "Borderless", isBorderless ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(76), GUILayout.Height(24)))
                 ToggleBorderlessFullscreen();
@@ -2883,6 +3064,8 @@ namespace AgaViewer.Viewer
         private void ClearLoadedStage()
         {
             _stageLoader?.UnloadAll();
+            SyncCameraSkyboxMode();
+            ApplyLightPreset(0);
             if (_floorObj != null) _floorObj.SetActive(true);
             for (int i = 0; i < _slots.Count; i++)
             {
@@ -2898,7 +3081,7 @@ namespace AgaViewer.Viewer
             // Quick-Pick popular 3D scenes (including Mirror Dressing Room!)
             GUILayout.BeginHorizontal();
             GUILayout.Label("Quick:", _smallLabelStyle, GUILayout.Width(42));
-            if (GUILayout.Button("Mirror", _btnActiveStyle, GUILayout.Height(21))) LoadQuickStage("dstg1_", "gch_stage_0927");
+            if (GUILayout.Button("Mirror", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("dstg1_", "gch_stage_0927");
             if (GUILayout.Button("Office", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("hstg1_001_01", "hstg1_");
             if (GUILayout.Button("Hangar", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("hanger_stage", "gpup");
             if (GUILayout.Button("Fitting", _resetBtnStyle, GUILayout.Height(21))) LoadQuickStage("bg_accessory");
@@ -2909,7 +3092,7 @@ namespace AgaViewer.Viewer
             // Row 1: Primary 3D environments
             GUILayout.BeginHorizontal();
             DrawStageFilterBtn("Home", 1);
-            DrawStageFilterBtn("Sky BG", 2);
+            DrawStageFilterBtn("Sky/VN", 2);
             DrawStageFilterBtn("Battle", 3);
             DrawStageFilterBtn("Hangar", 4);
             GUILayout.EndHorizontal();
@@ -3175,6 +3358,306 @@ namespace AgaViewer.Viewer
                 _activeTab = tab;
         }
 
+        private AvatarAssembler.GearRecolorSettings GetActiveGearPaint()
+        {
+            switch (_gearPaintTarget)
+            {
+                case 1: return _assembler.ShotWeaponPaint;
+                case 2: return _assembler.MeleeWeaponPaint;
+                case 4: return _assembler.BottomGearPaint;
+                default: return _assembler.TopGearPaint;
+            }
+        }
+
+        private void SyncAndApplyGearPaint(AvatarAssembler.GearRecolorSettings src)
+        {
+            if (_gearPaintTarget == 0)
+            {
+                _assembler.ShotWeaponPaint.CopyFrom(src);
+                _assembler.MeleeWeaponPaint.CopyFrom(src);
+                _assembler.TopGearPaint.CopyFrom(src);
+                _assembler.BottomGearPaint.CopyFrom(src);
+            }
+            _assembler.ApplyGearRecolor();
+        }
+
+        private static Color GetChannelColor(AvatarAssembler.GearRecolorSettings p, int ch)
+        {
+            switch (ch)
+            {
+                case 1: return p.ColorB;
+                case 2: return p.ColorC;
+                case 3: return p.ColorD;
+                default: return p.ColorA;
+            }
+        }
+
+        private static void SetChannelColor(AvatarAssembler.GearRecolorSettings p, int ch, Color c)
+        {
+            switch (ch)
+            {
+                case 1: p.ColorB = c; break;
+                case 2: p.ColorC = c; break;
+                case 3: p.ColorD = c; break;
+                default: p.ColorA = c; break;
+            }
+        }
+
+        private void ApplyActressThemePreset(AvatarAssembler.GearRecolorSettings paint, Color imageCol, bool applyToAllSlots)
+        {
+            Color.RGBToHSV(imageCol, out float h, out float s, out float v);
+
+            // Harmonious 4-zone AGA mecha palette derived from the actress's official imageColor:
+            // A (Main Armor): Clean pearl/off-white subtly tinted by the actress's hue
+            float mainSat = s < 0.12f ? 0.04f : Mathf.Clamp(s * 0.20f, 0.06f, 0.22f);
+            Color colA = Color.HSVToRGB(h, mainSat, 0.93f);
+
+            // B (Sub Armor / Trim): The actress's vibrant signature color for accent plates & stripes
+            float subSat = s < 0.10f ? s : Mathf.Clamp(s * 1.05f, 0.45f, 0.95f);
+            float subVal = Mathf.Clamp(v, 0.45f, 0.92f);
+            Color colB = Color.HSVToRGB(h, subSat, subVal);
+
+            // C (Mechanical Frame / Joints): Deep harmonized gunmetal
+            float frameHue = (h + 0.04f) % 1f;
+            float frameSat = Mathf.Clamp(s * 0.25f, 0.08f, 0.24f);
+            Color colC = Color.HSVToRGB(frameHue, frameSat, 0.20f);
+
+            // D (Energy Glow / Thrusters): Luminous shifted accent glow
+            float glowHue = (h + 0.13f) % 1f;
+            Color colD = Color.HSVToRGB(glowHue, 0.88f, 1.00f);
+
+            paint.Enabled = true;
+            paint.ColorA = new Color(colA.r, colA.g, colA.b, 0.82f);
+            paint.ColorB = new Color(colB.r, colB.g, colB.b, 0.92f);
+            paint.ColorC = new Color(colC.r, colC.g, colC.b, 0.72f);
+            paint.ColorD = new Color(colD.r, colD.g, colD.b, 0.88f);
+            paint.HueShift = 0f;
+            paint.Saturation = 1f;
+            paint.Brightness = 1f;
+
+            if (applyToAllSlots)
+            {
+                _gearPaintTarget = 0; // All 全体 (Shot + Melee + Top + Btm)
+                _assembler.ShotWeaponPaint.CopyFrom(paint);
+                _assembler.MeleeWeaponPaint.CopyFrom(paint);
+                _assembler.TopGearPaint.CopyFrom(paint);
+                _assembler.BottomGearPaint.CopyFrom(paint);
+            }
+            _assembler.ApplyGearRecolor();
+        }
+
+        private void DrawGearPaintPanel()
+        {
+            if (_assembler == null) return;
+            if (_whiteTex == null) _whiteTex = MakeTex(Color.white);
+            EnsureCsPalette();
+
+            GUILayout.BeginVertical(GUI.skin.box);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("PAINT // カスタムカラー (AGA CS)", _headerStyle, GUILayout.ExpandWidth(true));
+            if (GUILayout.Button("Default", _resetBtnStyle, GUILayout.Width(54), GUILayout.Height(20)))
+            {
+                if (_gearPaintTarget == 0)
+                {
+                    _assembler.ShotWeaponPaint.Reset();
+                    _assembler.MeleeWeaponPaint.Reset();
+                    _assembler.TopGearPaint.Reset();
+                    _assembler.BottomGearPaint.Reset();
+                }
+                else
+                {
+                    GetActiveGearPaint().Reset();
+                }
+                _assembler.ApplyGearRecolor();
+                _statusText = "Reset gear/weapon paint to default";
+            }
+            GUILayout.EndHorizontal();
+
+            // Target selector: All (全体一括) / Shot / Melee / Top / Bottom
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("All 全体", _gearPaintTarget == 0 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21))) _gearPaintTarget = 0;
+            if (GUILayout.Button("Shot",     _gearPaintTarget == 1 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21))) _gearPaintTarget = 1;
+            if (GUILayout.Button("Melee",    _gearPaintTarget == 2 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21))) _gearPaintTarget = 2;
+            if (GUILayout.Button("Top",      _gearPaintTarget == 3 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21))) _gearPaintTarget = 3;
+            if (GUILayout.Button("Btm",      _gearPaintTarget == 4 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21))) _gearPaintTarget = 4;
+            GUILayout.EndHorizontal();
+
+            var paint = GetActiveGearPaint();
+            bool changed = false;
+            Color prevGuiCol = GUI.color;
+
+            // Enable + Protect Skin + Finish (Matte / Glossy / Metallic)
+            GUILayout.BeginHorizontal();
+            bool nextEnabled = GUILayout.Toggle(paint.Enabled, " Paint", GUILayout.Width(62));
+            if (nextEnabled != paint.Enabled) { paint.Enabled = nextEnabled; changed = true; }
+            bool nextSkin = GUILayout.Toggle(paint.ProtectSkin, " Keep Skin", GUILayout.Width(82));
+            if (nextSkin != paint.ProtectSkin) { paint.ProtectSkin = nextSkin; changed = true; }
+            if (GUILayout.Button("Matte",  paint.Finish == 0 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20))) { paint.Finish = 0; paint.Enabled = true; changed = true; }
+            if (GUILayout.Button("Glossy", paint.Finish == 1 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20))) { paint.Finish = 1; paint.Enabled = true; changed = true; }
+            if (GUILayout.Button("Metal",  paint.Finish == 2 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20))) { paint.Finish = 2; paint.Enabled = true; changed = true; }
+            GUILayout.EndHorizontal();
+
+            // 4 Color Channel Tabs: A (Main), B (Sub), C (Frame), D (Glow)
+            string[] chNames = { "A Main", "B Sub", "C Frame", "D Glow" };
+            GUILayout.BeginHorizontal();
+            for (int ch = 0; ch < 4; ch++)
+            {
+                Color c = GetChannelColor(paint, ch);
+                GUILayout.BeginHorizontal(GUILayout.Height(21));
+                Rect sw = GUILayoutUtility.GetRect(10f, 20f, GUILayout.Width(10f));
+                GUI.color = c.a > 0.01f ? new Color(c.r, c.g, c.b, 1f) : new Color(0.35f, 0.38f, 0.42f, 1f);
+                GUI.DrawTexture(sw, _whiteTex);
+                GUI.color = prevGuiCol;
+                if (GUILayout.Button(chNames[ch], _gearPaintChannel == ch ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                    _gearPaintChannel = ch;
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.EndHorizontal();
+
+            // Active Actress Own Color Preset (アクトレスカラー)
+            string activeActId = _assembler.CurrentBody?.actressId ?? _assembler.CurrentTopGear?.actressId ?? _assembler.CurrentBottomGear?.actressId;
+            string activeActName = _assembler.CurrentBody?.actressName ?? "Actress";
+            if (!string.IsNullOrEmpty(activeActId) && _catalog != null && _catalog.TryGetActressColor(activeActId, out Color ownCol))
+            {
+                GUILayout.BeginHorizontal();
+                Rect ownSw = GUILayoutUtility.GetRect(22f, 22f, GUILayout.Width(22f));
+                GUI.color = ownCol;
+                GUI.DrawTexture(ownSw, _whiteTex);
+                GUI.color = prevGuiCol;
+                if (GUILayout.Button($"★ アクトレスカラー: {activeActName} (All 4)", _btnActiveStyle, GUILayout.Height(22)))
+                {
+                    ApplyActressThemePreset(paint, ownCol, applyToAllSlots: true);
+                    _statusText = $"Applied {activeActName} 4-zone actress theme to all gear & weapons";
+                }
+                GUILayout.EndHorizontal();
+            }
+
+            // AGA CS Numbered Color Palette Grid (10 cols x 6 rows, Page 1: 00-59, Page 2: 60-119)
+            GUILayout.BeginHorizontal();
+            GUILayout.Label($"Palette ({chNames[_gearPaintChannel]}):", _smallLabelStyle, GUILayout.ExpandWidth(true));
+            if (GUILayout.Button("00-59",  _gearPalettePage == 0 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(52), GUILayout.Height(19))) _gearPalettePage = 0;
+            if (GUILayout.Button("60-119", _gearPalettePage == 1 ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(56), GUILayout.Height(19))) _gearPalettePage = 1;
+            GUILayout.EndHorizontal();
+
+            int pageBase = _gearPalettePage * 60;
+            for (int r = 0; r < 6; r++)
+            {
+                GUILayout.BeginHorizontal();
+                for (int c = 0; c < 10; c++)
+                {
+                    int idx = pageBase + r * 10 + c;
+                    Color tileCol = _csPaletteColors[idx];
+                    GUI.backgroundColor = tileCol;
+                    Color prevContent = GUI.contentColor;
+                    float luma = tileCol.r * 0.299f + tileCol.g * 0.587f + tileCol.b * 0.114f;
+                    GUI.contentColor = luma > 0.55f ? Color.black : Color.white;
+                    if (GUILayout.Button(idx.ToString(), _resetBtnStyle, GUILayout.Height(19)))
+                    {
+                        Color cur = GetChannelColor(paint, _gearPaintChannel);
+                        float str = cur.a > 0.05f ? cur.a : (_gearPaintChannel == 0 ? 0.85f : 0.75f);
+                        SetChannelColor(paint, _gearPaintChannel, new Color(tileCol.r, tileCol.g, tileCol.b, str));
+                        paint.Enabled = true;
+                        changed = true;
+                    }
+                    GUI.contentColor = prevContent;
+                }
+                GUI.backgroundColor = Color.white;
+                GUILayout.EndHorizontal();
+            }
+
+            // Metallic 520-524 row
+            GUILayout.BeginHorizontal();
+            for (int m = 0; m < CsMetallicPresets.Length; m++)
+            {
+                var mp = CsMetallicPresets[m];
+                GUI.backgroundColor = mp.Col;
+                Color prevContent = GUI.contentColor;
+                float luma = mp.Col.r * 0.299f + mp.Col.g * 0.587f + mp.Col.b * 0.114f;
+                GUI.contentColor = luma > 0.55f ? Color.black : Color.white;
+                if (GUILayout.Button($"{mp.Id} {mp.Name}", _resetBtnStyle, GUILayout.Height(20)))
+                {
+                    Color cur = GetChannelColor(paint, _gearPaintChannel);
+                    float str = cur.a > 0.05f ? cur.a : 0.88f;
+                    SetChannelColor(paint, _gearPaintChannel, new Color(mp.Col.r, mp.Col.g, mp.Col.b, str));
+                    paint.Finish = 2;
+                    paint.Enabled = true;
+                    changed = true;
+                }
+                GUI.contentColor = prevContent;
+            }
+            GUI.backgroundColor = Color.white;
+            GUILayout.EndHorizontal();
+
+            // All Actresses Official ImageColor Picker
+            if (_catalog != null && _catalog.ActressColors != null && _catalog.ActressColors.Count > 0)
+            {
+                if (GUILayout.Button(_gearActressPaletteOpen
+                    ? $"Hide All Actress Colors ({_catalog.ActressColors.Count}) ▲"
+                    : $"All Actress Colors ({_catalog.ActressColors.Count}) ▼", _resetBtnStyle, GUILayout.Height(21)))
+                {
+                    _gearActressPaletteOpen = !_gearActressPaletteOpen;
+                }
+
+                if (_gearActressPaletteOpen)
+                {
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("Filter:", _smallLabelStyle, GUILayout.Width(40));
+                    _gearColorSearch = GUILayout.TextField(_gearColorSearch ?? string.Empty, _textFieldStyle);
+                    GUILayout.EndHorizontal();
+
+                    string q = (_gearColorSearch ?? string.Empty).Trim();
+                    _gearColorScroll = GUILayout.BeginScrollView(_gearColorScroll, GUILayout.Height(110));
+                    int shown = 0;
+                    for (int i = 0; i < _catalog.ActressColors.Count; i++)
+                    {
+                        var ac = _catalog.ActressColors[i];
+                        if (!string.IsNullOrEmpty(q) &&
+                            ac.actressName.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0 &&
+                            ac.actressId.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+
+                        if (shown % 2 == 0) GUILayout.BeginHorizontal();
+                        Rect sw = GUILayoutUtility.GetRect(12f, 20f, GUILayout.Width(12f));
+                        GUI.color = ac.color;
+                        GUI.DrawTexture(sw, _whiteTex);
+                        GUI.color = prevGuiCol;
+                        if (GUILayout.Button(ac.actressName, _resetBtnStyle, GUILayout.Height(20)))
+                        {
+                            ApplyActressThemePreset(paint, ac.color, applyToAllSlots: true);
+                            _statusText = $"Applied {ac.actressName} 4-zone actress theme to all gear & weapons";
+                        }
+                        shown++;
+                        if (shown % 2 == 0) GUILayout.EndHorizontal();
+                    }
+                    if (shown % 2 != 0) GUILayout.EndHorizontal();
+                    GUILayout.EndScrollView();
+                }
+            }
+
+            // Active Channel RGB + Strength sliders
+            Color chCol = GetChannelColor(paint, _gearPaintChannel);
+            float cR = chCol.r, cG = chCol.g, cB = chCol.b, cA = chCol.a;
+            changed |= DrawSliderWithReset($"{chNames[_gearPaintChannel]} R", ref cR, 0f, 1f, 1f);
+            changed |= DrawSliderWithReset($"{chNames[_gearPaintChannel]} G", ref cG, 0f, 1f, 1f);
+            changed |= DrawSliderWithReset($"{chNames[_gearPaintChannel]} B", ref cB, 0f, 1f, 1f);
+            changed |= DrawSliderWithReset($"{chNames[_gearPaintChannel]} Str", ref cA, 0f, 1f, _gearPaintChannel == 0 ? 0.85f : 0f);
+            SetChannelColor(paint, _gearPaintChannel, new Color(cR, cG, cB, cA));
+
+            // HSV Fine-Tune
+            changed |= DrawSliderWithReset("Hue Shift", ref paint.HueShift, -180f, 180f, 0f);
+            changed |= DrawSliderWithReset("Saturation", ref paint.Saturation, 0f, 2f, 1f);
+            changed |= DrawSliderWithReset("Brightness", ref paint.Brightness, 0.4f, 1.6f, 1f);
+
+            if (changed)
+            {
+                if (!paint.Enabled && (cA > 0.01f || Mathf.Abs(paint.HueShift) > 0.5f || Mathf.Abs(paint.Saturation - 1f) > 0.01f || Mathf.Abs(paint.Brightness - 1f) > 0.01f))
+                    paint.Enabled = true;
+                SyncAndApplyGearPaint(paint);
+            }
+
+            GUILayout.EndVertical();
+        }
+
         private void DrawPartsTab()
         {
             if (_assembler == null) return;
@@ -3217,8 +3700,9 @@ namespace AgaViewer.Viewer
             }
             GUILayout.EndHorizontal();
 
-            // Top / Bottom Gear Open & Close Switch (drives native ctrl_arm1_* k01..k04 & ctrl_leg1_* l01..l04 controllers)
-            if (_assembler.CurrentTopGear != null || _assembler.CurrentBottomGear != null)
+            // Top / Bottom Gear Open & Close Switch + AGA CS Gear/Weapon Paint
+            if (_assembler.CurrentTopGear != null || _assembler.CurrentBottomGear != null ||
+                _assembler.CurrentShotWeapon != null || _assembler.CurrentMeleeWeapon != null)
             {
                 GUILayout.BeginHorizontal();
                 if (_assembler.CurrentTopGear != null)
@@ -3257,7 +3741,12 @@ namespace AgaViewer.Viewer
                         MarkSceneDirty();
                     }
                 }
+                if (GUILayout.Button(_gearPaintOpen ? "Paint ▲" : "Paint ▼", _gearPaintOpen ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(64), GUILayout.Height(21)))
+                    _gearPaintOpen = !_gearPaintOpen;
                 GUILayout.EndHorizontal();
+
+                if (_gearPaintOpen)
+                    DrawGearPaintPanel();
             }
 
             for (int row = 0; row < 2; row++)
@@ -3340,6 +3829,51 @@ namespace AgaViewer.Viewer
                             MarkSceneDirty();
                         }
                         GUILayout.EndHorizontal();
+                    }
+
+                    // Per-slot Accessory Position / Rotation / Scale Fine-Tune
+                    var activeAcc = _assembler.GetAccessorySlot(_activeAccessorySlot);
+                    var accOff = _assembler.GetAccessoryOffset(_activeAccessorySlot);
+                    if (activeAcc != null && accOff != null)
+                    {
+                        GUILayout.BeginHorizontal();
+                        if (GUILayout.Button(_accAdjustOpen
+                            ? $"Adjust Acc #{_activeAccessorySlot + 1} ▲"
+                            : $"Adjust Acc #{_activeAccessorySlot + 1} (Pos/Rot/Scale) ▼",
+                            _accAdjustOpen ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                        {
+                            _accAdjustOpen = !_accAdjustOpen;
+                        }
+                        if (GUILayout.Button("Reset", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(20)))
+                        {
+                            accOff.Reset();
+                            _assembler.ApplyAccessoryOffset(_activeAccessorySlot);
+                            MarkSceneDirty();
+                        }
+                        GUILayout.EndHorizontal();
+
+                        if (_accAdjustOpen)
+                        {
+                            GUILayout.BeginVertical(GUI.skin.box);
+                            bool accChg = false;
+                            float px = accOff.Position.x, py = accOff.Position.y, pz = accOff.Position.z;
+                            float rx = accOff.Rotation.x, ry = accOff.Rotation.y, rz = accOff.Rotation.z;
+                            accChg |= DrawSliderWithReset("Pos X (L/R)", ref px, -0.20f, 0.20f, 0f);
+                            accChg |= DrawSliderWithReset("Pos Y (U/D)", ref py, -0.20f, 0.20f, 0f);
+                            accChg |= DrawSliderWithReset("Pos Z (F/B)", ref pz, -0.20f, 0.20f, 0f);
+                            accChg |= DrawSliderWithReset("Rot X (Pitch)", ref rx, -45f, 45f, 0f);
+                            accChg |= DrawSliderWithReset("Rot Y (Yaw)", ref ry, -45f, 45f, 0f);
+                            accChg |= DrawSliderWithReset("Rot Z (Roll)", ref rz, -45f, 45f, 0f);
+                            accChg |= DrawSliderWithReset("Scale", ref accOff.Scale, 0.50f, 1.60f, 1f);
+                            if (accChg)
+                            {
+                                accOff.Position = new Vector3(px, py, pz);
+                                accOff.Rotation = new Vector3(rx, ry, rz);
+                                _assembler.ApplyAccessoryOffset(_activeAccessorySlot);
+                                MarkSceneDirty();
+                            }
+                            GUILayout.EndVertical();
+                        }
                     }
                 }
             }
@@ -4795,6 +5329,7 @@ namespace AgaViewer.Viewer
                 SaveSceneNow();
             ClearAllSlots();
             _stageLoader?.UnloadAll();
+            SyncCameraSkyboxMode();
             _bundles?.Dispose();
         }
     }

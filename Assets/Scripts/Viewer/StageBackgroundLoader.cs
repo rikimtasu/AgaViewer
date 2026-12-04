@@ -34,6 +34,7 @@ namespace AgaViewer.Viewer
 
         public IndexedStage CurrentStage { get; private set; }
         public IndexedStage CurrentSkyBg { get; private set; }
+        public Material StageSkyboxMaterial { get; private set; }
         public GameObject StageRoot => _stageRoot;
         public bool HasStage => _stageRoot != null;
         public bool HasSkyBg => _skyBgRoot != null;
@@ -107,6 +108,7 @@ namespace AgaViewer.Viewer
 
             ResetStageTransform();
             ApplyStageShaders(_stageRoot);
+            DiscoverAndApplyStageSkybox(bundle, _stageRoot);
             SetupPlanarMirrors(_stageRoot);
             DiscoverSpawnSpots();
 
@@ -481,6 +483,13 @@ namespace AgaViewer.Viewer
                 _stageRoot = null;
             }
 
+            if (StageSkyboxMaterial != null)
+            {
+                if (RenderSettings.skybox == StageSkyboxMaterial)
+                    RenderSettings.skybox = null;
+                StageSkyboxMaterial = null;
+            }
+
             if (!string.IsNullOrEmpty(_loadedBundleFile))
             {
                 if (_loadedBundleFile != _loadedSkyBundleFile)
@@ -569,6 +578,75 @@ namespace AgaViewer.Viewer
             }
         }
 
+        private void DiscoverAndApplyStageSkybox(AssetBundle bundle, GameObject root)
+        {
+            StageSkyboxMaterial = null;
+            Material candidate = null;
+
+            if (root != null)
+            {
+                foreach (var ms in root.GetComponentsInChildren<MapSetting>(true))
+                {
+                    if (ms != null && ms.skyboxMaterial != null)
+                    {
+                        candidate = ms.skyboxMaterial;
+                        break;
+                    }
+                }
+
+                if (candidate == null)
+                {
+                    foreach (var sb in root.GetComponentsInChildren<Skybox>(true))
+                    {
+                        if (sb != null && sb.material != null)
+                        {
+                            candidate = sb.material;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (candidate == null && bundle != null)
+            {
+                var mats = bundle.LoadAllAssets<Material>();
+                if (mats != null)
+                {
+                    foreach (var m in mats)
+                    {
+                        if (m == null) continue;
+                        string mn = m.name.ToLowerInvariant();
+                        string sn = m.shader != null ? m.shader.name.ToLowerInvariant() : string.Empty;
+                        if (sn.Contains("skybox") || mn.EndsWith("_sky") || m.HasProperty("_FrontTex"))
+                        {
+                            candidate = m;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (candidate != null)
+            {
+                Shader skySh = Resources.Load<Shader>("Shaders/BattleSkybox6Sided")
+                            ?? Shader.Find("AgaViewer/BattleSkybox6Sided")
+                            ?? Shader.Find("Skybox/6 Sided");
+                if (skySh != null)
+                    candidate.shader = skySh;
+
+                Texture front = candidate.HasProperty("_FrontTex") ? candidate.GetTexture("_FrontTex") : null;
+                Texture back  = candidate.HasProperty("_BackTex")  ? candidate.GetTexture("_BackTex")  : null;
+                Texture left  = candidate.HasProperty("_LeftTex")  ? candidate.GetTexture("_LeftTex")  : null;
+                Texture right = candidate.HasProperty("_RightTex") ? candidate.GetTexture("_RightTex") : null;
+                Texture up    = candidate.HasProperty("_UpTex")    ? candidate.GetTexture("_UpTex")    : null;
+                Texture down  = candidate.HasProperty("_DownTex")  ? candidate.GetTexture("_DownTex")  : null;
+
+                StageSkyboxMaterial = candidate;
+                RenderSettings.skybox = candidate;
+                Debug.Log($"[AgaViewer][Skybox] Applied '{candidate.name}' shader='{candidate.shader?.name}' F={front != null} B={back != null} L={left != null} R={right != null} U={up != null} D={down != null}");
+            }
+        }
+
         private void ApplyStageShaders(GameObject root)
         {
             bool isOpenGLCore = SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.OpenGLCore;
@@ -601,6 +679,18 @@ namespace AgaViewer.Viewer
                             Material trailMat = new Material(psr.trailMaterial);
                             AnimationEffectPlayer.FixFxMaterial(trailMat, _bundles, null);
                             psr.trailMaterial = trailMat;
+                        }
+                        continue;
+                    }
+
+                    bool isSkyboxMat = currLower.Contains("skybox") || mat.HasProperty("_FrontTex") || mat.HasProperty("_BackTex");
+                    if (isSkyboxMat)
+                    {
+                        if (mat.shader == null || currName == "Hidden/InternalErrorShader" || !mat.shader.isSupported)
+                        {
+                            Shader skySh = Shader.Find("AgaViewer/BattleSkybox6Sided") ?? Shader.Find("Skybox/6 Sided");
+                            if (skySh != null)
+                                mat.shader = skySh;
                         }
                         continue;
                     }

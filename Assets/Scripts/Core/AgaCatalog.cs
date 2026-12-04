@@ -114,6 +114,14 @@ namespace AgaViewer.Core
     }
 
     [Serializable]
+    public sealed class ActressColorPreset
+    {
+        public string actressId;
+        public string actressName;
+        public Color color;
+    }
+
+    [Serializable]
     internal sealed class CatalogCacheFile
     {
         public string assetDir;
@@ -126,6 +134,7 @@ namespace AgaViewer.Core
         public List<IndexedBgmTrack> bgmTracks = new List<IndexedBgmTrack>();
         public List<IndexedEffect> effects = new List<IndexedEffect>();
         public List<ActressHomePoseEntry> actressHomePoses = new List<ActressHomePoseEntry>();
+        public List<ActressColorPreset> actressColors = new List<ActressColorPreset>();
         public List<DynamicEffectRule> dynamicEffectRules = new List<DynamicEffectRule>();
     }
 
@@ -145,6 +154,8 @@ namespace AgaViewer.Core
         public List<IndexedBgmTrack> BgmTracks { get; private set; } = new List<IndexedBgmTrack>();
         public List<IndexedEffect> Effects { get; private set; } = new List<IndexedEffect>();
         public List<DynamicEffectRule> DynamicEffectRules { get; private set; } = new List<DynamicEffectRule>();
+        public List<ActressColorPreset> ActressColors { get; private set; } = new List<ActressColorPreset>();
+        private readonly Dictionary<string, Color> _actressColorMap = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
         private List<ActressHomePoseEntry> _actressHomePoseList = new List<ActressHomePoseEntry>();
         private readonly Dictionary<string, string> _actressHomePoseMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedEffect> _effectById = new Dictionary<string, IndexedEffect>(StringComparer.OrdinalIgnoreCase);
@@ -153,11 +164,12 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, IndexedPart> _firstFaceByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedPart> _firstHairByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
 
-        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v9.json");
+        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v12.json");
 
         private sealed class MasterNameBank
         {
             public readonly Dictionary<string, string> ActressByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, Color> ActressColorByNum = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<uint, (string num, string name)> ActressByHash = new Dictionary<uint, (string, string)>();
             public readonly Dictionary<string, (string name, string faceId, string hairId, string actressNum)> CostumeMeta = new Dictionary<string, (string, string, string, string)>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> HairVariantName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -252,12 +264,38 @@ namespace AgaViewer.Core
             _actressHomePoseList.Clear();
             foreach (var kv in bank.ActressHomeN01Variant)
                 _actressHomePoseList.Add(new ActressHomePoseEntry { actressId = kv.Key, n01Variant = kv.Value });
+            ActressColors.Clear();
+            foreach (var kv in bank.ActressColorByNum)
+            {
+                string an = bank.ActressByNum.TryGetValue(kv.Key, out string nm) ? nm : $"#{kv.Key}";
+                ActressColors.Add(new ActressColorPreset { actressId = kv.Key, actressName = an, color = kv.Value });
+            }
+            ActressColors.Sort((a, b) => string.Compare(a.actressId, b.actressId, StringComparison.OrdinalIgnoreCase));
 
-            // Index parts (batch ~16 per frame so UI stays responsive)
+            // Multi-threaded parallel batch peek of ALL bundles in pure C# (50-100x faster than main-thread LoadFromStream)
+            var batchFiles = new List<string>(totalWork);
+            for (int i = 0; i < partEntries.Count; i++) batchFiles.Add(partEntries[i].FileName);
+            for (int i = 0; i < clipEntries.Count; i++) batchFiles.Add(clipEntries[i].FileName);
+            for (int i = 0; i < stageEntries.Count; i++) batchFiles.Add(stageEntries[i].FileName);
+            for (int i = 0; i < cutDemoEntries.Count; i++) batchFiles.Add(cutDemoEntries[i].FileName);
+            for (int i = 0; i < dynEffectEntries.Count; i++) batchFiles.Add(dynEffectEntries[i].FileName);
+            for (int i = 0, c = 0; i < effectEntries.Count && c < fxSampleCap; i += fxStride, c++)
+                batchFiles.Add(effectEntries[i].FileName);
+
+            Dictionary<string, string[]> peekedMap = null;
+            yield return bundles.PeekAssetNamesBatchAsync(
+                batchFiles,
+                (pDone, pTotal) => onProgress?.Invoke($"Fast-scanning bundles ({pDone}/{pTotal})...", 0.18f + 0.62f * ((float)pDone / Math.Max(1, pTotal))),
+                map => peekedMap = map);
+
+            string[] GetPeeked(string fn) =>
+                (peekedMap != null && peekedMap.TryGetValue(fn, out string[] arr) && arr != null) ? arr : Array.Empty<string>();
+
+            // Index parts (pure in-memory from parallel batch peek)
             for (int i = 0; i < partEntries.Count; i++)
             {
                 var entry = partEntries[i];
-                string[] assetNames = bundles.PeekAssetNames(entry.FileName);
+                string[] assetNames = GetPeeked(entry.FileName);
                 foreach (string ap in assetNames)
                 {
                     if (!ap.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
@@ -318,9 +356,9 @@ namespace AgaViewer.Core
                 }
 
                 done++;
-                if ((i & 15) == 0)
+                if ((i & 255) == 0)
                 {
-                    onProgress?.Invoke($"Indexing avatar parts ({i + 1}/{partEntries.Count})...", 0.18f + 0.50f * ((float)done / totalWork));
+                    onProgress?.Invoke($"Indexing avatar parts ({i + 1}/{partEntries.Count})...", 0.80f + 0.06f * ((float)done / totalWork));
                     yield return null;
                 }
             }
@@ -329,7 +367,7 @@ namespace AgaViewer.Core
             for (int i = 0; i < clipEntries.Count; i++)
             {
                 var entry = clipEntries[i];
-                string[] assetNames = bundles.PeekAssetNames(entry.FileName);
+                string[] assetNames = GetPeeked(entry.FileName);
                 var anims = assetNames.Where(a => a.EndsWith(".anim", StringComparison.OrdinalIgnoreCase)).OrderBy(a => a).ToArray();
                 if (anims.Length > 0)
                 {
@@ -354,9 +392,9 @@ namespace AgaViewer.Core
                 }
 
                 done++;
-                if ((i & 15) == 0)
+                if ((i & 255) == 0)
                 {
-                    onProgress?.Invoke($"Indexing animation clips ({i + 1}/{clipEntries.Count})...", 0.18f + 0.72f * ((float)done / totalWork));
+                    onProgress?.Invoke($"Indexing animation clips ({i + 1}/{clipEntries.Count})...", 0.86f + 0.05f * ((float)done / totalWork));
                     yield return null;
                 }
             }
@@ -366,7 +404,7 @@ namespace AgaViewer.Core
             for (int i = 0; i < stageEntries.Count; i++)
             {
                 var entry = stageEntries[i];
-                string[] assetNames = bundles.PeekAssetNames(entry.FileName);
+                string[] assetNames = GetPeeked(entry.FileName);
                 var prefabs = assetNames
                     .Where(a => a.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
                     .ToList();
@@ -404,9 +442,9 @@ namespace AgaViewer.Core
                 }
 
                 done++;
-                if ((i & 15) == 0)
+                if ((i & 255) == 0)
                 {
-                    onProgress?.Invoke($"Indexing 3D stages ({i + 1}/{stageEntries.Count})...", 0.18f + 0.80f * ((float)done / totalWork));
+                    onProgress?.Invoke($"Indexing 3D stages ({i + 1}/{stageEntries.Count})...", 0.91f + 0.04f * ((float)done / totalWork));
                     yield return null;
                 }
             }
@@ -415,7 +453,7 @@ namespace AgaViewer.Core
             for (int i = 0; i < cutDemoEntries.Count; i++)
             {
                 var entry = cutDemoEntries[i];
-                string[] assetNames = bundles.PeekAssetNames(entry.FileName);
+                string[] assetNames = GetPeeked(entry.FileName);
                 string prefabPath = assetNames.FirstOrDefault(a => a.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase));
                 string[] anims = assetNames.Where(a => a.EndsWith(".anim", StringComparison.OrdinalIgnoreCase)).OrderBy(a => a).ToArray();
                 if (!string.IsNullOrEmpty(prefabPath) || anims.Length > 0)
@@ -439,9 +477,9 @@ namespace AgaViewer.Core
                 }
 
                 done++;
-                if ((i & 15) == 0)
+                if ((i & 255) == 0)
                 {
-                    onProgress?.Invoke($"Indexing cutscene demos ({i + 1}/{cutDemoEntries.Count})...", 0.18f + 0.65f * ((float)done / totalWork));
+                    onProgress?.Invoke($"Indexing cutscene demos ({i + 1}/{cutDemoEntries.Count})...", 0.95f + 0.02f * ((float)done / totalWork));
                     yield return null;
                 }
             }
@@ -450,7 +488,7 @@ namespace AgaViewer.Core
             for (int i = 0; i < dynEffectEntries.Count; i++)
             {
                 var entry = dynEffectEntries[i];
-                string[] assetNames = bundles.PeekAssetNames(entry.FileName);
+                string[] assetNames = GetPeeked(entry.FileName);
                 string prefabPath = assetNames.FirstOrDefault(a => a.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase));
                 if (!string.IsNullOrEmpty(prefabPath))
                 {
@@ -470,7 +508,7 @@ namespace AgaViewer.Core
             for (int i = 0; i < effectEntries.Count && fxInspected < fxSampleCap; i += fxStride)
             {
                 var entry = effectEntries[i];
-                string[] assetNames = bundles.PeekAssetNames(entry.FileName);
+                string[] assetNames = GetPeeked(entry.FileName);
                 string prefabPath = assetNames.FirstOrDefault(a => a.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase));
                 if (!string.IsNullOrEmpty(prefabPath))
                 {
@@ -744,6 +782,24 @@ namespace AgaViewer.Core
                 if (string.IsNullOrEmpty(entries[i].Directory)) unmappedCount++;
             if (unmappedCount == 0) yield break;
 
+            var unmappedFiles = new List<string>(unmappedCount);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var e = entries[i];
+                if (!string.IsNullOrEmpty(e.Directory)) continue;
+                if (string.Equals(e.FileName, AssetBundleManager.ShaderBundleFileName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(e.FileName, AssetBundleManager.SharedAvatarBundleFileName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(e.FileName, AssetBundleManager.MasterTableBundleFileName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                unmappedFiles.Add(e.FileName);
+            }
+
+            Dictionary<string, string[]> unmappedPeek = null;
+            yield return bundles.PeekAssetNamesBatchAsync(
+                unmappedFiles,
+                (pDone, pTotal) => onProgress?.Invoke($"Classifying flat bundle list ({pDone}/{pTotal})...", 0.03f + 0.05f * ((float)pDone / Math.Max(1, pTotal))),
+                map => unmappedPeek = map);
+
             int checkedCount = 0;
             int classifiedCount = 0;
             int failedPeekCount = 0;
@@ -758,7 +814,7 @@ namespace AgaViewer.Core
                     string.Equals(e.FileName, AssetBundleManager.MasterTableBundleFileName, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                string[] assets = bundles.PeekAssetNames(e.FileName);
+                string[] assets = (unmappedPeek != null && unmappedPeek.TryGetValue(e.FileName, out string[] arr)) ? arr : null;
                 if (assets != null && assets.Length > 0)
                 {
                     string inferred = InferCatalogDirFromAssetPaths(assets);
@@ -780,11 +836,6 @@ namespace AgaViewer.Core
                 }
 
                 checkedCount++;
-                if ((checkedCount & 15) == 0)
-                {
-                    onProgress?.Invoke($"Classifying flat bundle list ({checkedCount}/{unmappedCount})...", 0.03f + 0.05f * ((float)checkedCount / Math.Max(1, unmappedCount)));
-                    yield return null;
-                }
             }
 
             AgaDebugLog.Info("Classify", $"Flat classification complete: checked={checkedCount}, classified={classifiedCount}, unreadable={failedPeekCount}.");
@@ -1079,12 +1130,38 @@ namespace AgaViewer.Core
             m = Regex.Match(parentDir, @"^anim_(\d+)$", RegexOptions.IgnoreCase);
             if (m.Success && int.TryParse(m.Groups[1].Value, out int animNum))
             {
+                string kind = animNum >= 600 ? "SP Pack" : "Battle Pack";
+                bool looksShot = false, looksMelee = false;
+                for (int ci = 0; ci < clipPaths.Length; ci++)
+                {
+                    string fn = Path.GetFileNameWithoutExtension(clipPaths[ci]);
+                    if (fn.StartsWith("anim_a", StringComparison.OrdinalIgnoreCase)) looksShot = true;
+                    else if (fn.StartsWith("anim_c", StringComparison.OrdinalIgnoreCase) || fn.StartsWith("anim_d", StringComparison.OrdinalIgnoreCase)) looksMelee = true;
+                }
+                string inferredType = looksShot && !looksMelee ? "Shot" : (looksMelee && !looksShot ? "Melee" : string.Empty);
+
                 string style = bank.AnimTypeLabel.TryGetValue(animNum, out string lbl) ? lbl : null;
                 if (!string.IsNullOrEmpty(style))
                 {
-                    string kind = animNum >= 900 ? "SP Pack" : "Battle Pack";
+                    if (animNum < 600 && !string.IsNullOrEmpty(inferredType) &&
+                        !style.StartsWith("Rifle", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("Bazooka", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("Dual", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("Sniper", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("2H Sword", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("Two-Handed", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("Hammer", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("Lance", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("1H Blade", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("One-Handed", StringComparison.OrdinalIgnoreCase) &&
+                        !style.StartsWith("CQC", StringComparison.OrdinalIgnoreCase))
+                    {
+                        style = $"{inferredType} — {style}";
+                    }
                     return $"{kind} #{animNum:D3}: {style} ({parentDir}, {count} clips)";
                 }
+                if (!string.IsNullOrEmpty(inferredType))
+                    return $"{kind} #{animNum:D3}: {inferredType} Style ({parentDir}, {count} clips)";
             }
 
             // 2. skill_anim_arm_XXX / skill_anim_leg_XXX (Top/Bottom Gear Active Skills)
@@ -1172,8 +1249,8 @@ namespace AgaViewer.Core
                     return $"[Sky/BG] Frontier Backdrop ({stem})";
                 if (dir == "hd/enigma/bg")
                     return $"[Sky/BG] Enigma Backdrop ({stem})";
-                string skyName = DescribeHomeBg(stem);
-                return $"[Home Sky/BG] {skyName} ({stem})";
+                string skyName = DescribeHomeBg(stem, out bool isSkyDome);
+                return isSkyDome ? $"[Home Sky/BG] {skyName} ({stem})" : $"[VN / Story BG] {skyName} ({stem})";
             }
 
             if (cat == StageCategory.BattleStage)
@@ -1236,10 +1313,11 @@ namespace AgaViewer.Core
             return "Standard";
         }
 
-        private static string DescribeHomeBg(string stem)
+        private static string DescribeHomeBg(string stem, out bool isSkyDome)
         {
             string[] segs = stem.Split('_');
             string id = segs.Length >= 2 ? segs[1] : stem;
+            isSkyDome = true;
             switch (id)
             {
                 case "001": return "Clear Day Sky (Tokyo Shard)";
@@ -1251,7 +1329,9 @@ namespace AgaViewer.Core
                 case "027": return "Special Event Sky #027";
                 case "036": return "Special Event Sky #036";
                 case "998": return "Neutral Backdrop Dome";
-                default: return $"Sky Backdrop #{id}";
+                default:
+                    isSkyDome = false;
+                    return $"VN / Story Backdrop #{id}";
             }
         }
 
@@ -1272,7 +1352,7 @@ namespace AgaViewer.Core
                 case "007": theme = "Asteroid Planet Field — Numinous Glow"; break;
                 case "010": theme = "Orbital Shuttle & Planets"; break;
                 case "011": theme = "Shattered Colony Debris"; break;
-                case "013": theme = "Overcast Sky Sector"; break;
+                case "013": theme = "Daytime Sky Sector (Summer Sky)"; break;
                 case "015": theme = "Industrial Plant / Factory Shard"; break;
                 case "016": theme = "Space Battleship Sector"; break;
                 case "017": theme = "High-Altitude Space Corridor A"; break;
@@ -1281,12 +1361,14 @@ namespace AgaViewer.Core
                 case "020": theme = "Outer Planet Orbit B"; break;
                 case "021": theme = "Luminous Asteroid Belt A"; break;
                 case "022": theme = "Luminous Asteroid Belt B"; break;
-                case "023": theme = "Emerald Nebula Ruins"; break;
-                case "024": theme = "Neon Starless Space"; break;
+                case "023": theme = "Emerald Nebula Ruins A"; break;
+                case "024": theme = "Emerald Nebula Ruins B"; break;
                 case "025": theme = "Colony Wreckage Sector A"; break;
                 case "026": theme = "Colony Wreckage Sector B"; break;
+                case "027": theme = "Moonlit Night Sky Sector"; break;
                 case "028": theme = "High-Speed Space Zone"; break;
                 case "029": theme = "Cyber Grid Arena"; break;
+                case "030": theme = "Ocean Horizon — Blue Sky"; break;
                 default: theme = $"Battle Sector #{group}"; break;
             }
             return theme + variant;
@@ -1326,10 +1408,11 @@ namespace AgaViewer.Core
                 var photoBgTbl = LoadTable(tableBundle, "assets/photo_background.json.bytes");
                 var photoBgMsgTbl = LoadTable(tableBundle, "assets/photo_background_message.json.bytes");
 
-                // 1. Actresses: number ("001") + CRC32("actress_001_001") -> Japanese name
+                // 1. Actresses: number ("001") + CRC32("actress_001_001") -> Japanese name & official imageColor
                 if (actressTbl != null && actressMsg != null)
                 {
                     int colName = actressTbl.GetColumnIndex("name");
+                    int colColor = actressTbl.GetColumnIndex("imageColor");
                     int colJp = actressMsg.GetColumnIndex("jp");
                     foreach (string key in actressTbl.RowKeys)
                     {
@@ -1343,6 +1426,13 @@ namespace AgaViewer.Core
                         bank.ActressByHash[hash] = (num, jp);
                         if (!string.IsNullOrEmpty(num) && !bank.ActressByNum.ContainsKey(num))
                             bank.ActressByNum[num] = jp;
+
+                        if (!string.IsNullOrEmpty(num) && !bank.ActressColorByNum.ContainsKey(num) &&
+                            colColor >= 0 && cells != null && colColor < cells.Length &&
+                            TryParseRgbCell(cells[colColor], out Color imgCol))
+                        {
+                            bank.ActressColorByNum[num] = imgCol;
+                        }
                     }
                 }
 
@@ -1880,6 +1970,47 @@ namespace AgaViewer.Core
             return MsgPackTableReader.Parse(ta.bytes);
         }
 
+        public bool TryGetActressColor(string actressId, out Color color)
+        {
+            if (!string.IsNullOrEmpty(actressId) && _actressColorMap.TryGetValue(actressId, out color))
+                return true;
+            color = Color.white;
+            return false;
+        }
+
+        private static bool TryParseRgbCell(object cell, out Color col)
+        {
+            col = Color.white;
+            if (cell is string s && !string.IsNullOrWhiteSpace(s))
+            {
+                string trimmed = s.Trim().Trim('[', ']');
+                string[] parts = trimmed.Split(',');
+                if (parts.Length >= 3 &&
+                    int.TryParse(parts[0].Trim(), out int r) &&
+                    int.TryParse(parts[1].Trim(), out int g) &&
+                    int.TryParse(parts[2].Trim(), out int b))
+                {
+                    if (r == 0 && g == 0 && b == 0) return false;
+                    col = new Color(Mathf.Clamp01(r / 255f), Mathf.Clamp01(g / 255f), Mathf.Clamp01(b / 255f), 1f);
+                    return true;
+                }
+            }
+            if (cell is object[] arr && arr.Length >= 3)
+            {
+                try
+                {
+                    int r = Convert.ToInt32(arr[0]);
+                    int g = Convert.ToInt32(arr[1]);
+                    int b = Convert.ToInt32(arr[2]);
+                    if (r == 0 && g == 0 && b == 0) return false;
+                    col = new Color(Mathf.Clamp01(r / 255f), Mathf.Clamp01(g / 255f), Mathf.Clamp01(b / 255f), 1f);
+                    return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
         private void RebuildLookups()
         {
             PartsByCategory.Clear();
@@ -1924,6 +2055,16 @@ namespace AgaViewer.Core
                 {
                     if (entry != null && !string.IsNullOrEmpty(entry.actressId) && !string.IsNullOrEmpty(entry.n01Variant))
                         _actressHomePoseMap[entry.actressId] = entry.n01Variant;
+                }
+            }
+
+            _actressColorMap.Clear();
+            if (ActressColors != null)
+            {
+                foreach (var ac in ActressColors)
+                {
+                    if (ac != null && !string.IsNullOrEmpty(ac.actressId) && !_actressColorMap.ContainsKey(ac.actressId))
+                        _actressColorMap[ac.actressId] = ac.color;
                 }
             }
 
@@ -2230,6 +2371,7 @@ namespace AgaViewer.Core
                 BgmTracks = data.bgmTracks ?? new List<IndexedBgmTrack>();
                 Effects = data.effects ?? new List<IndexedEffect>();
                 _actressHomePoseList = data.actressHomePoses ?? new List<ActressHomePoseEntry>();
+                ActressColors = data.actressColors ?? new List<ActressColorPreset>();
                 DynamicEffectRules = data.dynamicEffectRules ?? new List<DynamicEffectRule>();
                 return true;
             }
@@ -2255,6 +2397,7 @@ namespace AgaViewer.Core
                     bgmTracks = BgmTracks,
                     effects = Effects,
                     actressHomePoses = _actressHomePoseList,
+                    actressColors = ActressColors,
                     dynamicEffectRules = DynamicEffectRules
                 };
                 File.WriteAllText(IndexCachePath, JsonUtility.ToJson(data));
