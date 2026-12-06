@@ -21,7 +21,7 @@ namespace AgaViewer.Viewer
         public float PanSensitivity = 0.0022f;
         public float ZoomSensitivity = 1.6f;
 
-        // UUUv5 Free-Roam Camera, Smooth Damping & Hand-Held Shake
+        // Free-Roam Camera, Smooth Damping & Hand-Held Shake
         public bool FreeCamMode;
         public float FreeCamSpeed = 2.4f;
         public float CameraDamping = 0.0f;      // 0 = instant, up to 0.92 = cinematic smooth

@@ -198,28 +198,49 @@ namespace AgaViewer.Core
             summary.CommonExtManifestName = extPath != null ? Path.GetFileName(extPath) : string.Empty;
             summary.Revision = ManifestReader.ExtractRevision(commonPath ?? extPath);
 
-            // Index all existing non-empty local files once
-            var localSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-            try
-            {
-                foreach (string f in Directory.EnumerateFiles(assetDir, "*", SearchOption.AllDirectories))
+            // Run directory scan (using DirectoryInfo so Win32 FindNextFile gives lengths with zero extra stat syscalls)
+            // and both manifest decrypt/parse passes concurrently across CPU cores.
+            var localSizes = new Dictionary<string, long>(32768, StringComparer.OrdinalIgnoreCase);
+            List<ManifestReader.ManifestEntry> commonEntries = null;
+            List<ManifestReader.ManifestEntry> extEntries = null;
+
+            Parallel.Invoke(
+                () =>
                 {
                     try
                     {
-                        long len = new FileInfo(f).Length;
-                        if (len > 0)
-                            localSizes[Path.GetFileName(f)] = len;
+                        var rootDi = new DirectoryInfo(assetDir);
+                        foreach (FileInfo fi in rootDi.EnumerateFiles("*", SearchOption.AllDirectories))
+                        {
+                            try
+                            {
+                                long len = fi.Length;
+                                if (len > 0)
+                                    localSizes[fi.Name] = len;
+                            }
+                            catch { }
+                        }
                     }
                     catch { }
-                }
-            }
-            catch { }
+                },
+                () =>
+                {
+                    if (!string.IsNullOrEmpty(commonPath))
+                    {
+                        try { commonEntries = ManifestReader.ParseAllEntries(commonPath); } catch { }
+                    }
+                },
+                () =>
+                {
+                    if (!string.IsNullOrEmpty(extPath))
+                    {
+                        try { extEntries = ManifestReader.ParseAllEntries(extPath); } catch { }
+                    }
+                });
 
-            var allEntries = new List<ManifestReader.ManifestEntry>();
-            if (!string.IsNullOrEmpty(commonPath))
-                allEntries.AddRange(ManifestReader.ParseAllEntries(commonPath));
-            if (!string.IsNullOrEmpty(extPath))
-                allEntries.AddRange(ManifestReader.ParseAllEntries(extPath));
+            var allEntries = new List<ManifestReader.ManifestEntry>((commonEntries?.Count ?? 0) + (extEntries?.Count ?? 0));
+            if (commonEntries != null) allEntries.AddRange(commonEntries);
+            if (extEntries != null) allEntries.AddRange(extEntries);
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < allEntries.Count; i++)
@@ -466,19 +487,17 @@ namespace AgaViewer.Core
             TotalBytes = 0;
             StatusMessage = $"Scanning missing bundles for {actressName} ({actressId})...";
 
-            // Build match prefixes: chr1/fce1/hir1/arm1/leg1/shw1/fiw1/spa1/acs1 for this actress + owned gear/weapon stems
+            // Build match prefixes: ONLY prefixes where seg[1] is genuinely an actress ID
+            // (chr1, fce1, hir1, spa1/spa, ver1) + exact owned gear/weapon/accessory stems passed in.
+            // Do NOT add arm1/leg1/shw1/fiw1/acs1 with actressId because their seg[1] is a series ID, not an actress ID.
             var matchPrefixes = new List<string>
             {
                 $"chr1_{actressId}_",
                 $"fce1_{actressId}_",
                 $"hir1_{actressId}_",
-                $"arm1_{actressId}_",
-                $"leg1_{actressId}_",
-                $"shw1_{actressId}_",
-                $"fiw1_{actressId}_",
                 $"spa1_{actressId}_",
                 $"spa_{actressId}_",
-                $"acs1_{actressId}_"
+                $"ver1_{actressId}_"
             };
             if (extraOwnedPrefixes != null)
             {

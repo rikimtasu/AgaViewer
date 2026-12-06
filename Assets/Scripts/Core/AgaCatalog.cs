@@ -30,12 +30,18 @@ namespace AgaViewer.Core
         public string displayName;  // localized Japanese name + partId
         public string actressId;    // e.g. 052 (when actress-owned)
         public string actressName;  // e.g. 吾妻 楓
+        public string actressReading; // Official kana reading (e.g. あがつま かえで) for name sorting
+        public string actressRoma;    // Official romaji name (e.g. Agatsuma Kaede) for search
+        public string subTag;         // e.g. "Rifle", "Bazooka", "2H Sword", "SP"
+        public string releaseDate;    // YYYY-MM-DD when known from master tables
+        public long releaseOrder;     // Sortable chronological key (explicit date or chronological ID fallback)
         public string defaultFaceId;
         public string defaultHairId;
         public string bundleFile;   // <md5>.unity3d
         public string assetPath;    // assets/assetbundle/hd/avatar/parts/...prefab
         public PartCategory category;
         public bool isOptionalPart; // *_opt.prefab
+        public bool isUnimplemented; // COLOPL dummy / placeholder model (ダミーモデル)
     }
 
     [Serializable]
@@ -164,11 +170,15 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, IndexedPart> _firstFaceByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedPart> _firstHairByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
 
-        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v14.json");
+        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v16.json");
 
         private sealed class MasterNameBank
         {
             public readonly Dictionary<string, string> ActressByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, string> ActressReadingByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, string> ActressRomaByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, string> ActressReleaseDateByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, string> PartReleaseDateByModel = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, Color> ActressColorByNum = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<uint, (string num, string name)> ActressByHash = new Dictionary<uint, (string, string)>();
             public readonly Dictionary<string, (string name, string faceId, string hairId, string actressNum)> CostumeMeta = new Dictionary<string, (string, string, string, string)>(StringComparer.OrdinalIgnoreCase);
@@ -283,10 +293,12 @@ namespace AgaViewer.Core
                 batchFiles.Add(effectEntries[i].FileName);
 
             Dictionary<string, string[]> peekedMap = null;
+            var dummyFlags = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             yield return bundles.PeekAssetNamesBatchAsync(
                 batchFiles,
                 (pDone, pTotal) => onProgress?.Invoke($"Fast-scanning bundles ({pDone}/{pTotal})...", 0.18f + 0.62f * ((float)pDone / Math.Max(1, pTotal))),
-                map => peekedMap = map);
+                map => peekedMap = map,
+                dummyFlags);
 
             string[] GetPeeked(string fn) =>
                 (peekedMap != null && peekedMap.TryGetValue(fn, out string[] arr) && arr != null) ? arr : Array.Empty<string>();
@@ -338,7 +350,21 @@ namespace AgaViewer.Core
                     if (string.IsNullOrEmpty(actressName) && !string.IsNullOrEmpty(actressNum) && bank.ActressByNum.TryGetValue(actressNum, out string an))
                         actressName = an;
 
-                    string display = FormatPartDisplayName(fileStem, cat, isOpt, actressName, itemName, subTag);
+                    string actressReading = string.Empty;
+                    string actressRoma = string.Empty;
+                    if (!string.IsNullOrEmpty(actressNum))
+                    {
+                        bank.ActressReadingByNum.TryGetValue(actressNum, out actressReading);
+                        bank.ActressRomaByNum.TryGetValue(actressNum, out actressRoma);
+                    }
+                    if (string.IsNullOrEmpty(actressReading))
+                        actressReading = actressName;
+
+                    string relDate = ResolvePartReleaseDate(fileStem, actressNum, bank);
+                    long relOrder = ComputePartReleaseOrder(fileStem, cat, actressNum, relDate);
+                    bool isUnimplemented = dummyFlags.TryGetValue(entry.FileName, out bool isDum) && isDum;
+
+                    string display = FormatPartDisplayName(fileStem, cat, isOpt, actressName, itemName, subTag, isUnimplemented);
 
                     AllParts.Add(new IndexedPart
                     {
@@ -346,12 +372,18 @@ namespace AgaViewer.Core
                         displayName = display,
                         actressId = actressNum,
                         actressName = actressName,
+                        actressReading = actressReading ?? string.Empty,
+                        actressRoma = actressRoma ?? string.Empty,
+                        subTag = subTag ?? string.Empty,
+                        releaseDate = relDate ?? string.Empty,
+                        releaseOrder = relOrder,
                         defaultFaceId = defFace,
                         defaultHairId = defHair,
                         bundleFile = entry.FileName,
                         assetPath = ap,
                         category = cat,
-                        isOptionalPart = isOpt
+                        isOptionalPart = isOpt,
+                        isUnimplemented = isUnimplemented
                     });
                 }
 
@@ -1101,7 +1133,8 @@ namespace AgaViewer.Core
             bool isOpt,
             string actressName,
             string itemName,
-            string subTag)
+            string subTag,
+            bool isUnimplemented = false)
         {
             string tag = string.Empty;
             if (!string.IsNullOrEmpty(subTag))
@@ -1109,13 +1142,15 @@ namespace AgaViewer.Core
             else if (isOpt)
                 tag = " [Sub-Part]";
 
+            string unimpPrefix = isUnimplemented ? "[Unimplemented] " : string.Empty;
+
             if (!string.IsNullOrEmpty(actressName) && !string.IsNullOrEmpty(itemName))
-                return $"{actressName} — {itemName}{tag} ({fileStem})";
+                return $"{actressName} — {unimpPrefix}{itemName}{tag} ({fileStem})";
             if (!string.IsNullOrEmpty(itemName))
-                return $"{itemName}{tag} ({fileStem})";
+                return $"{unimpPrefix}{itemName}{tag} ({fileStem})";
             if (!string.IsNullOrEmpty(actressName))
-                return $"{actressName}{tag} ({fileStem})";
-            return $"{cat}{tag} ({fileStem})";
+                return $"{actressName} — {unimpPrefix}{cat}{tag} ({fileStem})";
+            return $"{unimpPrefix}{cat}{tag} ({fileStem})";
         }
 
         private static string BuildClipPackDisplayName(string parentDir, string[] clipPaths, MasterNameBank bank)
@@ -1419,10 +1454,13 @@ namespace AgaViewer.Core
                 var photoBgTbl = LoadTable(tableBundle, "assets/photo_background.json.bytes");
                 var photoBgMsgTbl = LoadTable(tableBundle, "assets/photo_background_message.json.bytes");
 
-                // 1. Actresses: number ("001") + CRC32("actress_001_001") -> Japanese name & official imageColor
+                // 1. Actresses: number ("001") + CRC32("actress_001_001") -> Japanese name, kana reading, romaji & official imageColor
                 if (actressTbl != null && actressMsg != null)
                 {
                     int colName = actressTbl.GetColumnIndex("name");
+                    int colReading = actressTbl.GetColumnIndex("reading");
+                    int colRuby = actressTbl.GetColumnIndex("ruby");
+                    int colRoma = actressTbl.GetColumnIndex("roma");
                     int colColor = actressTbl.GetColumnIndex("imageColor");
                     int colJp = actressMsg.GetColumnIndex("jp");
                     foreach (string key in actressTbl.RowKeys)
@@ -1438,6 +1476,27 @@ namespace AgaViewer.Core
                         if (!string.IsNullOrEmpty(num) && !bank.ActressByNum.ContainsKey(num))
                             bank.ActressByNum[num] = jp;
 
+                        if (!string.IsNullOrEmpty(num) && !bank.ActressReadingByNum.ContainsKey(num))
+                        {
+                            string readKey = MsgPackTableReader.ReadCellString(cells, colReading);
+                            string readVal = !string.IsNullOrEmpty(readKey) ? ReadMsgJp(actressMsg, readKey, colJp) : string.Empty;
+                            if (string.IsNullOrEmpty(readVal))
+                            {
+                                string rubyKey = MsgPackTableReader.ReadCellString(cells, colRuby);
+                                readVal = !string.IsNullOrEmpty(rubyKey) ? ReadMsgJp(actressMsg, rubyKey, colJp) : string.Empty;
+                            }
+                            if (!string.IsNullOrEmpty(readVal))
+                                bank.ActressReadingByNum[num] = readVal;
+                        }
+
+                        if (!string.IsNullOrEmpty(num) && !bank.ActressRomaByNum.ContainsKey(num))
+                        {
+                            string romaKey = MsgPackTableReader.ReadCellString(cells, colRoma);
+                            string romaVal = !string.IsNullOrEmpty(romaKey) ? ReadMsgJp(actressMsg, romaKey, colJp) : string.Empty;
+                            if (!string.IsNullOrEmpty(romaVal))
+                                bank.ActressRomaByNum[num] = romaVal;
+                        }
+
                         if (!string.IsNullOrEmpty(num) && !bank.ActressColorByNum.ContainsKey(num) &&
                             colColor >= 0 && cells != null && colColor < cells.Length &&
                             TryParseRgbCell(cells[colColor], out Color imgCol))
@@ -1446,6 +1505,64 @@ namespace AgaViewer.Core
                         }
                     }
                 }
+
+                // 1b. Actress & Part release dates (photo_actress, costume_style, equipment/weapon recipes & color variants)
+                var photoActressTbl = LoadTable(tableBundle, "assets/photo_actress.json.bytes");
+                if (photoActressTbl != null)
+                {
+                    int paRelCol = photoActressTbl.GetColumnIndex("releaseDateTime");
+                    foreach (string key in photoActressTbl.RowKeys)
+                    {
+                        if (!key.StartsWith("exactress_", StringComparison.OrdinalIgnoreCase)) continue;
+                        string[] segs = key.Split('_');
+                        if (segs.Length < 3) continue;
+                        string aNum = segs[1];
+                        var cells = photoActressTbl.GetRowCells(key);
+                        string rawDt = MsgPackTableReader.ReadCellString(cells, paRelCol);
+                        if (TryParseGameDate(rawDt, out string ymd, out _))
+                        {
+                            // Prefer base (_001) debut date, otherwise earliest known variant date
+                            if (segs[2] == "001")
+                                bank.ActressReleaseDateByNum[aNum] = ymd;
+                            else
+                                TrySetEarliestDate(bank.ActressReleaseDateByNum, aNum, ymd);
+                        }
+                    }
+                }
+
+                var costumeDateByHash = new Dictionary<uint, string>();
+                var costumeStyleTbl = LoadTable(tableBundle, "assets/costume_style.json.bytes");
+                if (costumeStyleTbl != null)
+                {
+                    int csCosCol = costumeStyleTbl.GetColumnIndex("costumeId");
+                    int csRelCol = costumeStyleTbl.GetColumnIndex("releaseAt");
+                    foreach (string key in costumeStyleTbl.RowKeys)
+                    {
+                        var cells = costumeStyleTbl.GetRowCells(key);
+                        string rawDt = MsgPackTableReader.ReadCellString(cells, csRelCol);
+                        if (!TryParseGameDate(rawDt, out string ymd, out _)) continue;
+                        uint cosHash = MsgPackTableReader.ReadCellUInt(cells, csCosCol);
+                        if (cosHash != 0u)
+                            TrySetEarliestDate(costumeDateByHash, cosHash, ymd);
+                        else
+                        {
+                            string cosStr = MsgPackTableReader.ReadCellString(cells, csCosCol);
+                            if (!string.IsNullOrEmpty(cosStr))
+                                TrySetEarliestDate(bank.PartReleaseDateByModel, cosStr, ymd);
+                        }
+                    }
+                }
+
+                var equipDateByHash = new Dictionary<uint, string>();
+                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/equipment_recipe.json.bytes"), "remodelId", "startAt", equipDateByHash);
+                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/equipment_recipe_change_attribute.json.bytes"), "remodelId", "startAt", equipDateByHash);
+                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/equip_gear_color.json.bytes"), "overridePartsId", "releaseFrom", equipDateByHash);
+
+                var weaponDateByHash = new Dictionary<uint, string>();
+                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/weapon_recipe.json.bytes"), "remodelId", "startAt", weaponDateByHash);
+                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/weapon_recipe_change_attribute.json.bytes"), "remodelId", "startAt", weaponDateByHash);
+                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/weapon_gear_color.json.bytes"), "weaponId", "releaseFrom", weaponDateByHash);
+                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/weapon_gear_color.json.bytes"), "overrideAttachId", "releaseFrom", weaponDateByHash);
 
                 // 2. Costumes (chr1_*) + reverse variant names for non-default Hair & Face
                 if (costumeTbl != null)
@@ -1469,6 +1586,9 @@ namespace AgaViewer.Core
                         string actressNum = ExtractActressNumber(actressId);
 
                         bank.CostumeMeta[key] = (jpName, faceId, hairId, actressNum);
+
+                        if (costumeDateByHash.TryGetValue(MsgPackTableReader.ComputeCrc32(key), out string cosDate))
+                            TrySetEarliestDate(bank.PartReleaseDateByModel, key, cosDate);
 
                         if (!string.IsNullOrEmpty(jpName))
                         {
@@ -1515,6 +1635,9 @@ namespace AgaViewer.Core
                         }
 
                         bank.ModelMeta[modelName] = (jpName, actNum, actName, string.Empty);
+
+                        if (equipDateByHash.TryGetValue(MsgPackTableReader.ComputeCrc32(key), out string eqDate))
+                            TrySetEarliestDate(bank.PartReleaseDateByModel, modelName, eqDate);
 
                         // Store 2-segment prefix (e.g. arm1_093 -> gear name) for skill_anim_arm_093 labeling
                         string[] segs = modelName.Split('_');
@@ -1614,6 +1737,11 @@ namespace AgaViewer.Core
                         string modelName = attToModel.TryGetValue(attId, out string mn) ? mn : attId;
                         if (!bank.ModelMeta.ContainsKey(modelName))
                             bank.ModelMeta[modelName] = (jpName, actNum, actName, subtype);
+
+                        if (weaponDateByHash.TryGetValue(MsgPackTableReader.ComputeCrc32(key), out string wDate))
+                            TrySetEarliestDate(bank.PartReleaseDateByModel, modelName, wDate);
+                        else if (weaponDateByHash.TryGetValue(MsgPackTableReader.ComputeCrc32(attId), out string waDate))
+                            TrySetEarliestDate(bank.PartReleaseDateByModel, modelName, waDate);
                     }
                 }
 
@@ -1981,6 +2109,121 @@ namespace AgaViewer.Core
             return MsgPackTableReader.Parse(ta.bytes);
         }
 
+        private static void CollectRecipeDatesByHash(MsgPackTableReader tbl, string idColName, string dateColName, Dictionary<uint, string> target)
+        {
+            if (tbl == null || target == null) return;
+            int idCol = tbl.GetColumnIndex(idColName);
+            int dtCol = tbl.GetColumnIndex(dateColName);
+            if (idCol < 0 || dtCol < 0) return;
+
+            foreach (string key in tbl.RowKeys)
+            {
+                var cells = tbl.GetRowCells(key);
+                string rawDt = MsgPackTableReader.ReadCellString(cells, dtCol);
+                if (!TryParseGameDate(rawDt, out string ymd, out _)) continue;
+
+                uint idHash = MsgPackTableReader.ReadCellUInt(cells, idCol);
+                if (idHash != 0u)
+                {
+                    TrySetEarliestDate(target, idHash, ymd);
+                }
+                else
+                {
+                    string idStr = MsgPackTableReader.ReadCellString(cells, idCol);
+                    if (!string.IsNullOrEmpty(idStr))
+                        TrySetEarliestDate(target, MsgPackTableReader.ComputeCrc32(idStr), ymd);
+                }
+            }
+        }
+
+        private static readonly Regex GameDateRegex = new Regex(@"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", RegexOptions.Compiled);
+
+        private static bool TryParseGameDate(string raw, out string ymd, out int ymdInt)
+        {
+            ymd = string.Empty;
+            ymdInt = 0;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+
+            Match m = GameDateRegex.Match(raw);
+            if (!m.Success) return false;
+
+            if (!int.TryParse(m.Groups[1].Value, out int year) ||
+                !int.TryParse(m.Groups[2].Value, out int month) ||
+                !int.TryParse(m.Groups[3].Value, out int day))
+                return false;
+
+            // Ignore sentinel placeholder dates like 2000-01-01 and 2100-01-01
+            if (year < 2017 || year > 2035 || month < 1 || month > 12 || day < 1 || day > 31)
+                return false;
+
+            ymd = $"{year:D4}-{month:D2}-{day:D2}";
+            ymdInt = year * 10000 + month * 100 + day;
+            return true;
+        }
+
+        private static void TrySetEarliestDate<TKey>(Dictionary<TKey, string> map, TKey key, string ymd)
+        {
+            if (string.IsNullOrEmpty(ymd)) return;
+            if (!map.TryGetValue(key, out string existing) || string.CompareOrdinal(ymd, existing) < 0)
+                map[key] = ymd;
+        }
+
+        private static string ResolvePartReleaseDate(string fileStem, string actressNum, MasterNameBank bank)
+        {
+            if (bank == null) return string.Empty;
+            if (!string.IsNullOrEmpty(fileStem))
+            {
+                if (bank.PartReleaseDateByModel.TryGetValue(fileStem, out string exact))
+                    return exact;
+                string[] segs = fileStem.Split('_');
+                if (segs.Length >= 3)
+                {
+                    string prefix3 = $"{segs[0]}_{segs[1]}_{segs[2]}";
+                    if (bank.PartReleaseDateByModel.TryGetValue(prefix3, out string p3))
+                        return p3;
+                }
+            }
+            if (!string.IsNullOrEmpty(actressNum) && bank.ActressReleaseDateByNum.TryGetValue(actressNum, out string actDate))
+                return actDate;
+            return string.Empty;
+        }
+
+        private static long ComputePartReleaseOrder(string fileStem, PartCategory cat, string actressNum, string releaseDate)
+        {
+            int seqHint = 0;
+            int actInt = int.TryParse(actressNum, out int ai) ? ai : 0;
+            string[] segs = (fileStem ?? string.Empty).Split('_');
+            int seg1 = segs.Length >= 2 && int.TryParse(segs[1], out int s1) ? s1 : 0;
+            int seg2 = segs.Length >= 3 && int.TryParse(segs[2], out int s2) ? s2 : 0;
+            int seg3 = segs.Length >= 4 && int.TryParse(segs[3], out int s3) ? s3 : 0;
+
+            if (TryParseGameDate(releaseDate, out _, out int ymdInt))
+            {
+                seqHint = (cat == PartCategory.Body ? seg2 * 10 + seg3 : seg1 * 10 + seg2) % 10000;
+                return (long)ymdInt * 10000L + Math.Max(0, seqHint);
+            }
+
+            // Chronological ID fallback for pre-2022/launch-era models without an explicit table date:
+            // stays strictly below 20190000*10000 so items with explicit dates sort accurately relative to launch items.
+            long fallbackBase = 20180101L * 10000L;
+            switch (cat)
+            {
+                case PartCategory.Body:
+                    // Costume number (seg2) progresses chronologically across updates; actress ID breaks ties
+                    return fallbackBase + (long)seg2 * 10000L + actInt * 10L + seg3;
+                case PartCategory.Accessory:
+                    // Accessory numeric ID (seg1) increases monotonically as accessories are added
+                    return fallbackBase + (long)seg1 * 100L + seg2;
+                case PartCategory.TopGear:
+                case PartCategory.BottomGear:
+                case PartCategory.ShotWeapon:
+                case PartCategory.MeleeWeapon:
+                    return fallbackBase + (long)seg1 * 1000L + seg2 * 10L + seg3;
+                default:
+                    return fallbackBase + (long)actInt * 1000L + seg2 * 10L + seg3;
+            }
+        }
+
         public bool TryGetActressColor(string actressId, out Color color)
         {
             if (!string.IsNullOrEmpty(actressId) && _actressColorMap.TryGetValue(actressId, out color))
@@ -2046,7 +2289,7 @@ namespace AgaViewer.Core
                     sortOrder = 14; return "Hatsune Miku";
                 case 664: case 665:
                     sortOrder = 15; return "Code Geass";
-                case 682:
+                case 682: case 683:
                     sortOrder = 16; return "Magical Girl Lyrical Nanoha";
                 default:
                     sortOrder = 17; return "Other Collaborations";

@@ -5,7 +5,7 @@ using UnityEngine;
 namespace AgaViewer.Viewer
 {
     /// <summary>
-    /// UUUv5-inspired Camera Paths ("Dolly Cam") controller.
+    /// Camera Paths ("Dolly Cam") controller.
     /// Records camera keyframes (Position, Rotation, Roll, FoV) and smoothly plays back
     /// Catmull-Rom spline camera trajectories using unscaled time (works even during Timestop!).
     /// </summary>

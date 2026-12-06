@@ -552,7 +552,8 @@ namespace AgaViewer.Core
         public IEnumerator PeekAssetNamesBatchAsync(
             IReadOnlyList<string> fileNames,
             Action<int, int> onProgress,
-            Action<Dictionary<string, string[]>> onComplete)
+            Action<Dictionary<string, string[]>> onComplete,
+            Dictionary<string, bool> dummyFlagsOut = null)
         {
             var result = new Dictionary<string, string[]>(fileNames.Count, StringComparer.OrdinalIgnoreCase);
             if (fileNames == null || fileNames.Count == 0)
@@ -596,13 +597,17 @@ namespace AgaViewer.Core
             }
 
             string[][] rawOut = new string[total][];
+            bool[] dummyOut = dummyFlagsOut != null ? new bool[total] : null;
             int doneCount = 0;
 
             Task bgTask = Task.Run(() =>
             {
                 Parallel.For(0, total, idx =>
                 {
-                    rawOut[idx] = UnityFsContainerPeeker.TryPeekContainerPaths(workPaths[idx]);
+                    if (dummyOut != null)
+                        rawOut[idx] = UnityFsContainerPeeker.TryPeekContainerPaths(workPaths[idx], out dummyOut[idx]);
+                    else
+                        rawOut[idx] = UnityFsContainerPeeker.TryPeekContainerPaths(workPaths[idx]);
                     Interlocked.Increment(ref doneCount);
                 });
             });
@@ -622,6 +627,8 @@ namespace AgaViewer.Core
                 if (rawOut[i] != null)
                 {
                     result[workKeys[i]] = rawOut[i];
+                    if (dummyOut != null && dummyOut[i])
+                        dummyFlagsOut[workKeys[i]] = true;
                 }
                 else
                 {

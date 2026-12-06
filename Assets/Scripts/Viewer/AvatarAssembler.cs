@@ -256,6 +256,7 @@ namespace AgaViewer.Viewer
             CharacterRoot.name = bodyPart.partId;
             CharacterRoot.transform.position = Vector3.zero;
             CharacterRoot.transform.rotation = Quaternion.identity;
+            MarkIfRuntimeDummy(CharacterRoot, bodyPart);
 
             AliceAvatar = CharacterRoot.GetComponent<AliceAvatar>();
             if (AliceAvatar != null)
@@ -311,6 +312,58 @@ namespace AgaViewer.Viewer
             RefreshPhysics();
             OnAvatarChanged?.Invoke();
             onStatus?.Invoke($"Loaded {bodyPart.displayName}");
+        }
+
+        private static void MarkIfRuntimeDummy(GameObject root, IndexedPart part)
+        {
+            if (root == null || part == null || part.isUnimplemented) return;
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                if (r is SkinnedMeshRenderer smr && smr.sharedMesh != null &&
+                    UnityFsContainerPeeker.IsDummyAssetName(smr.sharedMesh.name))
+                {
+                    FlagPartUnimplemented(part);
+                    return;
+                }
+                if (r is MeshRenderer)
+                {
+                    var mf = r.GetComponent<MeshFilter>();
+                    if (mf != null && mf.sharedMesh != null &&
+                        UnityFsContainerPeeker.IsDummyAssetName(mf.sharedMesh.name))
+                    {
+                        FlagPartUnimplemented(part);
+                        return;
+                    }
+                }
+                var mats = r.sharedMaterials;
+                if (mats == null) continue;
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    var m = mats[i];
+                    if (m == null) continue;
+                    if (UnityFsContainerPeeker.IsDummyAssetName(m.name) ||
+                        (m.mainTexture != null && UnityFsContainerPeeker.IsDummyAssetName(m.mainTexture.name)))
+                    {
+                        FlagPartUnimplemented(part);
+                        return;
+                    }
+                }
+            }
+        }
+
+        private static void FlagPartUnimplemented(IndexedPart part)
+        {
+            part.isUnimplemented = true;
+            if (string.IsNullOrEmpty(part.displayName) ||
+                part.displayName.IndexOf("[Unimplemented]", StringComparison.OrdinalIgnoreCase) >= 0)
+                return;
+
+            string prefix = !string.IsNullOrEmpty(part.actressName) ? part.actressName + " — " : null;
+            if (prefix != null && part.displayName.StartsWith(prefix, StringComparison.Ordinal))
+                part.displayName = prefix + "[Unimplemented] " + part.displayName.Substring(prefix.Length);
+            else
+                part.displayName = "[Unimplemented] " + part.displayName;
         }
 
         public void RefreshPhysics()
@@ -441,6 +494,7 @@ namespace AgaViewer.Viewer
                 onStatus?.Invoke($"Failed to load {part.partId}");
                 yield break;
             }
+            MarkIfRuntimeDummy(prefab, part);
 
             var spawned = new List<GameObject>();
             _attachedAccessorySlots[slot] = spawned;
@@ -538,6 +592,7 @@ namespace AgaViewer.Viewer
                 onStatus?.Invoke($"Failed to load {part.partId}");
                 yield break;
             }
+            MarkIfRuntimeDummy(prefab, part);
 
             var spawned = new List<GameObject>();
             _attachedParts[part.category] = spawned;

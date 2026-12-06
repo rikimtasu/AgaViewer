@@ -171,17 +171,17 @@ namespace AgaViewer.Viewer
         private static readonly FaceExpressionPreset[] FacePresets =
         {
             new FaceExpressionPreset { Label = "Neutral", CheekBlush = 0f, Shapes = Array.Empty<(string, float)>() },
-            new FaceExpressionPreset { Label = "Smile", CheekBlush = 0.15f, Shapes = new[] { ("brow_joy", 35f), ("mouth_smile", 85f) } },
-            new FaceExpressionPreset { Label = "Happy", CheekBlush = 0.30f, Shapes = new[] { ("brow_joy", 80f), ("eyes_joy", 100f), ("mouth_joy", 90f) } },
-            new FaceExpressionPreset { Label = "Shy / Blush", CheekBlush = 0.75f, Shapes = new[] { ("brow_sad", 45f), ("eyes_left", 40f), ("mouth_smile", 35f) } },
+            new FaceExpressionPreset { Label = "Smile", CheekBlush = 0.15f, Shapes = new[] { ("brow_joy", 50f), ("mouth_smile", 100f) } },
+            new FaceExpressionPreset { Label = "Happy", CheekBlush = 0.30f, Shapes = new[] { ("brow_joy", 100f), ("eyes_joy", 100f), ("mouth_joy", 100f) } },
+            new FaceExpressionPreset { Label = "Shy / Blush", CheekBlush = 0.75f, Shapes = new[] { ("brow_sad", 45f), ("eyes_left", 40f), ("mouth_smile", 100f) } },
             new FaceExpressionPreset { Label = "Embarrassed", CheekBlush = 0.85f, Shapes = new[] { ("brow_sad", 70f), ("eyes_wobbly", 100f), ("mouth_paku1", 45f) } },
-            new FaceExpressionPreset { Label = "Angry", CheekBlush = 0f, Shapes = new[] { ("brow_angry", 100f), ("mouth_sad", 65f) } },
-            new FaceExpressionPreset { Label = "Battle Shout", CheekBlush = 0f, Shapes = new[] { ("brow_angry", 90f), ("eyes_surprised", 35f), ("mouth_paku2", 95f) } },
-            new FaceExpressionPreset { Label = "Sad", CheekBlush = 0f, Shapes = new[] { ("brow_sad", 100f), ("eyes_down", 45f), ("mouth_sad", 85f) } },
-            new FaceExpressionPreset { Label = "Surprised", CheekBlush = 0.10f, Shapes = new[] { ("brow_huh", 75f), ("eyes_surprised", 100f), ("mouth_surprised", 90f) } },
-            new FaceExpressionPreset { Label = "Huh?", CheekBlush = 0f, Shapes = new[] { ("brow_huh", 95f), ("eyes_huh", 90f), ("mouth_paku1", 30f) } },
-            new FaceExpressionPreset { Label = "Closed Eyes", CheekBlush = 0.10f, Shapes = new[] { ("brow_joy", 25f), ("eyes_pati", 100f), ("mouth_smile", 40f) } },
-            new FaceExpressionPreset { Label = "Pout", CheekBlush = 0.35f, Shapes = new[] { ("brow_angry", 50f), ("eyes_right", 75f), ("mouth_sad", 50f) } }
+            new FaceExpressionPreset { Label = "Angry", CheekBlush = 0f, Shapes = new[] { ("brow_angry", 100f), ("mouth_sad", 100f) } },
+            new FaceExpressionPreset { Label = "Battle Shout", CheekBlush = 0f, Shapes = new[] { ("brow_angry", 100f), ("mouth_paku2", 100f) } },
+            new FaceExpressionPreset { Label = "Sad", CheekBlush = 0f, Shapes = new[] { ("brow_sad", 100f), ("eyes_down", 45f), ("mouth_sad", 100f) } },
+            new FaceExpressionPreset { Label = "Surprised", CheekBlush = 0.10f, Shapes = new[] { ("brow_huh", 100f), ("eyes_surprised", 100f), ("mouth_surprised", 100f) } },
+            new FaceExpressionPreset { Label = "Huh?", CheekBlush = 0f, Shapes = new[] { ("brow_huh", 100f), ("eyes_huh", 100f), ("mouth_paku1", 30f) } },
+            new FaceExpressionPreset { Label = "Closed Eyes", CheekBlush = 0.10f, Shapes = new[] { ("brow_joy", 35f), ("eyes_pati", 100f), ("mouth_smile", 100f) } },
+            new FaceExpressionPreset { Label = "Pout", CheekBlush = 0.35f, Shapes = new[] { ("brow_angry", 60f), ("eyes_right", 75f), ("mouth_sad", 100f) } }
         };
 
         // Official 9 AGA AvatarAmbientColor presets unified with full 3D scene lighting (calibrated for Gamma color space)
@@ -215,7 +215,6 @@ namespace AgaViewer.Viewer
         private OrbitCameraController _orbitCam;
         private DemoCameraDirector _demoCam;
         private PhotoCameraPath _cameraPath;
-        private PhotoLightRig _photoLightRig;
         private PhotoPostFx _photoFx;
         private ViewportSupersampler _supersampler;
         private BgmPlayer _bgmPlayer;
@@ -310,13 +309,26 @@ namespace AgaViewer.Viewer
         private bool _showSensitiveInfo = false;
         private bool _groupPartsByActress = true;
         private bool _onlyActiveActressParts;
+
+        private enum PartSortMode
+        {
+            Default = 0,
+            ActressName = 1
+        }
+
+        private PartSortMode _partSortMode = PartSortMode.Default;
+        private bool _partSortDescending = false;
+        private string _partIpFilter = string.Empty;
+        private string _partSubFilter = string.Empty;
+        private bool _partIpPickerOpen;
+        private readonly List<string> _availablePartIps = new List<string>();
         private int _activeAccessorySlot;
         private bool _accAdjustOpen;
         private bool _gearPaintOpen;
         private bool _gearGfxOpen;
         private int _gearPaintTarget = 0; // 0=All (全体), 1=Shot, 2=Melee, 3=Top, 4=Btm
 
-        // UUUv5 Photo Mode: Hotsampling, Composition Overlay, Timestop & Frame-Step, Custom Lights
+        // Photo Mode: Hotsampling, Composition Overlay, Timestop & Frame-Step
         private static readonly string[] HotsampleAspectLabels = { "Window", "16:9", "21:9", "4:3", "1:1", "4:5", "9:16", "Custom" };
         private static readonly float[] HotsampleAspectRatios  = { 0f, 16f / 9f, 21f / 9f, 4f / 3f, 1f, 4f / 5f, 9f / 16f, 0f };
         private static readonly string[] CompGridLabels        = { "Off", "Thirds", "Golden", "Cross" };
@@ -330,7 +342,6 @@ namespace AgaViewer.Viewer
         private bool _globalTimestop;
         private float _globalTimeScale = 1.0f;
         private bool _hideAllActresses;
-        private int _selectedPhotoLightIdx = 0;
         private Texture2D _overlayPixelTex;
         private int _gearPaintChannel = 0; // 0=Color A, 1=Color B, 2=Color C, 3=Color D
         private int _gearPalettePage = 0; // 0=00-59, 1=60-119
@@ -425,7 +436,7 @@ namespace AgaViewer.Viewer
         private float _stageExposure = 1.0f;
         private bool _syncStageLighting = true;
         private int _sceneSubTab = 0; // 0 = Stage, 1 = Shading, 2 = Lighting
-        private int _photoSubTab = 0; // 0 = Shoot, 1 = Grade, 2 = Quality & Export
+        private int _photoSubTab = 0; // 0 = Shoot, 1 = Camera, 2 = Grade, 3 = Quality & Export
         private bool _placementOpen = false;
         private bool _stageTransformOpen = false;
         private bool _shadowTuneOpen = false;
@@ -489,6 +500,13 @@ namespace AgaViewer.Viewer
         private bool _downloaderOpen;
         private AgaAssetDownloader _assetDownloader;
         private AgaAssetDownloader.MissingScanSummary _missingScan;
+        private volatile bool _missingScanRunning;
+        private AgaAssetDownloader.MissingScanSummary _pendingMissingScan;
+        private readonly Dictionary<string, (int order, List<ActressColorPreset> list)> _cachedDlIps =
+            new Dictionary<string, (int, List<ActressColorPreset>)>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> _cachedDlIpOrder = new List<string>();
+        private string _cachedDlSearchKey;
+        private int _cachedDlActressCount = -1;
         private string _downloaderSourceInput = string.Empty;
         private string _downloaderTestResult = string.Empty;
         private string _downloaderActressSearch = string.Empty;
@@ -805,10 +823,6 @@ namespace AgaViewer.Viewer
             if (_cameraPath == null)
                 _cameraPath = _mainCamera.gameObject.AddComponent<PhotoCameraPath>();
             _cameraPath.Initialize(_mainCamera, _orbitCam);
-
-            _photoLightRig = GetComponent<PhotoLightRig>();
-            if (_photoLightRig == null)
-                _photoLightRig = gameObject.AddComponent<PhotoLightRig>();
 
             _supersampler = GetComponent<ViewportSupersampler>();
             if (_supersampler == null)
@@ -1284,10 +1298,103 @@ namespace AgaViewer.Viewer
                    s.IndexOf("glasses", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        private static string GetActressSortKey(IndexedPart p)
+        {
+            if (p == null) return string.Empty;
+            if (!string.IsNullOrEmpty(p.actressReading)) return p.actressReading;
+            if (!string.IsNullOrEmpty(p.actressName)) return p.actressName;
+            return p.actressId ?? string.Empty;
+        }
+
+        private int ComparePartsForCurrentSort(IndexedPart a, IndexedPart b)
+        {
+            if (_partSortMode == PartSortMode.ActressName)
+            {
+                bool aHas = !string.IsNullOrEmpty(a.actressId) || !string.IsNullOrEmpty(a.actressName);
+                bool bHas = !string.IsNullOrEmpty(b.actressId) || !string.IsNullOrEmpty(b.actressName);
+                if (aHas != bHas) return aHas ? -1 : 1;
+
+                int cmpName = string.Compare(GetActressSortKey(a), GetActressSortKey(b), StringComparison.OrdinalIgnoreCase);
+                if (cmpName != 0) return _partSortDescending ? -cmpName : cmpName;
+
+                int cmpDisp = string.Compare(a.displayName, b.displayName, StringComparison.OrdinalIgnoreCase);
+                if (cmpDisp != 0) return cmpDisp;
+                return string.Compare(a.partId, b.partId, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Default order
+            if (!_groupPartsByActress && _selectedCategory == PartCategory.Accessory)
+            {
+                string curAct = ActiveSlot?.Assembler?.CurrentBody?.actressId ?? string.Empty;
+                bool aCur = !string.IsNullOrEmpty(curAct) && string.Equals(a.actressId, curAct, StringComparison.OrdinalIgnoreCase);
+                bool bCur = !string.IsNullOrEmpty(curAct) && string.Equals(b.actressId, curAct, StringComparison.OrdinalIgnoreCase);
+                if (aCur != bCur) return aCur ? -1 : 1;
+                bool aHas = !string.IsNullOrEmpty(a.actressId);
+                bool bHas = !string.IsNullOrEmpty(b.actressId);
+                if (aHas != bHas) return aHas ? -1 : 1;
+                if (aHas)
+                {
+                    int cmpA = string.Compare(a.actressId, b.actressId, StringComparison.OrdinalIgnoreCase);
+                    if (cmpA != 0) return cmpA;
+                }
+            }
+            return string.Compare(a.partId, b.partId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool MatchesPartFilters(IndexedPart p)
+        {
+            if (p == null) return false;
+
+            // IP / Franchise filter
+            if (!string.IsNullOrEmpty(_partIpFilter))
+            {
+                string ipName = AgaCatalog.GetActressIpGroup(p.actressId, out _);
+                if (_partIpFilter == "__collab__")
+                {
+                    if (string.IsNullOrEmpty(p.actressId) ||
+                        string.Equals(ipName, "Alice Gear Aegis", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(ipName, "Shared / Generic", StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+                else if (!string.Equals(ipName, _partIpFilter, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            // Contextual sub-filter
+            if (!string.IsNullOrEmpty(_partSubFilter))
+            {
+                if (_selectedCategory == PartCategory.Accessory)
+                {
+                    if (_partSubFilter == "eyeglasses" && !IsEyeglassesAccessory(p)) return false;
+                    if (_partSubFilter == "actress" && string.IsNullOrEmpty(p.actressId)) return false;
+                    if (_partSubFilter == "shared" && !string.IsNullOrEmpty(p.actressId)) return false;
+                }
+                else if (_selectedCategory == PartCategory.ShotWeapon || _selectedCategory == PartCategory.MeleeWeapon)
+                {
+                    bool tagMatch = !string.IsNullOrEmpty(p.subTag)
+                        ? string.Equals(p.subTag, _partSubFilter, StringComparison.OrdinalIgnoreCase)
+                        : (!string.IsNullOrEmpty(p.displayName) && p.displayName.IndexOf($"[{_partSubFilter}]", StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (!tagMatch) return false;
+                }
+                else
+                {
+                    string ipName = AgaCatalog.GetActressIpGroup(p.actressId, out _);
+                    if (_partSubFilter == "original" && !string.Equals(ipName, "Alice Gear Aegis", StringComparison.OrdinalIgnoreCase)) return false;
+                    if (_partSubFilter == "collab" && (string.IsNullOrEmpty(p.actressId) || string.Equals(ipName, "Alice Gear Aegis", StringComparison.OrdinalIgnoreCase))) return false;
+                    if (_partSubFilter == "shared" && !string.IsNullOrEmpty(p.actressId)) return false;
+                }
+            }
+
+            return true;
+        }
+
         private void RebuildFilteredParts()
         {
             _filteredParts.Clear();
             _virtualPartRows.Clear();
+            _availablePartIps.Clear();
             _totalCategoryParts = 0;
             _visibleActressGroupCount = 0;
 
@@ -1302,11 +1409,16 @@ namespace AgaViewer.Viewer
                 ? GetPartGroupKey(ActiveSlot.Assembler.CurrentBody)
                 : null;
 
+            var ipSet = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < list.Count; i++)
             {
                 var p = list[i];
                 if (p.isOptionalPart) continue;
                 _totalCategoryParts++;
+
+                string ipNameForList = AgaCatalog.GetActressIpGroup(p.actressId, out int ipOrdForList);
+                if (!ipSet.ContainsKey(ipNameForList))
+                    ipSet[ipNameForList] = ipOrdForList;
 
                 if (activeActressKey != null)
                 {
@@ -1315,36 +1427,33 @@ namespace AgaViewer.Viewer
                         continue;
                 }
 
+                if (!MatchesPartFilters(p))
+                    continue;
+
                 if (!hasSearch ||
                     p.displayName.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0 ||
                     p.partId.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    (!string.IsNullOrEmpty(p.actressName) && p.actressName.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0))
+                    (!string.IsNullOrEmpty(p.actressName) && p.actressName.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrEmpty(p.actressReading) && p.actressReading.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrEmpty(p.actressRoma) && p.actressRoma.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrEmpty(p.releaseDate) && p.releaseDate.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrEmpty(p.subTag) && p.subTag.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0))
                 {
                     _filteredParts.Add(p);
                 }
             }
 
+            foreach (var kv in ipSet)
+                _availablePartIps.Add(kv.Key);
+            _availablePartIps.Sort((a, b) =>
+            {
+                int cmp = ipSet[a].CompareTo(ipSet[b]);
+                return cmp != 0 ? cmp : string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            });
+
             if (!_groupPartsByActress)
             {
-                if (_selectedCategory == PartCategory.Accessory)
-                {
-                    string curAct = ActiveSlot?.Assembler?.CurrentBody?.actressId ?? string.Empty;
-                    _filteredParts.Sort((a, b) =>
-                    {
-                        bool aCur = !string.IsNullOrEmpty(curAct) && string.Equals(a.actressId, curAct, StringComparison.OrdinalIgnoreCase);
-                        bool bCur = !string.IsNullOrEmpty(curAct) && string.Equals(b.actressId, curAct, StringComparison.OrdinalIgnoreCase);
-                        if (aCur != bCur) return aCur ? -1 : 1;
-                        bool aHas = !string.IsNullOrEmpty(a.actressId);
-                        bool bHas = !string.IsNullOrEmpty(b.actressId);
-                        if (aHas != bHas) return aHas ? -1 : 1;
-                        if (aHas)
-                        {
-                            int cmpA = string.Compare(a.actressId, b.actressId, StringComparison.OrdinalIgnoreCase);
-                            if (cmpA != 0) return cmpA;
-                        }
-                        return string.Compare(a.partId, b.partId, StringComparison.OrdinalIgnoreCase);
-                    });
-                }
+                _filteredParts.Sort(ComparePartsForCurrentSort);
 
                 for (int i = 0; i < _filteredParts.Count; i++)
                 {
@@ -1361,7 +1470,7 @@ namespace AgaViewer.Viewer
             }
 
             // Group parts in 2 levels: IP / Franchise -> Actress -> Parts (with Eyeglasses pinned at top under Acc)
-            var groups = new Dictionary<string, (string title, string ipGroup, int ipOrder, List<IndexedPart> items)>(StringComparer.OrdinalIgnoreCase);
+            var groups = new Dictionary<string, (string title, string sortName, string ipGroup, int ipOrder, List<IndexedPart> items)>(StringComparer.OrdinalIgnoreCase);
             var orderedKeys = new List<string>();
             for (int i = 0; i < _filteredParts.Count; i++)
             {
@@ -1371,6 +1480,7 @@ namespace AgaViewer.Viewer
                 if (!groups.TryGetValue(gk, out var bucket))
                 {
                     string title = isGlasses ? "★ Eyeglasses / 眼鏡" : GetPartGroupTitle(p);
+                    string sortName = isGlasses ? string.Empty : GetActressSortKey(p);
                     int ipOrd;
                     string ipName = isGlasses
                         ? "★ Eyeglasses / 眼鏡"
@@ -1378,11 +1488,18 @@ namespace AgaViewer.Viewer
                     ipOrd = isGlasses ? -1 : (gk == "_shared" ? 99 : 0);
                     if (!isGlasses && gk != "_shared")
                         ipName = AgaCatalog.GetActressIpGroup(p.actressId, out ipOrd);
-                    bucket = (title, ipName, ipOrd, new List<IndexedPart>());
+                    bucket = (title, sortName, ipName, ipOrd, new List<IndexedPart>());
                     groups[gk] = bucket;
                     orderedKeys.Add(gk);
                 }
                 bucket.items.Add(p);
+            }
+
+            // Sort items within each actress group
+            for (int g = 0; g < orderedKeys.Count; g++)
+            {
+                string gk = orderedKeys[g];
+                groups[gk].items.Sort(ComparePartsForCurrentSort);
             }
 
             // Organize actress groups under their IP buckets
@@ -1414,7 +1531,8 @@ namespace AgaViewer.Viewer
                 : null;
 
             _visibleActressGroupCount = orderedKeys.Count;
-            bool autoExpandAll = hasSearch || activeActressKey != null || orderedKeys.Count == 1;
+            bool hasFilter = !string.IsNullOrEmpty(_partIpFilter) || !string.IsNullOrEmpty(_partSubFilter);
+            bool autoExpandAll = hasSearch || activeActressKey != null || orderedKeys.Count == 1 || (hasFilter && orderedKeys.Count <= 3);
 
             for (int ipIdx = 0; ipIdx < ipOrderList.Count; ipIdx++)
             {
@@ -1422,17 +1540,23 @@ namespace AgaViewer.Viewer
                 var ipb = ipBuckets[ipName];
                 ipb.actressKeys.Sort((a, b) =>
                 {
-                    if (curActGroup != null)
+                    if (_partSortMode == PartSortMode.Default && curActGroup != null)
                     {
                         bool aCur = string.Equals(a, curActGroup, StringComparison.OrdinalIgnoreCase);
                         bool bCur = string.Equals(b, curActGroup, StringComparison.OrdinalIgnoreCase);
                         if (aCur != bCur) return aCur ? -1 : 1;
                     }
+                    if (_partSortMode == PartSortMode.ActressName)
+                    {
+                        int cmpN = string.Compare(groups[a].sortName, groups[b].sortName, StringComparison.OrdinalIgnoreCase);
+                        if (cmpN != 0) return _partSortDescending ? -cmpN : cmpN;
+                    }
                     return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
                 });
 
                 // Special single-bucket groups (Eyeglasses / Shared) don't need a redundant IP wrapper
-                bool skipIpHeader = ipName == "★ Eyeglasses / 眼鏡" || ipName == "Shared / Generic";
+                bool skipIpHeader = ipName == "★ Eyeglasses / 眼鏡" || ipName == "Shared / Generic" ||
+                                    (!string.IsNullOrEmpty(_partIpFilter) && _partIpFilter != "__collab__");
                 bool ipExpanded = skipIpHeader || autoExpandAll || _expandedIpGroups.Contains(ipName);
 
                 if (!skipIpHeader)
@@ -4163,6 +4287,8 @@ namespace AgaViewer.Viewer
                         if (_selectedCategory != cat)
                         {
                             _selectedCategory = cat;
+                            _partSubFilter = string.Empty;
+                            _partIpPickerOpen = false;
                             _partsScroll = Vector2.zero;
                             _partsDirty = true;
                         }
@@ -4282,6 +4408,26 @@ namespace AgaViewer.Viewer
             if (_partsDirty && Event.current.type == EventType.Layout)
                 RebuildFilteredParts();
 
+            // Sort By bar (Default / Actress Name)
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Sort:", _smallLabelStyle, GUILayout.Width(36));
+            DrawPartSortButton("Default", PartSortMode.Default, defaultDesc: false);
+            DrawPartSortButton("Actress", PartSortMode.ActressName, defaultDesc: false);
+            if (_partSortMode != PartSortMode.Default)
+            {
+                string dirLabel = _partSortDescending ? "▼ Z-A" : "▲ A-Z";
+                if (GUILayout.Button(dirLabel, _resetBtnActiveStyle, GUILayout.Width(54), GUILayout.Height(21)))
+                {
+                    _partSortDescending = !_partSortDescending;
+                    _partsScroll = Vector2.zero;
+                    _partsDirty = true;
+                }
+            }
+            GUILayout.EndHorizontal();
+
+            // Model Filter bar (Contextual sub-filters + IP / Franchise picker)
+            DrawPartFilterBar();
+
             // Actress grouping controls
             GUILayout.BeginHorizontal();
             bool nextGroup = GUILayout.Toggle(_groupPartsByActress, " By Actress");
@@ -4379,7 +4525,12 @@ namespace AgaViewer.Viewer
                         string rowText = accSlotIdx >= 0 ? $"[#{accSlotIdx + 1}] {row.Label}" : row.Label;
                         var st = isSelected ? _btnActiveStyle : _btnStyle;
                         st.alignment = TextAnchor.MiddleLeft;
-                        if (GUILayout.Button(rowText, st, GUILayout.Height(rowHeight)))
+                        Color prevContentCol = GUI.contentColor;
+                        if (p.isUnimplemented && !isSelected)
+                            GUI.contentColor = new Color(0.68f, 0.68f, 0.72f, 1f);
+                        bool clicked = GUILayout.Button(rowText, st, GUILayout.Height(rowHeight));
+                        GUI.contentColor = prevContentCol;
+                        if (clicked)
                         {
                             if (_selectedCategory == PartCategory.Body)
                                 StartCoroutine(LoadBodyTask(p));
@@ -4393,6 +4544,143 @@ namespace AgaViewer.Viewer
                     GUILayout.Space((totalRows - 1 - lastIdx) * rowStride);
             }
             GUILayout.EndScrollView();
+        }
+
+        private void DrawPartSortButton(string label, PartSortMode mode, bool defaultDesc)
+        {
+            bool active = _partSortMode == mode;
+            if (GUILayout.Button(label, active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
+            {
+                if (active && mode != PartSortMode.Default)
+                {
+                    _partSortDescending = !_partSortDescending;
+                }
+                else
+                {
+                    _partSortMode = mode;
+                    _partSortDescending = defaultDesc;
+                }
+                _partsScroll = Vector2.zero;
+                _partsDirty = true;
+            }
+        }
+
+        private void DrawPartSubFilterChip(string label, string filterValue)
+        {
+            bool active = string.Equals(_partSubFilter, filterValue, StringComparison.OrdinalIgnoreCase);
+            if (GUILayout.Button(label, active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+            {
+                _partSubFilter = active ? string.Empty : filterValue;
+                _partsScroll = Vector2.zero;
+                _partsDirty = true;
+            }
+        }
+
+        private void DrawPartFilterBar()
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Filter:", _smallLabelStyle, GUILayout.Width(38));
+
+            if (_selectedCategory == PartCategory.ShotWeapon)
+            {
+                DrawPartSubFilterChip("All", string.Empty);
+                DrawPartSubFilterChip("Rifle", "Rifle");
+                DrawPartSubFilterChip("Bazooka", "Bazooka");
+                DrawPartSubFilterChip("Dual", "Dual");
+                DrawPartSubFilterChip("Sniper", "Sniper");
+            }
+            else if (_selectedCategory == PartCategory.MeleeWeapon)
+            {
+                DrawPartSubFilterChip("All", string.Empty);
+                DrawPartSubFilterChip("2H", "2H Sword");
+                DrawPartSubFilterChip("Hammer", "Hammer");
+                DrawPartSubFilterChip("Lance", "Lance");
+                DrawPartSubFilterChip("1H", "1H Blade");
+                DrawPartSubFilterChip("CQC", "CQC");
+            }
+            else if (_selectedCategory == PartCategory.Accessory)
+            {
+                DrawPartSubFilterChip("All", string.Empty);
+                DrawPartSubFilterChip("Glasses", "eyeglasses");
+                DrawPartSubFilterChip("Actress", "actress");
+                DrawPartSubFilterChip("Shared", "shared");
+            }
+            else
+            {
+                DrawPartSubFilterChip("All", string.Empty);
+                DrawPartSubFilterChip("AGA", "original");
+                DrawPartSubFilterChip("Collab", "collab");
+            }
+
+            string ipBtnLabel;
+            if (string.IsNullOrEmpty(_partIpFilter))
+                ipBtnLabel = _partIpPickerOpen ? "IP ▲" : "IP ▼";
+            else if (_partIpFilter == "__collab__")
+                ipBtnLabel = _partIpPickerOpen ? "IP:Collab ▲" : "IP:Collab ▼";
+            else
+            {
+                string shortIp = _partIpFilter.Length > 10 ? _partIpFilter.Substring(0, 10) + "…" : _partIpFilter;
+                ipBtnLabel = _partIpPickerOpen ? $"{shortIp} ▲" : $"{shortIp} ▼";
+            }
+
+            bool hasIp = !string.IsNullOrEmpty(_partIpFilter);
+            if (GUILayout.Button(ipBtnLabel, (hasIp || _partIpPickerOpen) ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20), GUILayout.MinWidth(48)))
+                _partIpPickerOpen = !_partIpPickerOpen;
+
+            bool anyFilterOrSort = hasIp || !string.IsNullOrEmpty(_partSubFilter) || _partSortMode != PartSortMode.Default || _onlyActiveActressParts;
+            if (anyFilterOrSort && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22), GUILayout.Height(20)))
+            {
+                _partIpFilter = string.Empty;
+                _partSubFilter = string.Empty;
+                _partSortMode = PartSortMode.Default;
+                _partSortDescending = true;
+                _onlyActiveActressParts = false;
+                _partIpPickerOpen = false;
+                _partsScroll = Vector2.zero;
+                _partsDirty = true;
+            }
+            GUILayout.EndHorizontal();
+
+            if (_partIpPickerOpen)
+            {
+                GUILayout.BeginVertical(GUI.skin.box);
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("All IPs", string.IsNullOrEmpty(_partIpFilter) ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                {
+                    _partIpFilter = string.Empty;
+                    _partIpPickerOpen = false;
+                    _partsScroll = Vector2.zero;
+                    _partsDirty = true;
+                }
+                if (GUILayout.Button("All Collaborations", _partIpFilter == "__collab__" ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                {
+                    _partIpFilter = "__collab__";
+                    _partIpPickerOpen = false;
+                    _partsScroll = Vector2.zero;
+                    _partsDirty = true;
+                }
+                GUILayout.EndHorizontal();
+
+                // 2-column grid of available IP franchises in this category
+                for (int i = 0; i < _availablePartIps.Count; i += 2)
+                {
+                    GUILayout.BeginHorizontal();
+                    for (int col = 0; col < 2 && i + col < _availablePartIps.Count; col++)
+                    {
+                        string ip = _availablePartIps[i + col];
+                        bool sel = string.Equals(_partIpFilter, ip, StringComparison.OrdinalIgnoreCase);
+                        if (GUILayout.Button(ip, sel ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                        {
+                            _partIpFilter = ip;
+                            _partIpPickerOpen = false;
+                            _partsScroll = Vector2.zero;
+                            _partsDirty = true;
+                        }
+                    }
+                    GUILayout.EndHorizontal();
+                }
+                GUILayout.EndVertical();
+            }
         }
 
         private void DrawAnimationsTab()
@@ -5287,16 +5575,34 @@ namespace AgaViewer.Viewer
                 _assetDownloader = new AgaAssetDownloader();
             if (string.IsNullOrEmpty(_downloaderSourceInput))
                 _downloaderSourceInput = AgaAssetDownloader.LoadSavedSourceUrl();
-            if (_missingScan == null)
+
+            var ready = System.Threading.Interlocked.Exchange(ref _pendingMissingScan, null);
+            if (ready != null)
+                _missingScan = ready;
+
+            if (_missingScan == null && !_missingScanRunning)
                 RefreshMissingScan();
         }
 
         private void RefreshMissingScan()
         {
+            if (_missingScanRunning) return;
             string dir = !string.IsNullOrEmpty(_customAssetPathInput) && Directory.Exists(_customAssetPathInput)
                 ? _customAssetPathInput
                 : AliceGearLocator.FindAssetPath();
-            _missingScan = AgaAssetDownloader.ScanMissingAssets(dir);
+            _missingScanRunning = true;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var result = AgaAssetDownloader.ScanMissingAssets(dir);
+                    System.Threading.Interlocked.Exchange(ref _pendingMissingScan, result);
+                }
+                finally
+                {
+                    _missingScanRunning = false;
+                }
+            });
         }
 
         private HashSet<string> CollectActressKnownPrefixes(string actressId)
@@ -5308,8 +5614,23 @@ namespace AgaViewer.Viewer
                 var p = _catalog.AllParts[i];
                 if (p == null || !string.Equals(p.actressId, actressId, StringComparison.OrdinalIgnoreCase)) continue;
                 string[] segs = p.partId.Split('_');
-                if (segs.Length >= 2)
-                    set.Add(segs[0] + "_" + segs[1] + "_");
+                // Only chr1/fce1/hir1/spa1/ver1 use seg[1] as actressId.
+                // For gear/weapons/accessories (arm1/leg1/shw1/fiw1/acs1), seg[1] is a shared series ID,
+                // so match seg[0]_seg[1]_seg[2]_ to keep _001/_002/_opt variants without pulling unrelated items.
+                if (p.category == PartCategory.Body || p.category == PartCategory.Face ||
+                    p.category == PartCategory.Hair || p.category == PartCategory.SpGear ||
+                    p.category == PartCategory.Vernier)
+                {
+                    if (segs.Length >= 2)
+                        set.Add(segs[0] + "_" + segs[1] + "_");
+                }
+                else
+                {
+                    if (segs.Length >= 3)
+                        set.Add(segs[0] + "_" + segs[1] + "_" + segs[2] + "_");
+                    else if (!string.IsNullOrEmpty(p.partId))
+                        set.Add(p.partId);
+                }
             }
             return set;
         }
@@ -5325,8 +5646,10 @@ namespace AgaViewer.Viewer
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("DMM AGA Missing Asset Downloader", _headerStyle, GUILayout.ExpandWidth(true));
-            if (GUILayout.Button("Rescan", _resetBtnStyle, GUILayout.Width(60), GUILayout.Height(22)))
+            GUI.enabled = !_missingScanRunning;
+            if (GUILayout.Button(_missingScanRunning ? "Scan..." : "Rescan", _resetBtnStyle, GUILayout.Width(60), GUILayout.Height(22)))
                 RefreshMissingScan();
+            GUI.enabled = true;
             if (GUILayout.Button("✕", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(22)))
                 _downloaderOpen = false;
             GUILayout.EndHorizontal();
@@ -5334,7 +5657,9 @@ namespace AgaViewer.Viewer
             string targetDisplay = _showSensitiveInfo ? targetDir : "<DMM AGA Cache (Hidden)>";
             string manInfo = _missingScan != null && !string.IsNullOrEmpty(_missingScan.CommonManifestName)
                 ? $"Manifest: {_missingScan.CommonManifestName} (rev {_missingScan.Revision}) -> Target: {targetDisplay}"
-                : $"No common.<rev> manifest found in {targetDisplay}";
+                : (_missingScanRunning
+                    ? $"Scanning manifest & local cache in background... ({targetDisplay})"
+                    : $"No common.<rev> manifest found in {targetDisplay}");
             GUILayout.Label(manInfo, _smallLabelStyle);
 
             if (_missingScan != null && _missingScan.FullTotalCount > 0)
@@ -5491,34 +5816,40 @@ namespace AgaViewer.Viewer
                     string activeAid = _assembler?.CurrentBody?.actressId;
                     bool hasDlSearch = !string.IsNullOrEmpty(q);
 
-                    // Group actresses by IP
-                    var dlIps = new Dictionary<string, (int order, List<ActressColorPreset> list)>(StringComparer.OrdinalIgnoreCase);
-                    var dlIpOrder = new List<string>();
-                    for (int i = 0; i < _catalog.ActressColors.Count; i++)
+                    // Cache IP grouping so OnGUI doesn't re-allocate/sort every frame
+                    if (_cachedDlActressCount != _catalog.ActressColors.Count ||
+                        !string.Equals(_cachedDlSearchKey, q, StringComparison.Ordinal))
                     {
-                        var ac = _catalog.ActressColors[i];
-                        if (ac == null || string.IsNullOrEmpty(ac.actressId)) continue;
-                        string ipName = AgaCatalog.GetActressIpGroup(ac.actressId, out int ipOrd);
-                        if (hasDlSearch &&
-                            ac.actressName.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0 &&
-                            ac.actressId.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0 &&
-                            ipName.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0)
-                            continue;
-
-                        if (!dlIps.TryGetValue(ipName, out var grp))
+                        _cachedDlIps.Clear();
+                        _cachedDlIpOrder.Clear();
+                        for (int i = 0; i < _catalog.ActressColors.Count; i++)
                         {
-                            grp = (ipOrd, new List<ActressColorPreset>());
-                            dlIps[ipName] = grp;
-                            dlIpOrder.Add(ipName);
-                        }
-                        grp.list.Add(ac);
-                    }
-                    dlIpOrder.Sort((a, b) => dlIps[a].order.CompareTo(dlIps[b].order));
+                            var ac = _catalog.ActressColors[i];
+                            if (ac == null || string.IsNullOrEmpty(ac.actressId)) continue;
+                            string ipName = AgaCatalog.GetActressIpGroup(ac.actressId, out int ipOrd);
+                            if (hasDlSearch &&
+                                ac.actressName.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0 &&
+                                ac.actressId.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0 &&
+                                ipName.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0)
+                                continue;
 
-                    for (int g = 0; g < dlIpOrder.Count; g++)
+                            if (!_cachedDlIps.TryGetValue(ipName, out var grp))
+                            {
+                                grp = (ipOrd, new List<ActressColorPreset>());
+                                _cachedDlIps[ipName] = grp;
+                                _cachedDlIpOrder.Add(ipName);
+                            }
+                            grp.list.Add(ac);
+                        }
+                        _cachedDlIpOrder.Sort((a, b) => _cachedDlIps[a].order.CompareTo(_cachedDlIps[b].order));
+                        _cachedDlSearchKey = q;
+                        _cachedDlActressCount = _catalog.ActressColors.Count;
+                    }
+
+                    for (int g = 0; g < _cachedDlIpOrder.Count; g++)
                     {
-                        string ipName = dlIpOrder[g];
-                        var grp = dlIps[ipName];
+                        string ipName = _cachedDlIpOrder[g];
+                        var grp = _cachedDlIps[ipName];
                         bool expanded = hasDlSearch || _expandedDlIpGroups.Contains(ipName);
                         if (GUILayout.Button($"{(expanded ? "▼ " : "▶ ")}[{ipName}] ({grp.list.Count})", expanded ? _btnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
                         {
@@ -5725,17 +6056,16 @@ namespace AgaViewer.Viewer
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("Shoot", _photoSubTab == 0 ? _btnActiveStyle : _btnStyle, GUILayout.Height(23))) _photoSubTab = 0;
             if (GUILayout.Button("Camera", _photoSubTab == 1 ? _btnActiveStyle : _btnStyle, GUILayout.Height(23))) _photoSubTab = 1;
-            if (GUILayout.Button("Lights", _photoSubTab == 2 ? _btnActiveStyle : _btnStyle, GUILayout.Height(23))) _photoSubTab = 2;
-            if (GUILayout.Button("Grade", _photoSubTab == 3 ? _btnActiveStyle : _btnStyle, GUILayout.Height(23))) _photoSubTab = 3;
-            if (GUILayout.Button("Quality", _photoSubTab == 4 ? _btnActiveStyle : _btnStyle, GUILayout.Height(23))) _photoSubTab = 4;
+            if (GUILayout.Button("Grade", _photoSubTab == 2 ? _btnActiveStyle : _btnStyle, GUILayout.Height(23))) _photoSubTab = 2;
+            if (GUILayout.Button("Quality", _photoSubTab == 3 ? _btnActiveStyle : _btnStyle, GUILayout.Height(23))) _photoSubTab = 3;
             GUILayout.EndHorizontal();
 
             _photoScroll = GUILayout.BeginScrollView(_photoScroll);
 
             if (_photoSubTab == 0)
             {
-                // 1. UUUv5 Hotsampling & Shutter (arbitrary aspect ratio & ultra-res clean PNG capture)
-                GUILayout.Label("UUU Hotsampling & Shutter", _headerStyle);
+                // 1. Hotsampling & Shutter (arbitrary aspect ratio & ultra-res clean PNG capture)
+                GUILayout.Label("Hotsampling & Shutter", _headerStyle);
                 GetTargetScreenshotSize(out int shotW, out int shotH);
 
                 // Aspect Ratio selector (2 rows of 4)
@@ -5803,7 +6133,7 @@ namespace AgaViewer.Viewer
                 _showHotsampleFrame = GUILayout.Toggle(_showHotsampleFrame, " Frame", GUILayout.Width(62));
                 GUILayout.EndHorizontal();
 
-                // 2. UUUv5 Timestop, Slomo & Frame-Step
+                // 2. Timestop, Slomo & Frame-Step
                 GUILayout.Space(8);
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Timestop, Slomo & Frame Skip", _headerStyle);
@@ -5863,7 +6193,7 @@ namespace AgaViewer.Viewer
             }
             else if (_photoSubTab == 1)
             {
-                // UUUv5 CAMERA & DOLLY PATHS SUB-TAB
+                // CAMERA & DOLLY PATHS SUB-TAB
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Camera Mode (Orbit / Free Cam)", _headerStyle);
                 if (GUILayout.Button("Reset Cam", _resetBtnStyle, GUILayout.Width(72)))
@@ -5915,7 +6245,7 @@ namespace AgaViewer.Viewer
                 if (_orbitCam.ShakeStrength > 0.001f)
                     DrawSliderWithReset("Shake Freq", ref _orbitCam.ShakeFrequency, 0.2f, 6.0f, 1.4f);
 
-                // UUUv5 Camera Paths ("Dolly Cam")
+                // Camera Paths ("Dolly Cam")
                 if (_cameraPath != null)
                 {
                     GUILayout.Space(8);
@@ -5974,126 +6304,6 @@ namespace AgaViewer.Viewer
                 }
             }
             else if (_photoSubTab == 2)
-            {
-                // UUUv5 CUSTOM STUDIO LIGHTS SUB-TAB
-                if (_photoLightRig != null)
-                {
-                    GUILayout.BeginHorizontal();
-                    GUILayout.Label($"UUU Studio Lights ({_photoLightRig.Lights.Count}/{PhotoLightRig.MaxShaderLights})", _headerStyle);
-                    if (_photoLightRig.Lights.Count > 0 && GUILayout.Button("Clear All", _resetBtnStyle, GUILayout.Width(66), GUILayout.Height(19)))
-                    {
-                        _photoLightRig.ClearAllLights();
-                        _photoLightRig.SceneLightMultiplier = 1.0f;
-                        _photoLightRig.UploadShaderGlobals();
-                    }
-                    GUILayout.EndHorizontal();
-
-                    if (DrawSliderWithReset("Scene Light Dim", ref _photoLightRig.SceneLightMultiplier, 0f, 1.5f, 1.0f))
-                        _photoLightRig.UploadShaderGlobals();
-
-                    bool nextGizmos = GUILayout.Toggle(_photoLightRig.ShowLightGizmos, " Show Light Bulb Markers");
-                    if (nextGizmos != _photoLightRig.ShowLightGizmos)
-                    {
-                        _photoLightRig.ShowLightGizmos = nextGizmos;
-                        _photoLightRig.SetMarkersVisible(nextGizmos);
-                    }
-
-                    Vector3 subjectPos = ActiveSlot?.Assembler?.CharacterRoot != null
-                        ? ActiveSlot.Assembler.CharacterRoot.transform.position
-                        : Vector3.zero;
-                    Vector3 subjectAim = subjectPos + new Vector3(0f, 1.05f, 0f);
-
-                    GUILayout.BeginHorizontal();
-                    if (GUILayout.Button("+ Point (Cam)", _btnActiveStyle, GUILayout.Height(23)))
-                    {
-                        _photoLightRig.AddLight(PhotoLightType.Point, _mainCamera.transform.position, subjectAim);
-                        _selectedPhotoLightIdx = _photoLightRig.Lights.Count - 1;
-                    }
-                    if (GUILayout.Button("+ Spot (Cam)", _btnActiveStyle, GUILayout.Height(23)))
-                    {
-                        _photoLightRig.AddLight(PhotoLightType.Spot, _mainCamera.transform.position, subjectAim);
-                        _selectedPhotoLightIdx = _photoLightRig.Lights.Count - 1;
-                    }
-                    if (GUILayout.Button("3-Pt Studio", _btnStyle, GUILayout.Height(23)))
-                    {
-                        _photoLightRig.ApplyThreePointStudioPreset(subjectPos);
-                        _selectedPhotoLightIdx = 0;
-                    }
-                    GUILayout.EndHorizontal();
-
-                    if (_photoLightRig.Lights.Count > 0)
-                    {
-                        _selectedPhotoLightIdx = Mathf.Clamp(_selectedPhotoLightIdx, 0, _photoLightRig.Lights.Count - 1);
-                        GUILayout.Space(4);
-                        GUILayout.BeginHorizontal();
-                        for (int i = 0; i < _photoLightRig.Lights.Count; i++)
-                        {
-                            var li = _photoLightRig.Lights[i];
-                            string lbl = li.Enabled ? $"#{i + 1}" : $"({i + 1})";
-                            if (GUILayout.Button(lbl, _selectedPhotoLightIdx == i ? _btnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
-                                _selectedPhotoLightIdx = i;
-                        }
-                        GUILayout.EndHorizontal();
-
-                        var sel = _photoLightRig.Lights[_selectedPhotoLightIdx];
-                        bool changed = false;
-
-                        GUILayout.BeginVertical(_panelStyle);
-                        GUILayout.BeginHorizontal();
-                        bool en = GUILayout.Toggle(sel.Enabled, $" {sel.Name}");
-                        if (en != sel.Enabled) { sel.Enabled = en; changed = true; }
-                        if (GUILayout.Button(sel.Type == PhotoLightType.Point ? "Point" : "Spot", _resetBtnActiveStyle, GUILayout.Width(52), GUILayout.Height(20)))
-                        {
-                            sel.Type = sel.Type == PhotoLightType.Point ? PhotoLightType.Spot : PhotoLightType.Point;
-                            changed = true;
-                        }
-                        if (GUILayout.Button("Delete", _resetBtnStyle, GUILayout.Width(52), GUILayout.Height(20)))
-                        {
-                            _photoLightRig.RemoveLight(_selectedPhotoLightIdx);
-                            GUILayout.EndHorizontal();
-                            GUILayout.EndVertical();
-                            goto LightsDone;
-                        }
-                        GUILayout.EndHorizontal();
-
-                        GUILayout.BeginHorizontal();
-                        if (GUILayout.Button("Move to Cam", _btnStyle, GUILayout.Height(20)))
-                            _photoLightRig.MoveLightToCamera(sel, _mainCamera, subjectAim);
-                        if (GUILayout.Button("Aim at Actress", _btnStyle, GUILayout.Height(20)))
-                            _photoLightRig.AimLightAt(sel, subjectAim);
-                        GUILayout.EndHorizontal();
-
-                        changed |= DrawSliderWithReset("Intensity", ref sel.Intensity, 0f, 4.0f, 1.25f);
-                        changed |= DrawSliderWithReset("Range (m)", ref sel.Range, 0.5f, 25f, 6.5f);
-                        if (sel.Type == PhotoLightType.Spot)
-                            changed |= DrawSliderWithReset("Spot Angle", ref sel.SpotAngle, 10f, 130f, 48f);
-
-                        float cr = sel.Color.r, cg = sel.Color.g, cb = sel.Color.b;
-                        bool cChg = false;
-                        cChg |= DrawSliderWithReset("Color R", ref cr, 0f, 1f, 1.0f);
-                        cChg |= DrawSliderWithReset("Color G", ref cg, 0f, 1f, 0.96f);
-                        cChg |= DrawSliderWithReset("Color B", ref cb, 0f, 1f, 0.90f);
-                        if (cChg) { sel.Color = new Color(cr, cg, cb, 1f); changed = true; }
-
-                        float px = sel.Position.x, py = sel.Position.y, pz = sel.Position.z;
-                        bool pChg = false;
-                        pChg |= DrawSliderWithReset("Pos X", ref px, subjectPos.x - 8f, subjectPos.x + 8f, subjectPos.x);
-                        pChg |= DrawSliderWithReset("Pos Y", ref py, subjectPos.y - 1f, subjectPos.y + 8f, subjectPos.y + 1.8f);
-                        pChg |= DrawSliderWithReset("Pos Z", ref pz, subjectPos.z - 8f, subjectPos.z + 8f, subjectPos.z + 2f);
-                        if (pChg) { sel.Position = new Vector3(px, py, pz); changed = true; }
-
-                        if (changed)
-                            _photoLightRig.SyncAll();
-                        GUILayout.EndVertical();
-                    }
-                    else
-                    {
-                        GUILayout.Label("Spawn Point/Spot lights at your camera or click '3-Pt Studio' for instant dramatic studio lighting!", _smallLabelStyle);
-                    }
-                LightsDone: ;
-                }
-            }
-            else if (_photoSubTab == 3)
             {
                 // Quick Shading Style switcher + Post-FX Grading
                 if (_photoFx != null)
@@ -6724,9 +6934,6 @@ namespace AgaViewer.Viewer
 
             yield return new WaitForEndOfFrame();
 
-            // Hide light bulb gizmo markers during clean photo capture
-            _photoLightRig?.SetMarkersVisible(false);
-
             string err = null;
             if (_supersampler != null && _supersampler.CaptureHighResPng(file, targetW, targetH, out int aw, out int ah, out err))
             {
@@ -6744,9 +6951,6 @@ namespace AgaViewer.Viewer
                     ? $"Saved clean photo: {file}"
                     : $"Saved fallback photo ({err}): {file}";
             }
-
-            if (_photoLightRig != null && _photoLightRig.ShowLightGizmos)
-                _photoLightRig.SetMarkersVisible(true);
         }
 
         private void OnApplicationQuit()

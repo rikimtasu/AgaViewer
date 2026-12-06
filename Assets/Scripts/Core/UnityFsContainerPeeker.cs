@@ -26,6 +26,12 @@ namespace AgaViewer.Core
 
         public static string[] TryPeekContainerPaths(string fullPath)
         {
+            return TryPeekContainerPaths(fullPath, out _);
+        }
+
+        public static string[] TryPeekContainerPaths(string fullPath, out bool isDummyModel)
+        {
+            isDummyModel = false;
             if (string.IsNullOrEmpty(fullPath) || !File.Exists(fullPath))
                 return Array.Empty<string>();
 
@@ -33,7 +39,7 @@ namespace AgaViewer.Core
             {
                 using (var stream = new AssetBundleEncStream(fullPath))
                 {
-                    return TryPeekFromStream(stream);
+                    return TryPeekFromStream(stream, detectDummy: true, out isDummyModel);
                 }
             }
             catch
@@ -56,7 +62,7 @@ namespace AgaViewer.Core
                 using (var ms = new MemoryStream(prefixBytes, writable: false))
                 using (var stream = new AssetBundleEncStream(ms, forceEncrypted: null, overrideFullLength: fullFileSize))
                 {
-                    return TryPeekFromStream(stream);
+                    return TryPeekFromStream(stream, detectDummy: false, out _);
                 }
             }
             catch
@@ -65,8 +71,34 @@ namespace AgaViewer.Core
             }
         }
 
-        private static string[] TryPeekFromStream(Stream stream)
+        public static bool IsDummyAssetName(string name)
         {
+            if (string.IsNullOrEmpty(name)) return false;
+            string n = name.Trim().ToLowerInvariant();
+            if (n.Length < 4) return false;
+
+            if (n.Contains("dummy") || n.Contains("dammy"))
+            {
+                // Ignore benign helper/rig/shadow utility names if they appear on a real model
+                if (n.Contains("shadow") || n.Contains("bone") || n.Contains("loc") ||
+                    n.Contains("node") || n.Contains("null") || n.Contains("mask") ||
+                    n.Contains("alpha") || n.Contains("black") || n.Contains("white"))
+                    return false;
+                return true;
+            }
+
+            // Known COLOPL/AGA placeholder body/model IDs
+            if (n.StartsWith("chr0_000", StringComparison.Ordinal) ||
+                n.StartsWith("chr1_000", StringComparison.Ordinal) ||
+                n.Contains("dummymodel") || n.Contains("dummy_model"))
+                return true;
+
+            return false;
+        }
+
+        private static string[] TryPeekFromStream(Stream stream, bool detectDummy, out bool isDummyModel)
+        {
+            isDummyModel = false;
             long streamLen = stream.Length;
             if (streamLen < 64) return null;
 
@@ -278,6 +310,7 @@ namespace AgaViewer.Core
 
             long abOff = -1;
             int abSize = 0;
+            List<(long off, int size)> namedCheckObjs = detectDummy ? new List<(long, int)>(16) : null;
             for (int i = 0; i < objCount; i++)
             {
                 hp = (hp + 3) & ~3;
@@ -300,11 +333,20 @@ namespace AgaViewer.Core
                     tidx = ReadInt32(hdr, hp, littleEndian); hp += 4;
                 }
 
-                if (tidx >= 0 && tidx < typeClassIds.Length && typeClassIds[tidx] == 142)
+                if (tidx >= 0 && tidx < typeClassIds.Length)
                 {
-                    abOff = dataOff + bstart;
-                    abSize = bsize;
-                    break;
+                    int cid = typeClassIds[tidx];
+                    if (cid == 142 && abOff < 0)
+                    {
+                        abOff = dataOff + bstart;
+                        abSize = bsize;
+                        if (!detectDummy) break;
+                    }
+                    else if (detectDummy && (cid == 21 || cid == 28 || cid == 43) && bsize >= 8 && namedCheckObjs.Count < 64)
+                    {
+                        // ClassID 21 = Material, 28 = Texture2D, 43 = Mesh (all start with m_Name string)
+                        namedCheckObjs.Add((dataOff + bstart, bsize));
+                    }
                 }
             }
 
@@ -344,6 +386,40 @@ namespace AgaViewer.Core
                 ap += 20; // AssetInfo: preloadIndex(4) + preloadSize(4) + PPtr(12)
                 if (!string.IsNullOrEmpty(s) && seen.Add(s))
                     list.Add(s);
+            }
+
+            if (detectDummy && namedCheckObjs != null && namedCheckObjs.Count > 0)
+            {
+                bool isPartPrefabBundle = false;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    string p = list[i];
+                    if (p.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) &&
+                        p.IndexOf("avatar/parts", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        isPartPrefabBundle = true;
+                        break;
+                    }
+                }
+
+                if (isPartPrefabBundle)
+                {
+                    for (int i = 0; i < namedCheckObjs.Count; i++)
+                    {
+                        var (oOff, oSz) = namedCheckObjs[i];
+                        int readLen = Math.Min(oSz, 96);
+                        byte[] head = ReadCab(oOff, readLen);
+                        if (head == null || head.Length < 8) continue;
+                        int nlen = ReadInt32(head, 0, littleEndian);
+                        if (nlen <= 0 || nlen > head.Length - 4) continue;
+                        string objName = Encoding.UTF8.GetString(head, 4, nlen);
+                        if (IsDummyAssetName(objName))
+                        {
+                            isDummyModel = true;
+                            break;
+                        }
+                    }
+                }
             }
 
             return list.ToArray();

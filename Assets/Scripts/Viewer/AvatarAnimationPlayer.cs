@@ -694,25 +694,26 @@ namespace AgaViewer.Viewer
             if (info.IsBattleWin || code == "b31" || code == "b32" || code == "b33" || code == "b34" || code == "u02")
             {
                 // Battle Win & Victory Result Loops: joyful victory smile (extra bright when f03 smile track triggers!)
+                // Note: AGA's eyes_joy / mouth_joy / mouth_smile are discrete swap morphs and must be 0 or 100
+                // (partial weights like 30 or 85 leave the open/closed eye or mouth geometry half-clipped into the face).
                 if (f03Active || code == "b31")
                 {
-                    SetAutoTarget(_bsBrowJoy, 70f);
-                    SetAutoTarget(_bsEyesJoy, 85f);
-                    SetAutoTarget(_bsMouthJoy, 80f);
+                    SetAutoTarget(_bsBrowJoy, 100f);
+                    SetAutoTarget(_bsEyesJoy, 100f);
+                    SetAutoTarget(_bsMouthJoy, 100f);
                     ActiveAutoExpressionLabel = "Victory Joy (Synced)";
                 }
                 else if (f02Active && (code == "b28" || code == "b29" || code == "b30"))
                 {
-                    SetAutoTarget(_bsBrowJoy, 45f);
-                    SetAutoTarget(_bsMouthSmile, 75f);
+                    SetAutoTarget(_bsBrowJoy, 80f);
+                    SetAutoTarget(_bsMouthSmile, 100f);
                     allowBlink = true;
                     ActiveAutoExpressionLabel = "Victory Smile (Wing)";
                 }
                 else
                 {
-                    SetAutoTarget(_bsBrowJoy, 55f);
-                    SetAutoTarget(_bsEyesJoy, 30f);
-                    SetAutoTarget(_bsMouthSmile, 85f);
+                    SetAutoTarget(_bsBrowJoy, 80f);
+                    SetAutoTarget(_bsMouthSmile, 100f);
                     allowBlink = true;
                     ActiveAutoExpressionLabel = "Victory Smile";
                 }
@@ -720,37 +721,33 @@ namespace AgaViewer.Viewer
             else if (info.IsBattleIntro || code == "u01" || code == "u101")
             {
                 // Battle Intro (Stage Start): confident determined launch look
-                SetAutoTarget(_bsBrowAngry, f02Active ? 60f : 40f);
-                SetAutoTarget(_bsMouthSmile, f02Active ? 20f : 35f);
+                SetAutoTarget(_bsBrowAngry, f02Active ? 75f : 50f);
+                SetAutoTarget(_bsMouthSmile, f02Active ? 0f : 100f);
                 allowBlink = !f02Active;
                 ActiveAutoExpressionLabel = "Battle Intro (Determined)";
             }
             else if (code == "b19" || code == "b22" || code == "b35")
             {
                 // Stagger / Hit / Knockback: wince expression
-                SetAutoTarget(_bsBrowSad, 90f);
-                SetAutoTarget(_bsEyesPati, 80f);
-                SetAutoTarget(_bsMouthSad, 70f);
-                SetAutoTarget(_bsMouthPaku1, 30f);
+                SetAutoTarget(_bsBrowSad, 100f);
+                SetAutoTarget(_bsEyesPati, 100f);
+                SetAutoTarget(_bsMouthSad, 100f);
                 ActiveAutoExpressionLabel = "Hit / Wince";
             }
             else if (code.StartsWith("d") || code.StartsWith("x"))
             {
                 // Melee Combo Slashes & SP Melee: intense battle shout peaking mid-swing!
                 float peak = Mathf.Sin(normT * Mathf.PI);
-                SetAutoTarget(_bsBrowAngry, 90f);
-                SetAutoTarget(_bsEyesSurprised, 20f * peak);
-                SetAutoTarget(_bsMouthPaku2, 85f * peak);
-                SetAutoTarget(_bsMouthSad, 35f * (1f - peak));
+                SetAutoTarget(_bsBrowAngry, 100f);
+                SetAutoTarget(_bsMouthPaku2, 95f * peak);
                 ActiveAutoExpressionLabel = "Melee Battle Shout";
             }
             else if (code == "b11" || code == "b12" || code.StartsWith("y"))
             {
                 // Charge Shot / SP Shot: intense focus + firing shout
                 float peak = Mathf.Sin(normT * Mathf.PI);
-                SetAutoTarget(_bsBrowAngry, 85f);
-                SetAutoTarget(_bsMouthPaku2, 70f * peak);
-                SetAutoTarget(_bsMouthPaku1, 25f);
+                SetAutoTarget(_bsBrowAngry, 90f);
+                SetAutoTarget(_bsMouthPaku2, 85f * peak);
                 ActiveAutoExpressionLabel = "Charge Shot Shout";
             }
             else if (code.StartsWith("e") || code.StartsWith("s") || code.StartsWith("r") || code.StartsWith("v") || code.StartsWith("w"))
@@ -758,40 +755,36 @@ namespace AgaViewer.Viewer
                 // SP / Active Skills: honor live f02/f03 keyframes with dramatic skill shout!
                 if (f03Active)
                 {
-                    SetAutoTarget(_bsBrowAngry, 95f);
-                    SetAutoTarget(_bsEyesSurprised, 35f);
-                    SetAutoTarget(_bsMouthPaku2, 95f);
+                    SetAutoTarget(_bsBrowAngry, 100f);
+                    SetAutoTarget(_bsMouthPaku2, 100f);
                     ActiveAutoExpressionLabel = "SP Skill Climax (Synced)";
                 }
                 else if (f02Active)
                 {
-                    SetAutoTarget(_bsBrowAngry, 85f);
-                    SetAutoTarget(_bsEyesPati, 75f);
-                    SetAutoTarget(_bsMouthSad, 40f);
+                    SetAutoTarget(_bsBrowAngry, 90f);
+                    SetAutoTarget(_bsEyesPati, 100f);
                     ActiveAutoExpressionLabel = "SP Skill Focus (Synced)";
                 }
                 else
                 {
                     float peak = Mathf.Sin(normT * Mathf.PI);
-                    SetAutoTarget(_bsBrowAngry, 80f);
-                    SetAutoTarget(_bsMouthPaku1, 55f * peak);
-                    SetAutoTarget(_bsMouthSad, 25f);
+                    SetAutoTarget(_bsBrowAngry, 85f);
+                    SetAutoTarget(_bsMouthPaku1, 70f * peak);
                     ActiveAutoExpressionLabel = "Skill / SP Focus";
                 }
             }
             else if (info.Category == AnimCategory.BattleAttack || code.StartsWith("b0"))
             {
                 // Shot Fire Bursts / Rapid Fire: focused combat expression
-                SetAutoTarget(_bsBrowAngry, 70f);
-                SetAutoTarget(_bsMouthPaku1, 35f);
-                SetAutoTarget(_bsMouthSad, 20f);
+                SetAutoTarget(_bsBrowAngry, 75f);
+                SetAutoTarget(_bsMouthPaku1, 45f);
                 ActiveAutoExpressionLabel = "Shot Fire Focus";
             }
             else if (info.Category == AnimCategory.Hangar || code == "b37")
             {
                 // Hangar Casual / Gear & Area Standby: friendly calm smile + natural blink
-                SetAutoTarget(_bsBrowJoy, 30f);
-                SetAutoTarget(_bsMouthSmile, 65f);
+                SetAutoTarget(_bsBrowJoy, 50f);
+                SetAutoTarget(_bsMouthSmile, 100f);
                 allowBlink = true;
                 ActiveAutoExpressionLabel = "Hangar Smile";
             }
@@ -800,21 +793,19 @@ namespace AgaViewer.Viewer
                 // Battle Flight / Boost / Melee Stance / Guard / Hover Idle
                 if (f02Active)
                 {
-                    SetAutoTarget(_bsBrowAngry, 80f);
-                    SetAutoTarget(_bsMouthSad, 40f);
+                    SetAutoTarget(_bsBrowAngry, 85f);
                     ActiveAutoExpressionLabel = "Combat Ready (Synced)";
                 }
                 else
                 {
-                    SetAutoTarget(_bsBrowAngry, 50f);
-                    SetAutoTarget(_bsMouthSad, 15f);
+                    SetAutoTarget(_bsBrowAngry, 55f);
                     allowBlink = true;
                     ActiveAutoExpressionLabel = "Battle Focus";
                 }
             }
 
             // Add subtle natural eye blink on calm / idle / victory / stance poses
-            if (allowBlink && _bsEyesPati >= 0 && _autoTargets[_bsEyesJoy] < 40f)
+            if (allowBlink && _bsEyesPati >= 0 && _autoTargets[_bsEyesJoy] < 50f)
             {
                 _blinkTimer += Time.deltaTime;
                 if (_blinkTimer >= _nextBlinkInterval)
@@ -838,7 +829,15 @@ namespace AgaViewer.Viewer
             int count = Mathf.Min(_autoWeights.Length, _faceRenderer.sharedMesh.blendShapeCount);
             for (int i = 0; i < count; i++)
             {
-                _autoWeights[i] = Mathf.MoveTowards(_autoWeights[i], _autoTargets[i], step);
+                // Snap discrete swap-mesh BlendShapes (eyes_joy/surprised/huh/wobbly, mouth_joy/smile/sad/surprised)
+                // directly to 0 or 100 so they never linger half-clipped inside the face mesh during transitions.
+                bool isDiscreteSwap =
+                    i == _bsEyesJoy || i == _bsEyesSurprised || i == _bsEyesHuh || i == _bsEyesWobbly ||
+                    i == _bsMouthJoy || i == _bsMouthSmile || i == _bsMouthSad || i == _bsMouthSurprised;
+
+                _autoWeights[i] = isDiscreteSwap
+                    ? (_autoTargets[i] >= 50f ? 100f : 0f)
+                    : Mathf.MoveTowards(_autoWeights[i], _autoTargets[i], step);
                 _faceRenderer.SetBlendShapeWeight(i, _autoWeights[i]);
             }
         }
