@@ -11,9 +11,9 @@ The viewer should:
 3. Provide an interactive 3D viewport (orbit/pan/zoom camera, animation playback, lighting, and optional export).
 
 ## 2. Local DMM PC Paths
-* **Executable & Engine Folder:** `C:\Users\User\alicegearaegisexe`
+* **Executable & Engine Folder:** `%USERPROFILE%\alicegearaegisexe`
   * Contains `UnityPlayer.dll` (check File Version for the exact Unity Editor version), `GameAssembly.dll`, and `*_Data\il2cpp_data\Metadata\global-metadata.dat`.
-* **Downloaded Assets (`persistentDataPath`):** `C:\Users\User\AppData\LocalLow\COLOPL, Inc_\アリス・ギア・アイギス`
+* **Downloaded Assets (`persistentDataPath`):** `%USERPROFILE%\AppData\LocalLow\COLOPL, Inc_\アリス・ギア・アイギス`
   * Contains downloaded character models, gear, animations, textures, and asset manifests.
 
 ## 3. Auto-Detection Helper (`AliceGearLocator.cs`)
@@ -76,8 +76,8 @@ public static class AliceGearLocator
 ```
 
 ## 4. Next Steps for Antigravity
-1. **Check Unity version:** Inspect `UnityPlayer.dll` in `C:\Users\User\alicegearaegisexe` to determine the exact Unity Editor version to target.
-2. **Inspect asset cache:** List the directory structure and file headers inside `C:\Users\User\AppData\LocalLow\COLOPL, Inc_\アリス・ギア・アイギス` to check whether bundles use standard `UnityFS` headers or custom encryption/wrappers, and locate the asset manifest database/index.
+1. **Check Unity version:** Inspect `UnityPlayer.dll` in `%USERPROFILE%\alicegearaegisexe` to determine the exact Unity Editor version to target.
+2. **Inspect asset cache:** List the directory structure and file headers inside `%USERPROFILE%\AppData\LocalLow\COLOPL, Inc_\アリス・ギア・アイギス` to check whether bundles use standard `UnityFS` headers or custom encryption/wrappers, and locate the asset manifest database/index.
 3. **Dump IL2CPP metadata:** Run [Il2CppInspector](https://github.com/djkaty/Il2CppInspector) (or [Il2CppInspectorPro](https://github.com/Jadis0x/Il2CppInspectorPro)) on `GameAssembly.dll` + `global-metadata.dat` to recover:
    * AssetBundle loading/decryption classes
    * Character & gear attachment scripts

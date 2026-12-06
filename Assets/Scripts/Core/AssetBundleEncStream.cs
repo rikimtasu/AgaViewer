@@ -34,7 +34,7 @@ namespace AgaViewer.Core
         {
         }
 
-        public AssetBundleEncStream(Stream baseStream, bool? forceEncrypted = null)
+        public AssetBundleEncStream(Stream baseStream, bool? forceEncrypted = null, long? overrideFullLength = null)
         {
             _baseStream = baseStream ?? throw new ArgumentNullException(nameof(baseStream));
 
@@ -52,7 +52,8 @@ namespace AgaViewer.Core
                 _offset = 0;
             }
 
-            _seed = (uint)Math.Max(0, _baseStream.Length - _offset);
+            long effectiveLen = overrideFullLength.HasValue ? overrideFullLength.Value : _baseStream.Length;
+            _seed = (uint)Math.Max(0, effectiveLen - _offset);
 
             if (forceEncrypted.HasValue)
             {

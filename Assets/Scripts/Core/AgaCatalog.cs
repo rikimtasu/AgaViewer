@@ -164,7 +164,7 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, IndexedPart> _firstFaceByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedPart> _firstHairByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
 
-        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v12.json");
+        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v14.json");
 
         private sealed class MasterNameBank
         {
@@ -666,7 +666,7 @@ namespace AgaViewer.Core
             if (d == "hd/home/stage" || d == "hd/photo/stage" || s.StartsWith("hstg")) return StageCategory.HomeRoom;
             if (d == "hd/home/bg" || d == "hd/quest/frontierbg" || d == "hd/enigma/bg" || s.StartsWith("bg1_")) return StageCategory.HomeBg;
             if (d == "hd/stage" || d == "hd/invasion/stage" || s.StartsWith("stg0_") || s.StartsWith("stg1_")) return StageCategory.BattleStage;
-            if (d == "hd/gpup" || s.StartsWith("gpup")) return StageCategory.HangarOrUi;
+            if (d == "hd/gpup" || s.StartsWith("gpup") || s == "bg_accessory" || s == "gch_stage_0927") return StageCategory.HangarOrUi;
             return StageCategory.GachaStage;
         }
 
@@ -1237,9 +1237,20 @@ namespace AgaViewer.Core
             if (cat == StageCategory.HomeRoom)
             {
                 string timeTag = bank.HomeStageTimeLabel.TryGetValue(stem, out string tl) ? tl : InferTimeSlot(stem);
-                string roomName = stem.StartsWith("hstg1_80009", StringComparison.OrdinalIgnoreCase)
-                    ? "Narukozaka Office"
-                    : "Home Office Room";
+                string roomName;
+                if (stem.StartsWith("hstg1_80009", StringComparison.OrdinalIgnoreCase) ||
+                    stem.StartsWith("hstg1_00001", StringComparison.OrdinalIgnoreCase))
+                {
+                    roomName = "Narukozaka Office";
+                }
+                else
+                {
+                    string[] segs = stem.Split('_');
+                    string idPart = segs.Length >= 2 ? segs[1] : stem;
+                    roomName = idPart.StartsWith("80", StringComparison.Ordinal)
+                        ? $"Event / Special Stage #{idPart}"
+                        : $"Home Stage #{idPart}";
+                }
                 return $"[Home Room] {roomName} ({timeTag}) ({stem})";
             }
 
@@ -1250,7 +1261,7 @@ namespace AgaViewer.Core
                 if (dir == "hd/enigma/bg")
                     return $"[Sky/BG] Enigma Backdrop ({stem})";
                 string skyName = DescribeHomeBg(stem, out bool isSkyDome);
-                return isSkyDome ? $"[Home Sky/BG] {skyName} ({stem})" : $"[VN / Story BG] {skyName} ({stem})";
+                return isSkyDome ? $"[Sky Dome] {skyName} ({stem})" : $"[2D Backdrop] {skyName} ({stem})";
             }
 
             if (cat == StageCategory.BattleStage)
@@ -1292,13 +1303,13 @@ namespace AgaViewer.Core
             }
 
             if (stem.Equals("bg_accessory", StringComparison.OrdinalIgnoreCase))
-                return $"[Gacha] Accessory Fitting Room ({stem})";
+                return $"[Hangar] Accessory Fitting Room ({stem})";
             if (stem.Equals("gch_stage_0001", StringComparison.OrdinalIgnoreCase))
                 return $"[Gacha] Costume Boutique Showroom ({stem})";
             if (stem.Equals("gch_stage_0914", StringComparison.OrdinalIgnoreCase))
                 return $"[Gacha] Scout Hangar Gate ({stem})";
             if (stem.Equals("gch_stage_0927", StringComparison.OrdinalIgnoreCase))
-                return $"[Gacha] Mirror Fitting Studio ({stem})";
+                return $"[Hangar] Mirror Fitting Studio ({stem})";
             if (stem.StartsWith("gch_stage_", StringComparison.OrdinalIgnoreCase))
                 return $"[Gacha] Scout Stage #{stem.Substring(10)} ({stem})";
 
@@ -1308,8 +1319,8 @@ namespace AgaViewer.Core
         private static string InferTimeSlot(string stem)
         {
             if (stem.EndsWith("_01", StringComparison.OrdinalIgnoreCase)) return "Day";
-            if (stem.EndsWith("_02", StringComparison.OrdinalIgnoreCase)) return "Evening / Night";
-            if (stem.EndsWith("_03", StringComparison.OrdinalIgnoreCase)) return "Late Night";
+            if (stem.EndsWith("_02", StringComparison.OrdinalIgnoreCase)) return "Evening / Sunset";
+            if (stem.EndsWith("_03", StringComparison.OrdinalIgnoreCase)) return "Night";
             return "Standard";
         }
 
@@ -1331,7 +1342,7 @@ namespace AgaViewer.Core
                 case "998": return "Neutral Backdrop Dome";
                 default:
                     isSkyDome = false;
-                    return $"VN / Story Backdrop #{id}";
+                    return $"2D Backdrop Panel #{id}";
             }
         }
 
@@ -1976,6 +1987,70 @@ namespace AgaViewer.Core
                 return true;
             color = Color.white;
             return false;
+        }
+
+        /// <summary>
+        /// Maps an Alice Gear Aegis actressId to her source IP / Collaboration franchise for 2-level IP -> Actress grouping.
+        /// </summary>
+        public static string GetActressIpGroup(string actressId, out int sortOrder)
+        {
+            sortOrder = 99;
+            if (string.IsNullOrEmpty(actressId))
+                return "Shared / Generic";
+
+            if (!int.TryParse(actressId, out int id))
+            {
+                sortOrder = 0;
+                return "Alice Gear Aegis";
+            }
+
+            if (id < 500 || id == 647 || id >= 800)
+            {
+                sortOrder = 0;
+                return "Alice Gear Aegis";
+            }
+
+            switch (id)
+            {
+                case 601: case 602: case 603: case 604: case 610: case 649: case 650:
+                    sortOrder = 1; return "Frame Arms Girl";
+                case 605:
+                    sortOrder = 2; return "Megami Device";
+                case 606: case 607: case 608: case 609:
+                case 624: case 625: case 626: case 627:
+                case 677: case 678: case 679:
+                    sortOrder = 3; return "Strike Witches";
+                case 611: case 612: case 613: case 614: case 615: case 616:
+                case 633: case 634: case 635: case 636:
+                case 668: case 674: case 675: case 676:
+                    sortOrder = 4; return "Battle Girl High School";
+                case 617:
+                    sortOrder = 5; return "Desktop Army";
+                case 618: case 619: case 639:
+                    sortOrder = 6; return "DEAD OR ALIVE Xtreme";
+                case 620: case 621: case 622:
+                    sortOrder = 7; return "Project Tokyo Dolls";
+                case 623: case 638:
+                    sortOrder = 8; return "Darius / TAITO";
+                case 628: case 629: case 630:
+                    sortOrder = 9; return "STEINS;GATE";
+                case 640: case 641:
+                    sortOrder = 10; return "Saga of Tanya the Evil";
+                case 645: case 646:
+                    sortOrder = 11; return "Dirty Pair";
+                case 651: case 652: case 653: case 654:
+                    sortOrder = 12; return "Sousai Shojo Teien";
+                case 655: case 656:
+                    sortOrder = 13; return "Laid-Back Camp (Yuru Camp)";
+                case 660:
+                    sortOrder = 14; return "Hatsune Miku";
+                case 664: case 665:
+                    sortOrder = 15; return "Code Geass";
+                case 682:
+                    sortOrder = 16; return "Magical Girl Lyrical Nanoha";
+                default:
+                    sortOrder = 17; return "Other Collaborations";
+            }
         }
 
         private static bool TryParseRgbCell(object cell, out Color col)

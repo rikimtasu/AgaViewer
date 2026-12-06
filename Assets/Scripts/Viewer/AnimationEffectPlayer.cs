@@ -19,15 +19,22 @@ namespace AgaViewer.Viewer
         private AvatarAnimationPlayer _animPlayer;
 
         private readonly List<GameObject> _activeEffects = new List<GameObject>();
+        private readonly List<Material> _ownedFxMaterials = new List<Material>();
         private readonly List<Vector3> _activeBaseScales = new List<Vector3>();
+        private readonly List<GameObject> _gearSocketEffects = new List<GameObject>();
+        private readonly List<Vector3> _gearSocketBaseScales = new List<Vector3>();
         private Coroutine _spawnRoutine;
+        private Coroutine _gearSocketRoutine;
         private string _lastClipPath;
         private float _lastAnimTime;
         private int _effectVariantOffset;
+        private int _gearSocketVariantOffset;
 
         public bool EffectsEnabled { get; private set; } = true;
+        public bool GearSocketFxEnabled { get; private set; } = false;
         public float EffectScaleMultiplier { get; private set; } = 1.0f;
         public string ActiveEffectId { get; private set; } = string.Empty;
+        public string ActiveGearSocketFxId { get; private set; } = string.Empty;
 
         public void SetEffectScale(float scale)
         {
@@ -37,6 +44,179 @@ namespace AgaViewer.Viewer
                 if (_activeEffects[i] != null)
                     _activeEffects[i].transform.localScale = _activeBaseScales[i] * EffectScaleMultiplier;
             }
+            for (int i = 0; i < _gearSocketEffects.Count && i < _gearSocketBaseScales.Count; i++)
+            {
+                if (_gearSocketEffects[i] != null)
+                    _gearSocketEffects[i].transform.localScale = _gearSocketBaseScales[i] * EffectScaleMultiplier;
+            }
+        }
+
+        public void SetGearSocketFxEnabled(bool enabled)
+        {
+            if (GearSocketFxEnabled == enabled) return;
+            GearSocketFxEnabled = enabled;
+            if (!GearSocketFxEnabled)
+                StopGearSocketFx();
+            else
+                RefreshGearSocketFx();
+        }
+
+        public void CycleGearSocketFx()
+        {
+            _gearSocketVariantOffset++;
+            if (!GearSocketFxEnabled) GearSocketFxEnabled = true;
+            RefreshGearSocketFx();
+        }
+
+        public void RefreshGearSocketFx()
+        {
+            StopGearSocketFx();
+            if (!GearSocketFxEnabled || _bundles == null || _catalog == null || _assembler == null || _assembler.CharacterRoot == null)
+                return;
+            if (_assembler.DisplayMode != AvatarDisplayMode.Battle)
+                return;
+            _gearSocketRoutine = StartCoroutine(SpawnGearSocketFxAsync(_gearSocketVariantOffset));
+        }
+
+        public void StopGearSocketFx()
+        {
+            if (_gearSocketRoutine != null)
+            {
+                StopCoroutine(_gearSocketRoutine);
+                _gearSocketRoutine = null;
+            }
+            for (int i = 0; i < _gearSocketEffects.Count; i++)
+            {
+                if (_gearSocketEffects[i] != null)
+                    Destroy(_gearSocketEffects[i]);
+            }
+            _gearSocketEffects.Clear();
+            _gearSocketBaseScales.Clear();
+            ActiveGearSocketFxId = string.Empty;
+        }
+
+        public void SetParticlesPaused(bool paused)
+        {
+            ApplyPauseToList(_activeEffects, paused);
+            ApplyPauseToList(_gearSocketEffects, paused);
+        }
+
+        public void StepParticles(float dt)
+        {
+            if (dt <= 0f) return;
+            StepList(_activeEffects, dt);
+            StepList(_gearSocketEffects, dt);
+        }
+
+        private static void ApplyPauseToList(List<GameObject> list, bool paused)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                GameObject go = list[i];
+                if (go == null) continue;
+                foreach (var ps in go.GetComponentsInChildren<ParticleSystem>(true))
+                {
+                    if (ps == null) continue;
+                    if (paused) ps.Pause(true);
+                    else ps.Play(true);
+                }
+            }
+        }
+
+        private static void StepList(List<GameObject> list, float dt)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                GameObject go = list[i];
+                if (go == null) continue;
+                foreach (var ps in go.GetComponentsInChildren<ParticleSystem>(true))
+                {
+                    if (ps == null) continue;
+                    ps.Simulate(dt, true, false, false);
+                }
+            }
+        }
+
+        private IEnumerator SpawnGearSocketFxAsync(int variantOffset)
+        {
+            var sockets = _assembler.GetGearEffectSockets();
+            if (sockets == null || sockets.Count == 0)
+                yield break;
+
+            // Cap to at most 4 primary sockets (e.g. @arm_eff_01/02 + @leg_eff_01/02) so viewport stays crisp
+            int count = Mathf.Min(sockets.Count, 4);
+            string role = sockets[0].StartsWith("shw_", StringComparison.OrdinalIgnoreCase) ? "shot" : "melee";
+            int seed = 101 + variantOffset;
+            if (!_catalog.TryFindEffectForRole(role, seed, out var eff) || eff == null)
+            {
+                if (!_catalog.TryFindEffectForRole("general", seed, out eff) || eff == null)
+                    yield break;
+            }
+
+            AssetBundle bundle = null;
+            yield return _bundles.LoadBundleAsync(eff.bundleFile, persistent: false, b => bundle = b);
+            if (bundle == null || !GearSocketFxEnabled || _assembler == null || _assembler.CharacterRoot == null)
+                yield break;
+
+            var req = bundle.LoadAssetAsync<GameObject>(eff.assetPath);
+            yield return req;
+            if (!(req.asset is GameObject prefab) || !GearSocketFxEnabled || _assembler == null || _assembler.CharacterRoot == null)
+                yield break;
+
+            for (int s = 0; s < count; s++)
+            {
+                Transform parent = _assembler.FindBone(sockets[s]);
+                if (parent == null) continue;
+
+                GameObject instance = Instantiate(prefab, parent, false);
+                instance.name = $"[GearFX] {eff.effectId}_{sockets[s]}";
+                instance.transform.localPosition = Vector3.zero;
+                instance.transform.localRotation = Quaternion.identity;
+
+                var particleSystems = instance.GetComponentsInChildren<ParticleSystem>(true);
+                float maxExtent = 0f;
+                foreach (var ps in particleSystems)
+                {
+                    var main = ps.main;
+                    main.scalingMode = ParticleSystemScalingMode.Hierarchy;
+                    main.loop = true;
+                    main.playOnAwake = true;
+                    float psSize = main.startSize3D
+                        ? Mathf.Max(main.startSizeX.constantMax, Mathf.Max(main.startSizeY.constantMax, main.startSizeZ.constantMax))
+                        : main.startSize.constantMax;
+                    if (psSize > maxExtent) maxExtent = psSize;
+                    if (ps.shape.enabled && ps.shape.radius > maxExtent)
+                        maxExtent = ps.shape.radius * 2f;
+                }
+                foreach (var mr in instance.GetComponentsInChildren<MeshRenderer>(true))
+                {
+                    float ext = mr.bounds.size.magnitude;
+                    if (ext > maxExtent) maxExtent = ext;
+                }
+
+                // Gear socket FX should be tight, jewel-like energy emitters (~0.35m)
+                float normalizeScale = maxExtent > 0.35f
+                    ? Mathf.Clamp(0.35f / maxExtent, 0.03f, 0.24f)
+                    : 0.20f;
+                Vector3 pScale = parent.lossyScale;
+                Vector3 baseScale = new Vector3(
+                    normalizeScale / Mathf.Max(0.05f, Mathf.Abs(pScale.x)),
+                    normalizeScale / Mathf.Max(0.05f, Mathf.Abs(pScale.y)),
+                    normalizeScale / Mathf.Max(0.05f, Mathf.Abs(pScale.z)));
+                instance.transform.localScale = baseScale * EffectScaleMultiplier;
+
+                ApplyFxShaders(instance);
+                foreach (var ps in particleSystems)
+                {
+                    ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    ps.Play(true);
+                }
+
+                _gearSocketEffects.Add(instance);
+                _gearSocketBaseScales.Add(baseScale);
+            }
+
+            ActiveGearSocketFxId = eff.effectId;
         }
 
         public void Initialize(
@@ -100,6 +280,12 @@ namespace AgaViewer.Viewer
             }
             _activeEffects.Clear();
             _activeBaseScales.Clear();
+            for (int i = 0; i < _ownedFxMaterials.Count; i++)
+            {
+                if (_ownedFxMaterials[i] != null)
+                    Destroy(_ownedFxMaterials[i]);
+            }
+            _ownedFxMaterials.Clear();
             ActiveEffectId = string.Empty;
         }
 
@@ -304,6 +490,7 @@ namespace AgaViewer.Viewer
                 for (int i = 0; i < mats.Length; i++)
                 {
                     if (mats[i] == null) continue;
+                    _ownedFxMaterials.Add(mats[i]);
                     bool keptAsToon = FixFxMaterial(mats[i], _bundles, r);
                     if (keptAsToon) isOpaqueToonProp = true;
                 }
@@ -313,6 +500,7 @@ namespace AgaViewer.Viewer
                 if (r is ParticleSystemRenderer psr && psr.trailMaterial != null)
                 {
                     Material trailMat = new Material(psr.trailMaterial);
+                    _ownedFxMaterials.Add(trailMat);
                     FixFxMaterial(trailMat, _bundles, null);
                     psr.trailMaterial = trailMat;
                 }
@@ -622,6 +810,7 @@ namespace AgaViewer.Viewer
         private void OnDestroy()
         {
             StopEffects();
+            StopGearSocketFx();
         }
     }
 }

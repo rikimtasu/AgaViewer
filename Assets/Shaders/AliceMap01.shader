@@ -39,6 +39,45 @@ Shader "AgaViewer/Alice_Map_01"
             float _AgaGakuRimStrength;
             float _AgaActressCount;
             float4 _AgaActressPos[6];
+            float4 _AgaStageLightTint;
+            float _AgaStageExposure;
+            float _PhotoLightCount;
+            float _PhotoSceneLightDim;
+            float4 _PhotoLightPosRange[8];
+            float4 _PhotoLightColorInt[8];
+            float4 _PhotoLightDirSpot[8];
+
+            float3 EvaluatePhotoLightsMap(float3 worldPos, float3 N, float3 albedo)
+            {
+                if (_PhotoLightCount < 0.5) return float3(0, 0, 0);
+                int cnt = (int)min(_PhotoLightCount, 8.0);
+                float3 acc = float3(0, 0, 0);
+                for (int k = 0; k < 8; k++)
+                {
+                    if (k >= cnt) break;
+                    float3 lPos = _PhotoLightPosRange[k].xyz;
+                    float lRange = max(_PhotoLightPosRange[k].w, 0.25);
+                    float3 toL = lPos - worldPos;
+                    float dist = length(toL);
+                    if (dist >= lRange) continue;
+                    float3 L = toL / max(dist, 1e-4);
+                    float normD = dist / lRange;
+                    float atten = saturate(1.0 - normD * normD);
+                    atten *= atten;
+
+                    float4 ds = _PhotoLightDirSpot[k];
+                    if (ds.w > -1.5)
+                    {
+                        float spotDot = dot(-L, normalize(ds.xyz));
+                        atten *= smoothstep(ds.w, min(0.999, ds.w + 0.14), spotDot);
+                    }
+
+                    float ndl = saturate(dot(N, L) * 0.70 + 0.30);
+                    float3 lCol = _PhotoLightColorInt[k].rgb * _PhotoLightColorInt[k].a;
+                    acc += albedo * lCol * (ndl * atten * 0.75);
+                }
+                return acc;
+            }
 
             struct appdata
             {
@@ -170,6 +209,12 @@ Shader "AgaViewer/Alice_Map_01"
                 {
                     col *= lerp(float3(1.0, 1.0, 1.0), float3(0.72, 0.74, 0.84), castShadow);
                 }
+                // Unified whole-scene stage lighting tint & exposure (defaults to neutral when unset)
+                float3 stageTint = (dot(_AgaStageLightTint.rgb, float3(1,1,1)) > 0.001) ? _AgaStageLightTint.rgb : float3(1,1,1);
+                float stageExp = (_AgaStageExposure > 0.001) ? _AgaStageExposure : 1.0;
+                float sceneDim = (_PhotoSceneLightDim > 0.0001 || _PhotoLightCount > 0.5) ? _PhotoSceneLightDim : 1.0;
+                float3 baseMapCol = col;
+                col = col * (stageTint * stageExp * sceneDim) + EvaluatePhotoLightsMap(i.worldPos, normalize(i.wn + float3(0, 1e-5, 0)), baseMapCol);
                 return fixed4(col, 1.0);
             }
             ENDCG

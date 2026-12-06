@@ -36,6 +36,8 @@ namespace AgaViewer.Core
         private static readonly Regex SizeRegex = new Regex("\"size\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
         private static readonly Regex EncRegex = new Regex("\"enc\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
         private static readonly Regex HashRegex = new Regex("\"hash\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
+        private static readonly Regex CrcRegex = new Regex("\"crc\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
+        private static readonly Regex DownloadRegex = new Regex("\"download\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
 
         public struct ManifestEntry
         {
@@ -45,6 +47,16 @@ namespace AgaViewer.Core
             public string Hash;
             public long Size;
             public int EncType;
+            public uint Crc;
+            public int DownloadFlag;
+        }
+
+        public static string ExtractRevision(string manifestPath)
+        {
+            if (string.IsNullOrEmpty(manifestPath)) return string.Empty;
+            string name = Path.GetFileName(manifestPath);
+            int dot = name.LastIndexOf('.');
+            return (dot >= 0 && dot < name.Length - 1) ? name.Substring(dot + 1) : string.Empty;
         }
 
         public static string FindLatestManifestFile(string assetDir, string prefix)
@@ -149,7 +161,35 @@ namespace AgaViewer.Core
             return ParseCachedEntriesFromJson(DecryptToJson(encryptedManifest), localFiles);
         }
 
+        public static List<ManifestEntry> ParseMissingEntries(string manifestPath, string assetDir)
+        {
+            var localFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(assetDir) && Directory.Exists(assetDir))
+            {
+                foreach (string f in Directory.EnumerateFiles(assetDir, "*", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        if (new FileInfo(f).Length > 0)
+                            localFiles.Add(Path.GetFileName(f));
+                    }
+                    catch { }
+                }
+            }
+            return ParseEntriesFromJson(DecryptToJson(manifestPath), localFiles, includeCached: false, includeMissing: true);
+        }
+
+        public static List<ManifestEntry> ParseAllEntries(string manifestPath)
+        {
+            return ParseEntriesFromJson(DecryptToJson(manifestPath), null, includeCached: true, includeMissing: true);
+        }
+
         public static List<ManifestEntry> ParseCachedEntriesFromJson(string json, HashSet<string> localFiles)
+        {
+            return ParseEntriesFromJson(json, localFiles, includeCached: true, includeMissing: false);
+        }
+
+        private static List<ManifestEntry> ParseEntriesFromJson(string json, HashSet<string> localFiles, bool includeCached, bool includeMissing)
         {
             var results = new List<ManifestEntry>(4096);
             Match m = EntryRegex.Match(json);
@@ -159,12 +199,15 @@ namespace AgaViewer.Core
                 int slash = key.LastIndexOf('/');
                 string fileName = slash >= 0 ? key.Substring(slash + 1) : key;
 
-                if (localFiles.Contains(fileName))
+                bool exists = localFiles != null && localFiles.Contains(fileName);
+                if ((exists && includeCached) || (!exists && includeMissing))
                 {
                     string body = m.Groups[2].Value;
                     var sm = SizeRegex.Match(body);
                     var em = EncRegex.Match(body);
                     var hm = HashRegex.Match(body);
+                    var cm = CrcRegex.Match(body);
+                    var dm = DownloadRegex.Match(body);
 
                     results.Add(new ManifestEntry
                     {
@@ -173,7 +216,9 @@ namespace AgaViewer.Core
                         FileName = fileName,
                         Hash = hm.Success ? hm.Groups[1].Value : string.Empty,
                         Size = sm.Success && long.TryParse(sm.Groups[1].Value, out long sz) ? sz : 0,
-                        EncType = em.Success && int.TryParse(em.Groups[1].Value, out int enc) ? enc : 0
+                        EncType = em.Success && int.TryParse(em.Groups[1].Value, out int enc) ? enc : 0,
+                        Crc = cm.Success && uint.TryParse(cm.Groups[1].Value, out uint crc) ? crc : 0,
+                        DownloadFlag = dm.Success && int.TryParse(dm.Groups[1].Value, out int dl) ? dl : 0
                     });
                 }
 

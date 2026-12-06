@@ -95,6 +95,15 @@ namespace AgaViewer.Viewer
         public float gakuSssWarmth = 0.65f;
         public float gakuShadowSoftness = 0.28f;
         public float gakuShadowOffset = 0.14f;
+        public float lightTemperature = 0.0f;
+        public float stageExposure = 1.0f;
+        public bool syncStageLighting = true;
+        public bool dofAutoFocus = true;
+        public float dofFocusDistance = 2.6f;
+        public float dofFocusRange = 1.1f;
+        public float dofFalloff = 4.5f;
+        public float dofNearBlur = 0.0f;
+        public float dofHighlight = 0.65f;
         public int shadowResolution; // 0 = Off, 512, 1024, 2048, 4096, 8192
         public bool shadowSelfEnabled;
         public float shadowCastStrength = 0.55f;

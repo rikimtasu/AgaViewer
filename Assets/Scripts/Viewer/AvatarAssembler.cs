@@ -14,6 +14,13 @@ namespace AgaViewer.Viewer
         Battle
     }
 
+    public enum VernierDisplayMode
+    {
+        Auto = 0,     // Only show when active animation calls for thruster/boost/combat flight
+        ManualOn = 1, // Force Vernier thrusters ON (great for static Battle photo poses)
+        Off = 2       // Always hide Vernier thrusters
+    }
+
     /// <summary>
     /// Assembles a modular Alice Gear Aegis character directly from native Unity 2022.3.62f3 AssetBundles:
     /// Body (chr1) + Face (fce1) + Hair (hir1) + Top Gear (arm1 + _opt) + Bottom Gear (leg1 + _opt)
@@ -55,6 +62,19 @@ namespace AgaViewer.Viewer
         public bool BottomGearOpen { get; private set; } = false;
         public bool HasTopGearToggle => _topGearAnimators.Count > 0;
         public bool HasBottomGearToggle => _bottomGearAnimators.Count > 0;
+        public bool VernierGfxEnabled => VernierMode != VernierDisplayMode.Off;
+        public VernierDisplayMode VernierMode { get; private set; } = VernierDisplayMode.Auto;
+        public bool IsVernierActiveNow =>
+            DisplayMode == AvatarDisplayMode.Battle &&
+            (VernierMode == VernierDisplayMode.ManualOn || (VernierMode == VernierDisplayMode.Auto && _clipCallsForVernier));
+        public bool VernierTrailsEnabled { get; private set; } = true;
+        public float VernierScale { get; private set; } = 1.0f;
+        public bool AutoAttachVernier { get; set; } = true;
+        private bool _clipCallsForVernier;
+        public bool HasVernierSockets =>
+            FindNode("@ver_01") != null || FindNode("@ver_02") != null ||
+            FindNode("@ver_03") != null || FindNode("@ver_04") != null ||
+            FindNode("@ver_13") != null;
 
         public sealed class GearRecolorSettings
         {
@@ -113,6 +133,8 @@ namespace AgaViewer.Viewer
         public IndexedPart CurrentBottomGear { get; private set; }
         public IndexedPart CurrentShotWeapon { get; private set; }
         public IndexedPart CurrentMeleeWeapon { get; private set; }
+        public IndexedPart CurrentSpGear { get; private set; }
+        public IndexedPart CurrentVernier { get; private set; }
         public IndexedPart CurrentAccessory
         {
             get
@@ -552,8 +574,10 @@ namespace AgaViewer.Viewer
                     AttachMultiSocketPart(prefab, "acs_top", spawned);
                     break;
                 case PartCategory.SpGear:
-                case PartCategory.Vernier:
                     AttachMultiSocketPart(prefab, "center", spawned);
+                    break;
+                case PartCategory.Vernier:
+                    AttachVernierPart(prefab, spawned);
                     break;
                 default:
                     AttachSimpleToNode(prefab, "center", spawned, applyFaceScale: false);
@@ -569,6 +593,7 @@ namespace AgaViewer.Viewer
                 if (go == null) continue;
                 ApplyShaders(go);
                 EnableOffscreenSkinning(go);
+                ActivateEmbeddedPartVfx(go, part.category == PartCategory.Vernier);
                 foreach (var rsm in go.GetComponentsInChildren<RelocatedSkinMeshObj>(true))
                 {
                     rsm.RebindTo(_boneMap, CharacterRoot.transform);
@@ -578,12 +603,23 @@ namespace AgaViewer.Viewer
             if (deferFinalize)
                 yield break;
 
+            // Auto-attach matching native Vernier Thruster GFX (ver1_*) when equipping Bottom Gear
+            if (part.category == PartCategory.BottomGear && AutoAttachVernier && VernierGfxEnabled)
+            {
+                IndexedPart autoVer = FindBestVernierForCurrentGear();
+                if (autoVer != null)
+                {
+                    yield return AttachPartInternalAsync(autoVer, deferFinalize: true, onStatus: null);
+                    RebuildBoneMap();
+                }
+            }
+
             var mechaSync = CharacterRoot.GetComponent<MechaBoneSync>();
             if (mechaSync != null)
                 mechaSync.Bind(_boneMap);
 
-            // If user equips TopGear/BottomGear while in Home mode, automatically switch to Battle mode so gear is visible!
-            if ((part.category == PartCategory.TopGear || part.category == PartCategory.BottomGear) && DisplayMode == AvatarDisplayMode.Home)
+            // If user equips TopGear/BottomGear/SpGear while in Home mode, automatically switch to Battle mode so gear is visible!
+            if ((part.category == PartCategory.TopGear || part.category == PartCategory.BottomGear || part.category == PartCategory.SpGear) && DisplayMode == AvatarDisplayMode.Home)
             {
                 DisplayMode = AvatarDisplayMode.Battle;
             }
@@ -635,6 +671,13 @@ namespace AgaViewer.Viewer
                 _bottomGearHasLegMesh = false;
                 _bottomGearAnimators.Clear();
                 BottomGearOpen = false;
+                if (_attachedParts.ContainsKey(PartCategory.Vernier))
+                {
+                    foreach (var vg in _attachedParts[PartCategory.Vernier])
+                        if (vg != null) UnityEngine.Object.Destroy(vg);
+                    _attachedParts.Remove(PartCategory.Vernier);
+                    CurrentVernier = null;
+                }
             }
             if (category == PartCategory.Face)
             {
@@ -807,11 +850,15 @@ namespace AgaViewer.Viewer
             }
             else
             {
-                // Hide Top/Bottom gear opt parts in Home mode if desired, or keep visible? Keep gear visible only in Battle mode
+                // Hide Top/Bottom/SP/Vernier gear parts in Home mode
                 if (_attachedParts.TryGetValue(PartCategory.TopGear, out var tops))
                     foreach (var g in tops) if (g != null) g.SetActive(false);
                 if (_attachedParts.TryGetValue(PartCategory.BottomGear, out var bots))
                     foreach (var g in bots) if (g != null) g.SetActive(false);
+                if (_attachedParts.TryGetValue(PartCategory.SpGear, out var sps))
+                    foreach (var g in sps) if (g != null) g.SetActive(false);
+                if (_attachedParts.TryGetValue(PartCategory.Vernier, out var vers))
+                    foreach (var g in vers) if (g != null) g.SetActive(false);
             }
 
             if (!isHome)
@@ -820,6 +867,9 @@ namespace AgaViewer.Viewer
                     foreach (var g in tops) if (g != null) g.SetActive(true);
                 if (_attachedParts.TryGetValue(PartCategory.BottomGear, out var bots))
                     foreach (var g in bots) if (g != null) g.SetActive(true);
+                if (_attachedParts.TryGetValue(PartCategory.SpGear, out var sps))
+                    foreach (var g in sps) if (g != null) g.SetActive(true);
+                RefreshVernierState();
             }
 
             // 5. Keep skill-summoned hand weapons / temporary gear skill props (e.g. @opt_leg_hand_R, @opt_arm_hand,
@@ -1300,6 +1350,237 @@ namespace AgaViewer.Viewer
         }
 
         /// <summary>
+        /// Attaches native AGA Vernier Thruster GFX (ver1_001_01..ver1_011_01) to the Bottom Gear's live
+        /// @ver_01..@ver_04 / @ver_13 sockets while preserving each socket's Animator so thruster jet flames
+        /// pulse/flicker natively and Trail_eff particles/trails render cleanly.
+        /// </summary>
+        private void AttachVernierPart(GameObject prefab, List<GameObject> spawned)
+        {
+            GameObject instance = UnityEngine.Object.Instantiate(prefab);
+            instance.name = prefab.name;
+            ApplyShaders(instance);
+
+            var children = new List<Transform>(instance.transform.childCount);
+            for (int i = 0; i < instance.transform.childCount; i++)
+                children.Add(instance.transform.GetChild(i));
+
+            bool attachedAny = false;
+            Vector3 jetScale = Vector3.one * Mathf.Clamp(VernierScale, 0.25f, 2.5f);
+            for (int i = 0; i < children.Count; i++)
+            {
+                Transform ch = children[i];
+                if (ch == null) continue;
+                Transform dstNode = FindNode(ch.name);
+                if (dstNode == null) continue;
+
+                ch.SetParent(dstNode, false);
+                ch.localPosition = Vector3.zero;
+                ch.localRotation = Quaternion.identity;
+                ch.localScale = jetScale;
+                spawned.Add(ch.gameObject);
+                attachedAny = true;
+            }
+
+            UnityEngine.Object.Destroy(instance);
+
+            if (attachedAny)
+                RefreshVernierState();
+        }
+
+        public IndexedPart FindBestVernierForCurrentGear()
+        {
+            if (_catalog == null || !_catalog.PartsByCategory.TryGetValue(PartCategory.Vernier, out var verniers) || verniers == null || verniers.Count == 0)
+                return null;
+
+            bool has03 = FindNode("@ver_03") != null || FindNode("@ver_04") != null;
+            bool has13 = FindNode("@ver_13") != null;
+            bool has01 = FindNode("@ver_01") != null || FindNode("@ver_02") != null;
+            if (!has01 && !has03 && !has13)
+                return null;
+
+            // Match native AGA thruster socket topology:
+            // 4-jet (@ver_01..04): ver1_005_01 (dual-nozzle) / ver1_004_01 / ver1_006_01
+            // 3-jet (@ver_01,02,13): ver1_002_01 / ver1_009_01
+            // 2-jet (@ver_01,02): ver1_001_01 / ver1_003_01 / ver1_007_01..011_01
+            string[] preferredIds = has03
+                ? new[] { "ver1_005_01", "ver1_004_01", "ver1_006_01" }
+                : has13
+                    ? new[] { "ver1_002_01", "ver1_009_01" }
+                    : new[] { "ver1_001_01", "ver1_003_01", "ver1_007_01" };
+
+            for (int p = 0; p < preferredIds.Length; p++)
+            {
+                for (int i = 0; i < verniers.Count; i++)
+                {
+                    if (string.Equals(verniers[i].partId, preferredIds[p], StringComparison.OrdinalIgnoreCase))
+                        return verniers[i];
+                }
+            }
+            return verniers[0];
+        }
+
+        public void SetVernierMode(VernierDisplayMode mode)
+        {
+            VernierMode = mode;
+            RefreshVernierState();
+        }
+
+        public void SetVernierGfxEnabled(bool enabled)
+        {
+            VernierMode = enabled ? VernierDisplayMode.ManualOn : VernierDisplayMode.Off;
+            RefreshVernierState();
+        }
+
+        public void OnClipPlayed(string clipPath)
+        {
+            _clipCallsForVernier = DoesClipCallForVernier(clipPath);
+            RefreshVernierState();
+        }
+
+        public static bool DoesClipCallForVernier(string clipPath)
+        {
+            if (string.IsNullOrEmpty(clipPath)) return false;
+            string stem = System.IO.Path.GetFileNameWithoutExtension(clipPath).ToLowerInvariant();
+            if (string.IsNullOrEmpty(stem)) return false;
+
+            // Quiet Home / Hangar / Photo / Victory standing clips do NOT fire vernier thrusters
+            if (stem.Contains("_hom_") || stem.StartsWith("anim_n") || stem.StartsWith("anim_o") ||
+                stem.StartsWith("anim_p") || stem.StartsWith("anim_q") || stem.StartsWith("anim_h") ||
+                stem.StartsWith("anim_i") || stem.StartsWith("anim_j") || stem.StartsWith("anim_z") ||
+                stem.StartsWith("anim_aa") || stem.StartsWith("anim_ab") || stem.StartsWith("anim_ac") ||
+                stem.StartsWith("anim_ad") || stem.StartsWith("anim_ae") || stem.StartsWith("anim_af") ||
+                stem.StartsWith("anim_ag") || stem.StartsWith("anim_ah") ||
+                stem.StartsWith("anim_b31") || stem.StartsWith("anim_b32") || stem.StartsWith("anim_b33") ||
+                stem.StartsWith("anim_b34") || stem.StartsWith("anim_a01"))
+                return false;
+
+            // Battle movement, boost, dash, dodge, moving shot, melee lunge, skills, SP, and battle intro flight
+            return stem.StartsWith("anim_c") ||
+                   stem.StartsWith("anim_d") ||
+                   stem.StartsWith("anim_e") ||
+                   stem.StartsWith("anim_f") ||
+                   stem.StartsWith("anim_s") ||
+                   stem.StartsWith("anim_u") ||
+                   stem.StartsWith("anim_x") ||
+                   stem.StartsWith("anim_b0") ||
+                   stem.StartsWith("anim_b1") ||
+                   stem.StartsWith("anim_b2") ||
+                   stem.StartsWith("anim_b38") || stem.StartsWith("anim_b39") || stem.StartsWith("anim_b4") ||
+                   stem.StartsWith("anim_a") ||
+                   stem.Contains("_btl_") || stem.Contains("boost") || stem.Contains("dash") || stem.Contains("vernier");
+        }
+
+        public void SetVernierTrailsEnabled(bool enabled)
+        {
+            VernierTrailsEnabled = enabled;
+            RefreshVernierState();
+        }
+
+        public void SetVernierScale(float scale)
+        {
+            VernierScale = Mathf.Clamp(scale, 0.25f, 2.5f);
+            RefreshVernierState();
+        }
+
+        private void RefreshVernierState()
+        {
+            if (!_attachedParts.TryGetValue(PartCategory.Vernier, out var vers) || vers == null)
+                return;
+
+            bool show = IsVernierActiveNow;
+            Vector3 jetScale = Vector3.one * Mathf.Clamp(VernierScale, 0.25f, 2.5f);
+
+            for (int i = 0; i < vers.Count; i++)
+            {
+                GameObject go = vers[i];
+                if (go == null) continue;
+                go.SetActive(show);
+                go.transform.localScale = jetScale;
+                if (!show) continue;
+
+                foreach (var tr in go.GetComponentsInChildren<Transform>(true))
+                {
+                    if (tr == null) continue;
+                    if (string.Equals(tr.name, "Trail_eff", StringComparison.OrdinalIgnoreCase))
+                        tr.gameObject.SetActive(VernierTrailsEnabled);
+                }
+
+                foreach (var trail in go.GetComponentsInChildren<TrailRenderer>(true))
+                {
+                    if (trail != null) trail.emitting = VernierTrailsEnabled;
+                }
+
+                foreach (var ps in go.GetComponentsInChildren<ParticleSystem>(true))
+                {
+                    if (ps == null) continue;
+                    var main = ps.main;
+                    main.scalingMode = ParticleSystemScalingMode.Hierarchy;
+                    if (VernierTrailsEnabled)
+                    {
+                        if (!ps.isPlaying) ps.Play(true);
+                    }
+                    else
+                    {
+                        ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    }
+                }
+            }
+        }
+
+        private void ActivateEmbeddedPartVfx(GameObject root, bool isVernier)
+        {
+            if (root == null) return;
+            foreach (var ps in root.GetComponentsInChildren<ParticleSystem>(true))
+            {
+                if (ps == null) continue;
+                var main = ps.main;
+                main.scalingMode = ParticleSystemScalingMode.Hierarchy;
+                main.playOnAwake = true;
+                if (!isVernier || VernierTrailsEnabled)
+                    ps.Play(true);
+            }
+        }
+
+        public List<string> GetGearEffectSockets()
+        {
+            var result = new List<string>();
+            if (_boneMap == null || _boneMap.Count == 0) return result;
+            string[] candidates =
+            {
+                "@arm_eff_01", "@arm_eff_02", "@arm_eff_03", "@arm_eff_04",
+                "@leg_eff_01", "@leg_eff_02", "@leg_eff_03", "@leg_eff_04",
+                "shw_eff_01", "shw_eff_02", "fiw_eff_01"
+            };
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                if (_boneMap.TryGetValue(candidates[i], out Transform t) && t != null && t.gameObject.activeInHierarchy)
+                    result.Add(candidates[i]);
+            }
+            return result;
+        }
+
+        public void SetEmbeddedParticlesPaused(bool paused)
+        {
+            if (CharacterRoot == null) return;
+            foreach (var ps in CharacterRoot.GetComponentsInChildren<ParticleSystem>(true))
+            {
+                if (ps == null || !ps.gameObject.activeInHierarchy) continue;
+                if (paused) ps.Pause(true);
+                else ps.Play(true);
+            }
+        }
+
+        public void StepEmbeddedParticles(float dt)
+        {
+            if (CharacterRoot == null || dt <= 0f) return;
+            foreach (var ps in CharacterRoot.GetComponentsInChildren<ParticleSystem>(true))
+            {
+                if (ps == null || !ps.gameObject.activeInHierarchy) continue;
+                ps.Simulate(dt, true, false, false);
+            }
+        }
+
+        /// <summary>
         /// Exact port of Core.Mesh.SkinMeshUtility.mergeSkeleton: recursively merges every missing bone
         /// and @opt_* socket from a gear prefab into the character's live skeleton while preserving
         /// exact native local transforms.
@@ -1402,12 +1683,24 @@ namespace AgaViewer.Viewer
                         string currName = mat.shader != null ? mat.shader.name : string.Empty;
                         string currLower = currName.ToLowerInvariant();
 
-                        // Properly fix energy/glow/particle VFX materials attached to gears, weapons, and accessories
-                        if (currLower.Contains("fx_standard") || currLower.Contains("eff_") ||
+                        // Properly fix energy/glow/particle/vernier VFX materials attached to gears, weapons, SP gears, and accessories
+                        string matLower = mat.name.ToLowerInvariant();
+                        bool isGearVfxMat = currLower.Contains("fx_standard") || currLower.Contains("eff_") ||
                             currLower.Contains("distortionplane") || currLower.Contains("particles/") ||
-                            rend is ParticleSystemRenderer || rend is TrailRenderer || rend is LineRenderer)
+                            currLower.Contains("vernier") ||
+                            matLower.StartsWith("ver1_") || matLower.Contains("eff_trail") ||
+                            matLower.Contains("_eff_") || matLower.EndsWith("_fxs") ||
+                            rend is ParticleSystemRenderer || rend is TrailRenderer || rend is LineRenderer;
+                        if (isGearVfxMat)
                         {
-                            AnimationEffectPlayer.FixFxMaterial(mat, _bundles, rend);
+                            bool keptOpaque = AnimationEffectPlayer.FixFxMaterial(mat, _bundles, rend);
+                            if (!keptOpaque)
+                            {
+                                rend.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                                rend.receiveShadows = false;
+                            }
+                            if (rend is ParticleSystemRenderer psr && psr.trailMaterial != null)
+                                AnimationEffectPlayer.FixFxMaterial(psr.trailMaterial, _bundles, null);
                             fixedMats.Add(mat);
                             continue;
                         }
@@ -1594,6 +1887,8 @@ namespace AgaViewer.Viewer
                 case PartCategory.BottomGear: CurrentBottomGear = part; BottomGearPaint.Reset(); ApplyGearRecolor(); break;
                 case PartCategory.ShotWeapon: CurrentShotWeapon = part; ShotWeaponPaint.Reset(); ApplyGearRecolor(); break;
                 case PartCategory.MeleeWeapon: CurrentMeleeWeapon = part; MeleeWeaponPaint.Reset(); ApplyGearRecolor(); break;
+                case PartCategory.SpGear: CurrentSpGear = part; break;
+                case PartCategory.Vernier: CurrentVernier = part; break;
                 case PartCategory.Accessory: _accessorySlots[0] = part; break;
             }
         }
@@ -1641,6 +1936,7 @@ namespace AgaViewer.Viewer
             BottomGearOpen = false;
             _topGearHasArmMesh = false;
             _bottomGearHasLegMesh = false;
+            _clipCallsForVernier = false;
             _boneMap.Clear();
 
             if (_dynamicGenericAvatar != null)
@@ -1660,7 +1956,7 @@ namespace AgaViewer.Viewer
             FaceRenderer = null;
             HomeFaceObject = null;
             _btlFaceObjects.Clear();
-            CurrentBody = CurrentFace = CurrentHair = CurrentTopGear = CurrentBottomGear = CurrentShotWeapon = CurrentMeleeWeapon = null;
+            CurrentBody = CurrentFace = CurrentHair = CurrentTopGear = CurrentBottomGear = CurrentShotWeapon = CurrentMeleeWeapon = CurrentSpGear = CurrentVernier = null;
         }
     }
 }

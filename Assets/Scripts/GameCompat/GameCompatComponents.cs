@@ -605,6 +605,13 @@ namespace PhysBone
             if (_nodes.Count == 0)
                 return;
 
+            // Reset chains cleanly after heavy frame hitches (e.g. stage AssetBundle load) so skirts/hair never explode
+            if (Time.unscaledDeltaTime > 0.25f)
+            {
+                ResetPhysics();
+                return;
+            }
+
             float dt = Mathf.Min(Time.deltaTime, maxDeltaT_ > 0.001f ? maxDeltaT_ : 0.03f);
             if (dt <= 0.0001f) return;
 

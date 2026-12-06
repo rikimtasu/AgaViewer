@@ -54,6 +54,8 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, Shader> _shaders = new Dictionary<string, Shader>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Shader> _resolvedShaderCache = new Dictionary<string, Shader>(StringComparer.OrdinalIgnoreCase);
         private long _lruClock;
+        private int _evictedSinceGc;
+        private AsyncOperation _pendingUnloadOp;
 
         public string AssetDir => _assetDir;
         public IReadOnlyList<DiscoveredBundleFile> DiscoveredBundles => _discoveredBundles;
@@ -493,6 +495,14 @@ namespace AgaViewer.Core
                 // Unload(false) keeps instantiated meshes/textures alive while freeing stream handles & bundle headers
                 UnloadBundle(oldestKey, unloadAllLoadedObjects: false);
                 nonPersistCount--;
+                _evictedSinceGc++;
+            }
+
+            // Periodically reclaim orphaned textures/meshes/clips in VRAM & RAM after repeated swaps
+            if (_evictedSinceGc >= 8 && (_pendingUnloadOp == null || _pendingUnloadOp.isDone))
+            {
+                _evictedSinceGc = 0;
+                _pendingUnloadOp = Resources.UnloadUnusedAssets();
             }
         }
 

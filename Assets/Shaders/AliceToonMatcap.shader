@@ -56,6 +56,43 @@ Shader "AgaViewer/Alice_Toon_Line_01_Matcap_Home"
             float _AgaRimScale;
             float _AgaGlobalLightBoost;
             float _AgaForceOpaque;
+            float _PhotoLightCount;
+            float _PhotoSceneLightDim;
+            float4 _PhotoLightPosRange[8];
+            float4 _PhotoLightColorInt[8];
+            float4 _PhotoLightDirSpot[8];
+
+            float3 EvaluatePhotoLights(float3 worldPos, float3 N, float3 albedo)
+            {
+                if (_PhotoLightCount < 0.5) return float3(0, 0, 0);
+                int cnt = (int)min(_PhotoLightCount, 8.0);
+                float3 acc = float3(0, 0, 0);
+                for (int k = 0; k < 8; k++)
+                {
+                    if (k >= cnt) break;
+                    float3 lPos = _PhotoLightPosRange[k].xyz;
+                    float lRange = max(_PhotoLightPosRange[k].w, 0.25);
+                    float3 toL = lPos - worldPos;
+                    float dist = length(toL);
+                    if (dist >= lRange) continue;
+                    float3 L = toL / max(dist, 1e-4);
+                    float normD = dist / lRange;
+                    float atten = saturate(1.0 - normD * normD);
+                    atten *= atten;
+
+                    float4 ds = _PhotoLightDirSpot[k];
+                    if (ds.w > -1.5)
+                    {
+                        float spotDot = dot(-L, normalize(ds.xyz));
+                        atten *= smoothstep(ds.w, min(0.999, ds.w + 0.14), spotDot);
+                    }
+
+                    float ndl = saturate(dot(N, L) * 0.62 + 0.38);
+                    float3 lCol = _PhotoLightColorInt[k].rgb * _PhotoLightColorInt[k].a;
+                    acc += albedo * lCol * (ndl * atten * 0.85);
+                }
+                return acc;
+            }
             float _AgaStyleMode;
             float4 _AgaLightDir;
             float _AgaGakuShadowStrength;
@@ -238,9 +275,11 @@ Shader "AgaViewer/Alice_Toon_Line_01_Matcap_Home"
                 }
 
                 float boost = (_AgaGlobalLightBoost > 0.001) ? _AgaGlobalLightBoost : 1.0;
+                float sceneDim = (_PhotoSceneLightDim > 0.0001 || _PhotoLightCount > 0.5) ? _PhotoSceneLightDim : 1.0;
                 float outAlpha = (_AgaForceOpaque > 0.5) ? 1.0 : saturate(_Cutoff);
 
-                return fixed4(col * boost, outAlpha);
+                float3 finalCol = col * (boost * sceneDim) + EvaluatePhotoLights(i.worldPos, N, baseCol);
+                return fixed4(finalCol, outAlpha);
             }
             ENDCG
         }

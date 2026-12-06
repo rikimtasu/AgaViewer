@@ -42,6 +42,29 @@ namespace AgaViewer.Core
             }
         }
 
+        /// <summary>
+        /// Peeks m_Container asset paths directly from an in-memory header prefix (e.g. HTTP Range 0..16383)
+        /// using the full file size from common.&lt;rev&gt; for exact AssetBundleEncStream XOR seed matching.
+        /// </summary>
+        public static string[] TryPeekContainerPathsFromPrefix(byte[] prefixBytes, long fullFileSize)
+        {
+            if (prefixBytes == null || prefixBytes.Length < 64)
+                return null;
+
+            try
+            {
+                using (var ms = new MemoryStream(prefixBytes, writable: false))
+                using (var stream = new AssetBundleEncStream(ms, forceEncrypted: null, overrideFullLength: fullFileSize))
+                {
+                    return TryPeekFromStream(stream);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static string[] TryPeekFromStream(Stream stream)
         {
             long streamLen = stream.Length;

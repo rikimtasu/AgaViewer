@@ -21,6 +21,19 @@ namespace AgaViewer.Viewer
         public float PanSensitivity = 0.0022f;
         public float ZoomSensitivity = 1.6f;
 
+        // UUUv5 Free-Roam Camera, Smooth Damping & Hand-Held Shake
+        public bool FreeCamMode;
+        public float FreeCamSpeed = 2.4f;
+        public float CameraDamping = 0.0f;      // 0 = instant, up to 0.92 = cinematic smooth
+        public float ShakeStrength = 0.0f;      // 0..1 handheld sway
+        public float ShakeFrequency = 1.4f;     // Hz
+        public float RollSensitivity = 45f;     // deg/sec with Z/X in FreeCam
+
+        private Vector3 _freePos;
+        private Vector3 _smoothPos;
+        private Quaternion _smoothRot = Quaternion.identity;
+        private bool _smoothInitialized;
+
         /// <summary>
         /// Optional anchor transform (the assembled character root) so framing presets follow the actress anywhere in a 3D stage.
         /// </summary>
@@ -115,8 +128,54 @@ namespace AgaViewer.Viewer
             ApplyTransform();
         }
 
+        public void SetFreeCamMode(bool enable)
+        {
+            if (FreeCamMode == enable) return;
+            if (enable)
+            {
+                _freePos = transform.position;
+                Vector3 fwd = transform.forward;
+                Quaternion look = Quaternion.LookRotation(fwd, Vector3.up);
+                Vector3 e = look.eulerAngles;
+                Yaw = e.y;
+                Pitch = e.x > 180f ? e.x - 360f : e.x;
+                Pitch = Mathf.Clamp(Pitch, -88f, 88f);
+                FreeCamMode = true;
+            }
+            else
+            {
+                FreeCamMode = false;
+                Target = transform.position + transform.forward * Mathf.Clamp(Distance, MinDistance, MaxDistance);
+            }
+            _smoothInitialized = false;
+            ApplyTransform();
+        }
+
+        public void SyncFromTransform(Vector3 pos, Quaternion rot, float rollDeg)
+        {
+            _freePos = pos;
+            Roll = rollDeg;
+            Vector3 fwd = rot * Vector3.forward;
+            if (fwd.sqrMagnitude > 0.0001f)
+            {
+                Quaternion look = Quaternion.LookRotation(fwd, Vector3.up);
+                Vector3 e = look.eulerAngles;
+                Yaw = e.y;
+                Pitch = e.x > 180f ? e.x - 360f : e.x;
+                Pitch = Mathf.Clamp(Pitch, -88f, 88f);
+            }
+            if (!FreeCamMode)
+                Target = pos + fwd.normalized * Mathf.Clamp(Distance, MinDistance, MaxDistance);
+            _smoothPos = pos;
+            _smoothRot = rot;
+            _smoothInitialized = true;
+            transform.position = pos;
+            transform.rotation = rot;
+        }
+
         private void Start()
         {
+            _freePos = transform.position;
             ApplyTransform();
         }
 
@@ -158,31 +217,78 @@ namespace AgaViewer.Viewer
             Vector3 delta = mousePos - _lastMousePos;
             _lastMousePos = mousePos;
 
-            if (_draggingOrbit)
-            {
-                Yaw += delta.x * OrbitSensitivity;
-                Pitch = Mathf.Clamp(Pitch - delta.y * OrbitSensitivity, -75f, 80f);
-            }
+            bool typingInTextField = GUIUtility.keyboardControl != 0;
 
-            if (_draggingPan)
+            if (FreeCamMode)
             {
-                float scale = Distance * PanSensitivity;
-                Target -= transform.right * (delta.x * scale);
-                Target -= transform.up * (delta.y * scale);
-            }
-
-            if (!overUI)
-            {
-                float scroll = Input.mouseScrollDelta.y;
-                if (Mathf.Abs(scroll) > 0.001f)
+                if (_draggingOrbit || _draggingPan)
                 {
-                    if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
-                    Distance = Mathf.Clamp(Distance * Mathf.Pow(0.88f, scroll * ZoomSensitivity), MinDistance, MaxDistance);
+                    Yaw += delta.x * OrbitSensitivity;
+                    Pitch = Mathf.Clamp(Pitch - delta.y * OrbitSensitivity, -88f, 88f);
                 }
 
-                if (Input.GetKeyDown(KeyCode.F)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFullBody(); }
-                if (Input.GetKeyDown(KeyCode.H)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFace(); }
-                if (Input.GetKeyDown(KeyCode.R)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFullBody(); }
+                if (!overUI)
+                {
+                    float scroll = Input.mouseScrollDelta.y;
+                    if (Mathf.Abs(scroll) > 0.001f)
+                    {
+                        if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                        _freePos += transform.forward * (scroll * FreeCamSpeed * 0.22f);
+                    }
+                }
+
+                if (!typingInTextField && !ExternalControl)
+                {
+                    float dt = Time.unscaledDeltaTime;
+                    float mult = 1f;
+                    if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) mult = 3.0f;
+                    else if (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) mult = 0.25f;
+
+                    Vector3 move = Vector3.zero;
+                    if (Input.GetKey(KeyCode.W)) move += transform.forward;
+                    if (Input.GetKey(KeyCode.S)) move -= transform.forward;
+                    if (Input.GetKey(KeyCode.D)) move += transform.right;
+                    if (Input.GetKey(KeyCode.A)) move -= transform.right;
+                    if (Input.GetKey(KeyCode.E) || Input.GetKey(KeyCode.Space)) move += Vector3.up;
+                    if (Input.GetKey(KeyCode.Q) || Input.GetKey(KeyCode.C)) move -= Vector3.up;
+                    if (move.sqrMagnitude > 0.0001f)
+                        _freePos += move.normalized * (FreeCamSpeed * mult * dt);
+
+                    if (Input.GetKey(KeyCode.Z)) Roll = Mathf.Clamp(Roll + RollSensitivity * dt, -180f, 180f);
+                    if (Input.GetKey(KeyCode.X)) Roll = Mathf.Clamp(Roll - RollSensitivity * dt, -180f, 180f);
+                }
+            }
+            else
+            {
+                if (_draggingOrbit)
+                {
+                    Yaw += delta.x * OrbitSensitivity;
+                    Pitch = Mathf.Clamp(Pitch - delta.y * OrbitSensitivity, -75f, 80f);
+                }
+
+                if (_draggingPan)
+                {
+                    float scale = Distance * PanSensitivity;
+                    Target -= transform.right * (delta.x * scale);
+                    Target -= transform.up * (delta.y * scale);
+                }
+
+                if (!overUI)
+                {
+                    float scroll = Input.mouseScrollDelta.y;
+                    if (Mathf.Abs(scroll) > 0.001f)
+                    {
+                        if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                        Distance = Mathf.Clamp(Distance * Mathf.Pow(0.88f, scroll * ZoomSensitivity), MinDistance, MaxDistance);
+                    }
+
+                    if (!typingInTextField)
+                    {
+                        if (Input.GetKeyDown(KeyCode.F)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFullBody(); }
+                        if (Input.GetKeyDown(KeyCode.H)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFace(); }
+                        if (Input.GetKeyDown(KeyCode.R)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFullBody(); }
+                    }
+                }
             }
 
             if (!ExternalControl)
@@ -191,12 +297,55 @@ namespace AgaViewer.Viewer
 
         public void ApplyTransform()
         {
-            Quaternion rot = Quaternion.Euler(Pitch, Yaw, 0f);
-            Vector3 offset = rot * new Vector3(0f, 0f, -Distance);
-            transform.position = Target + offset;
-            transform.LookAt(Target, Vector3.up);
-            if (Mathf.Abs(Roll) > 0.01f)
-                transform.Rotate(0f, 0f, Roll, Space.Self);
+            Vector3 desiredPos;
+            Quaternion desiredRot;
+
+            if (FreeCamMode)
+            {
+                desiredPos = _freePos;
+                desiredRot = Quaternion.Euler(Pitch, Yaw, 0f) * Quaternion.Euler(0f, 0f, Roll);
+            }
+            else
+            {
+                Quaternion orbitRot = Quaternion.Euler(Pitch, Yaw, 0f);
+                Vector3 offset = orbitRot * new Vector3(0f, 0f, -Distance);
+                desiredPos = Target + offset;
+                Vector3 lookDir = Target - desiredPos;
+                desiredRot = lookDir.sqrMagnitude > 1e-6f
+                    ? Quaternion.LookRotation(lookDir.normalized, Vector3.up) * Quaternion.Euler(0f, 0f, Roll)
+                    : orbitRot * Quaternion.Euler(0f, 0f, Roll);
+            }
+
+            if (CameraDamping > 0.001f && _smoothInitialized && Application.isPlaying)
+            {
+                float smooth = 1f - Mathf.Pow(Mathf.Clamp(CameraDamping, 0f, 0.96f), Time.unscaledDeltaTime * 60f);
+                _smoothPos = Vector3.Lerp(_smoothPos, desiredPos, smooth);
+                _smoothRot = Quaternion.Slerp(_smoothRot, desiredRot, smooth);
+            }
+            else
+            {
+                _smoothPos = desiredPos;
+                _smoothRot = desiredRot;
+                _smoothInitialized = true;
+            }
+
+            Vector3 finalPos = _smoothPos;
+            Quaternion finalRot = _smoothRot;
+
+            if (ShakeStrength > 0.001f && Application.isPlaying)
+            {
+                float t = Time.unscaledTime * Mathf.Max(0.1f, ShakeFrequency);
+                float nx = (Mathf.PerlinNoise(t, 1.37f) - 0.5f) * 2f;
+                float ny = (Mathf.PerlinNoise(4.91f, t) - 0.5f) * 2f;
+                float nr = (Mathf.PerlinNoise(t * 0.7f, 9.13f) - 0.5f) * 2f;
+                float ampPos = ShakeStrength * 0.045f;
+                float ampRot = ShakeStrength * 1.4f;
+                finalPos += finalRot * new Vector3(nx * ampPos, ny * ampPos, 0f);
+                finalRot *= Quaternion.Euler(ny * ampRot * 0.6f, nx * ampRot * 0.6f, nr * ampRot);
+            }
+
+            transform.position = finalPos;
+            transform.rotation = finalRot;
         }
     }
 }
