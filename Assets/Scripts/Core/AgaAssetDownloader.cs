@@ -31,8 +31,22 @@ namespace AgaViewer.Core
     public sealed class AgaAssetDownloader : IDisposable
     {
         public const string DefaultCdnBaseUrl = "https://i-cf.alice.colopl.jp/common/pc";
+        public const int KnownBaselineManifestRevision = 34349;
         private const string CdnUrlPrefKey = "AgaDownloaderCdnUrl";
         private static readonly string RemoteMapCachePath = Path.Combine(Application.persistentDataPath, "aga_remote_bundle_map_v1.json");
+
+        public sealed class ManifestCheckResult
+        {
+            public bool Ok;
+            public bool HasUpdate;
+            public int LocalRevision;
+            public int LatestRevision;
+            public long CommonSizeBytes;
+            public long CommonExtSizeBytes;
+            public bool HasCommonExt;
+            public DateTimeOffset? LastModifiedUtc;
+            public string Message = string.Empty;
+        }
 
         public sealed class MissingScanSummary
         {
@@ -101,7 +115,7 @@ namespace AgaViewer.Core
 
         public AgaAssetDownloader()
         {
-            try { ServicePointManager.DefaultConnectionLimit = 16; } catch { }
+            try { ServicePointManager.DefaultConnectionLimit = 24; } catch { }
             var handler = new HttpClientHandler
             {
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
@@ -138,15 +152,6 @@ namespace AgaViewer.Core
             string clean = (urlOrFolder ?? string.Empty).Trim().Trim('"');
             PlayerPrefs.SetString(CdnUrlPrefKey, clean);
             PlayerPrefs.Save();
-#if !UNITY_EDITOR
-            try
-            {
-                string exeDir = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
-                string cfg = Path.Combine(exeDir, "cdn_url.txt");
-                File.WriteAllText(cfg, clean);
-            }
-            catch { }
-#endif
         }
 
         public static bool IsViewerDirectory(string dir, out MissingAssetCategory bucket)
@@ -335,6 +340,25 @@ namespace AgaViewer.Core
             return $"{baseClean}/{keyClean}.{verToken}?h={h}";
         }
 
+        public static string BuildManifestUrl(string sourceTemplate, string manifestFileName)
+        {
+            string src = (sourceTemplate ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(src)) src = DefaultCdnBaseUrl;
+
+            if (src.Contains("{file}") || src.Contains("{key}"))
+            {
+                return src
+                    .Replace("{file}", manifestFileName)
+                    .Replace("{key}", manifestFileName)
+                    .Replace("{dir}", string.Empty)
+                    .Replace("{hash}", string.Empty)
+                    .Replace("{crc}", string.Empty)
+                    .Replace("{rev}", string.Empty);
+            }
+
+            return $"{src.TrimEnd('/')}/{manifestFileName}";
+        }
+
         /// <summary>
         /// Builds the exact 32-byte ASCII CRC32 header expected by the official DMM PC Alice Gear Aegis client:
         /// "CRC32" + encFlag ('1'/'0') + 26-digit zero-padded decimal CRC32.
@@ -408,6 +432,534 @@ namespace AgaViewer.Core
         public void Cancel()
         {
             try { _cts?.Cancel(); } catch { }
+        }
+
+        /// <summary>
+        /// Checks the configured DMM PC CDN (or local mirror folder) for the latest available
+        /// common.&lt;rev&gt; / common-ext.&lt;rev&gt; manifest revision.
+        /// </summary>
+        public Task<ManifestCheckResult> CheckLatestManifestAsync(
+            string source,
+            string targetAssetDir,
+            int localRevision,
+            Action<ManifestCheckResult> onFinished = null)
+        {
+            if (IsRunning)
+            {
+                var busy = new ManifestCheckResult { Ok = false, Message = "Downloader is currently busy." };
+                onFinished?.Invoke(busy);
+                return Task.FromResult(busy);
+            }
+
+            _cts = new CancellationTokenSource();
+            var ct = _cts.Token;
+            IsRunning = true;
+            CompletedCount = 0;
+            FailedCount = 0;
+            TotalCount = 1;
+            BytesDownloaded = 0;
+            TotalBytes = 0;
+            StatusMessage = "Checking for latest DMM AGA manifest...";
+
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    var res = await CheckLatestManifestInternalAsync(source, targetAssetDir, localRevision, ct);
+                    StatusMessage = res.Message;
+                    IsRunning = false;
+                    onFinished?.Invoke(res);
+                    return res;
+                }
+                catch (Exception ex)
+                {
+                    var err = new ManifestCheckResult { Ok = false, LocalRevision = localRevision, LatestRevision = localRevision, Message = $"Manifest check error: {ex.Message}" };
+                    StatusMessage = err.Message;
+                    IsRunning = false;
+                    onFinished?.Invoke(err);
+                    return err;
+                }
+            });
+        }
+
+        /// <summary>
+        /// Downloads (or copies from local mirror) common.&lt;rev&gt; and common-ext.&lt;rev&gt; into targetAssetDir,
+        /// verifying AES+GZip decryption before committing them atomically.
+        /// </summary>
+        public Task StartManifestUpdateAsync(
+            string source,
+            string targetAssetDir,
+            int targetRevision,
+            Action<bool, string> onFinished = null)
+        {
+            if (IsRunning || targetRevision <= 0)
+            {
+                onFinished?.Invoke(false, targetRevision <= 0 ? "Invalid target manifest revision." : "Downloader is currently busy.");
+                return Task.CompletedTask;
+            }
+
+            _cts = new CancellationTokenSource();
+            var ct = _cts.Token;
+            IsRunning = true;
+            CompletedCount = 0;
+            FailedCount = 0;
+            TotalCount = 2;
+            BytesDownloaded = 0;
+            TotalBytes = 0;
+            StatusMessage = $"Updating manifest to rev {targetRevision}...";
+
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    var (ok, msg) = await DownloadManifestInternalAsync(source, targetAssetDir, targetRevision, ct);
+                    StatusMessage = msg;
+                    IsRunning = false;
+                    onFinished?.Invoke(ok, msg);
+                }
+                catch (Exception ex)
+                {
+                    string msg = $"Manifest update error: {ex.Message}";
+                    StatusMessage = msg;
+                    IsRunning = false;
+                    onFinished?.Invoke(false, msg);
+                }
+            });
+        }
+
+        /// <summary>
+        /// Checks for the latest DMM AGA manifest version and immediately downloads/updates it if a newer revision exists.
+        /// </summary>
+        public Task StartCheckAndUpdateManifestAsync(
+            string source,
+            string targetAssetDir,
+            int localRevision,
+            Action<ManifestCheckResult, bool, string> onFinished = null)
+        {
+            if (IsRunning)
+            {
+                var busy = new ManifestCheckResult { Ok = false, Message = "Downloader is currently busy." };
+                onFinished?.Invoke(busy, false, busy.Message);
+                return Task.CompletedTask;
+            }
+
+            _cts = new CancellationTokenSource();
+            var ct = _cts.Token;
+            IsRunning = true;
+            CompletedCount = 0;
+            FailedCount = 0;
+            TotalCount = 1;
+            BytesDownloaded = 0;
+            TotalBytes = 0;
+            StatusMessage = "Checking for latest DMM AGA manifest...";
+
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    var check = await CheckLatestManifestInternalAsync(source, targetAssetDir, localRevision, ct);
+                    if (!check.Ok || !check.HasUpdate || ct.IsCancellationRequested)
+                    {
+                        StatusMessage = check.Message;
+                        IsRunning = false;
+                        onFinished?.Invoke(check, false, check.Message);
+                        return;
+                    }
+
+                    var (ok, msg) = await DownloadManifestInternalAsync(source, targetAssetDir, check.LatestRevision, ct);
+                    if (ok)
+                    {
+                        check.LocalRevision = check.LatestRevision;
+                        check.HasUpdate = false;
+                        check.Message = msg;
+                    }
+                    StatusMessage = msg;
+                    IsRunning = false;
+                    onFinished?.Invoke(check, ok, msg);
+                }
+                catch (Exception ex)
+                {
+                    string msg = $"Manifest check/update error: {ex.Message}";
+                    var err = new ManifestCheckResult { Ok = false, LocalRevision = localRevision, LatestRevision = localRevision, Message = msg };
+                    StatusMessage = msg;
+                    IsRunning = false;
+                    onFinished?.Invoke(err, false, msg);
+                }
+            });
+        }
+
+        private async Task<ManifestCheckResult> CheckLatestManifestInternalAsync(
+            string source,
+            string targetAssetDir,
+            int localRevision,
+            CancellationToken ct)
+        {
+            if (localRevision <= 0 && !string.IsNullOrEmpty(targetAssetDir) && Directory.Exists(targetAssetDir))
+            {
+                string localCommon = ManifestReader.FindLatestManifestFile(targetAssetDir, "common");
+                if (int.TryParse(ManifestReader.ExtractRevision(localCommon), out int parsedLocal))
+                    localRevision = parsedLocal;
+            }
+
+            if (string.IsNullOrWhiteSpace(source))
+                source = DefaultCdnBaseUrl;
+
+            if (IsLocalMirrorFolder(source))
+            {
+                string mirrorDir = source.Trim().Trim('"');
+                string mirrorCommon = ManifestReader.FindLatestManifestFile(mirrorDir, "common");
+                string mirrorExt = ManifestReader.FindLatestManifestFile(mirrorDir, "common-ext");
+                if (string.IsNullOrEmpty(mirrorCommon) || !int.TryParse(ManifestReader.ExtractRevision(mirrorCommon), out int mirrorRev))
+                {
+                    return new ManifestCheckResult
+                    {
+                        Ok = false,
+                        LocalRevision = localRevision,
+                        LatestRevision = localRevision,
+                        Message = "No common.<rev> manifest found in local mirror folder."
+                    };
+                }
+
+                long commonSize = 0;
+                DateTimeOffset? lastMod = null;
+                try
+                {
+                    var fi = new FileInfo(mirrorCommon);
+                    commonSize = fi.Length;
+                    lastMod = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero);
+                }
+                catch { }
+
+                long mirrorExtSize = 0;
+                bool mirrorHasExt = false;
+                string matchedExt = Path.Combine(Path.GetDirectoryName(mirrorCommon) ?? mirrorDir, "common-ext." + mirrorRev);
+                if (!File.Exists(matchedExt) && !string.IsNullOrEmpty(mirrorExt) && ManifestReader.ExtractRevision(mirrorExt) == mirrorRev.ToString())
+                    matchedExt = mirrorExt;
+                if (File.Exists(matchedExt))
+                {
+                    mirrorHasExt = true;
+                    try { mirrorExtSize = new FileInfo(matchedExt).Length; } catch { }
+                }
+
+                bool hasUpdate = mirrorRev > localRevision;
+                string datePart = lastMod.HasValue ? $", {lastMod.Value.ToLocalTime():yyyy-MM-dd}" : string.Empty;
+                string msg = hasUpdate
+                    ? (localRevision > 0
+                        ? $"Update available in mirror: rev {mirrorRev} ({FormatSize(commonSize)}{datePart}) — local is rev {localRevision}."
+                        : $"Manifest found in mirror: rev {mirrorRev} ({FormatSize(commonSize)}{datePart}).")
+                    : $"Manifest is up to date (rev {localRevision}, mirror has rev {mirrorRev}).";
+
+                return new ManifestCheckResult
+                {
+                    Ok = true,
+                    HasUpdate = hasUpdate,
+                    LocalRevision = localRevision,
+                    LatestRevision = Math.Max(localRevision, mirrorRev),
+                    CommonSizeBytes = commonSize,
+                    CommonExtSizeBytes = mirrorExtSize,
+                    HasCommonExt = mirrorHasExt,
+                    LastModifiedUtc = lastMod,
+                    Message = msg
+                };
+            }
+
+            // HTTP CDN probe: COLOPL CloudFront publishes common.<rev> at {base}/common.<rev>
+            // with sequential SVN-style revision numbers (typically +20..50 per weekly patch).
+            int bestRev = localRevision;
+            long bestSize = 0;
+            DateTimeOffset? bestLastMod = null;
+            int httpResponses = 0;
+            int networkErrors = 0;
+            string firstNetError = null;
+
+            async Task<(bool exists, long size, DateTimeOffset? lastMod)> ProbeHeadAsync(string fileName)
+            {
+                string url = BuildManifestUrl(source, fileName);
+                try
+                {
+                    using (var req = new HttpRequestMessage(HttpMethod.Head, url))
+                    using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct))
+                    {
+                        Interlocked.Increment(ref httpResponses);
+                        if (resp.IsSuccessStatusCode)
+                        {
+                            long len = resp.Content?.Headers?.ContentLength ?? 0;
+                            DateTimeOffset? lm = resp.Content?.Headers?.LastModified ?? resp.Headers?.Date;
+                            return (true, len, lm);
+                        }
+                        return (false, 0, null);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref networkErrors);
+                    if (firstNetError == null)
+                        firstNetError = ex.Message;
+                    return (false, 0, null);
+                }
+            }
+
+            // Fast jump-ahead to verified baseline if local manifest is missing or older than baseline
+            int scanStart = localRevision + 1;
+            if (localRevision < KnownBaselineManifestRevision)
+            {
+                StatusMessage = $"Checking DMM CDN baseline (rev {KnownBaselineManifestRevision})...";
+                var baseProbe = await ProbeHeadAsync("common." + KnownBaselineManifestRevision);
+                if (baseProbe.exists)
+                {
+                    bestRev = KnownBaselineManifestRevision;
+                    bestSize = baseProbe.size;
+                    bestLastMod = baseProbe.lastMod;
+                    scanStart = KnownBaselineManifestRevision + 1;
+                }
+                else if (localRevision <= 0)
+                {
+                    scanStart = KnownBaselineManifestRevision;
+                }
+            }
+
+            const int waveSize = 64;
+            const int missStopThreshold = 200;
+            const int maxScanSpan = 1600;
+            int cursor = Math.Max(1, scanStart);
+            int lastHitOrStart = bestRev > localRevision ? bestRev : (cursor - 1);
+            int totalScanned = 0;
+
+            using (var sem = new SemaphoreSlim(20))
+            {
+                while (!ct.IsCancellationRequested &&
+                       (cursor - lastHitOrStart) <= missStopThreshold &&
+                       totalScanned < maxScanSpan)
+                {
+                    int waveStart = cursor;
+                    int waveEnd = Math.Min(cursor + waveSize - 1, scanStart + maxScanSpan - 1);
+                    int count = waveEnd - waveStart + 1;
+
+                    TotalCount = Math.Max(1, (lastHitOrStart + missStopThreshold) - scanStart + 1);
+                    StatusMessage = bestRev > localRevision
+                        ? $"Checking DMM CDN (rev {waveStart}..{waveEnd}, latest found: rev {bestRev})..."
+                        : $"Checking DMM CDN for newer manifest (rev {waveStart}..{waveEnd})...";
+
+                    var hits = new ConcurrentBag<(int rev, long size, DateTimeOffset? lastMod)>();
+                    var tasks = new List<Task>(count);
+                    for (int rev = waveStart; rev <= waveEnd; rev++)
+                    {
+                        if (ct.IsCancellationRequested) break;
+                        int r = rev;
+                        await sem.WaitAsync(ct);
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            try
+                            {
+                                if (ct.IsCancellationRequested) return;
+                                var p = await ProbeHeadAsync("common." + r);
+                                if (p.exists)
+                                    hits.Add((r, p.size, p.lastMod));
+                            }
+                            finally
+                            {
+                                Interlocked.Increment(ref totalScanned);
+                                CompletedCount = Math.Min(TotalCount, totalScanned);
+                                sem.Release();
+                            }
+                        }, ct));
+                    }
+
+                    try { await Task.WhenAll(tasks); }
+                    catch (OperationCanceledException) { break; }
+
+                    foreach (var h in hits)
+                    {
+                        if (h.rev > bestRev)
+                        {
+                            bestRev = h.rev;
+                            bestSize = h.size;
+                            bestLastMod = h.lastMod;
+                        }
+                        if (h.rev > lastHitOrStart)
+                            lastHitOrStart = h.rev;
+                    }
+
+                    cursor = waveEnd + 1;
+
+                    // Abort early if the entire first wave had zero HTTP responses and only network errors
+                    if (httpResponses == 0 && networkErrors >= count)
+                        break;
+                }
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                return new ManifestCheckResult
+                {
+                    Ok = false,
+                    LocalRevision = localRevision,
+                    LatestRevision = bestRev,
+                    Message = "Manifest check cancelled."
+                };
+            }
+
+            if (httpResponses == 0 && networkErrors > 0)
+            {
+                return new ManifestCheckResult
+                {
+                    Ok = false,
+                    LocalRevision = localRevision,
+                    LatestRevision = localRevision,
+                    Message = $"Could not reach CDN: {firstNetError ?? "network error"}"
+                };
+            }
+
+            bool foundNewer = bestRev > localRevision && bestRev > 0;
+            bool hasExt = false;
+            long extSize = 0;
+            if (foundNewer)
+            {
+                var extProbe = await ProbeHeadAsync("common-ext." + bestRev);
+                hasExt = extProbe.exists;
+                extSize = extProbe.size;
+            }
+
+            string dateStr = bestLastMod.HasValue ? $", {bestLastMod.Value.ToLocalTime():yyyy-MM-dd}" : string.Empty;
+            string sizeStr = bestSize > 0 ? FormatSize(bestSize) : string.Empty;
+            string metaStr = !string.IsNullOrEmpty(sizeStr) ? $" ({sizeStr}{dateStr})" : (!string.IsNullOrEmpty(dateStr) ? $" ({dateStr.TrimStart(',', ' ')})" : string.Empty);
+
+            string summary;
+            if (foundNewer)
+            {
+                summary = localRevision > 0
+                    ? $"Update available: rev {bestRev}{metaStr} — local is rev {localRevision}."
+                    : $"Latest manifest found: rev {bestRev}{metaStr} — no local manifest.";
+            }
+            else if (localRevision > 0)
+            {
+                summary = $"Manifest is up to date (rev {localRevision}).";
+            }
+            else
+            {
+                summary = "No manifest found on configured source.";
+            }
+
+            return new ManifestCheckResult
+            {
+                Ok = true,
+                HasUpdate = foundNewer,
+                LocalRevision = localRevision,
+                LatestRevision = bestRev,
+                CommonSizeBytes = bestSize,
+                CommonExtSizeBytes = extSize,
+                HasCommonExt = hasExt,
+                LastModifiedUtc = bestLastMod,
+                Message = summary
+            };
+        }
+
+        private async Task<(bool ok, string message)> DownloadManifestInternalAsync(
+            string source,
+            string targetAssetDir,
+            int targetRevision,
+            CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(targetAssetDir))
+                return (false, "No target asset directory configured.");
+
+            Directory.CreateDirectory(targetAssetDir);
+            if (string.IsNullOrWhiteSpace(source))
+                source = DefaultCdnBaseUrl;
+
+            string commonName = "common." + targetRevision;
+            string extName = "common-ext." + targetRevision;
+            string commonDst = Path.Combine(targetAssetDir, commonName);
+            string extDst = Path.Combine(targetAssetDir, extName);
+
+            CompletedCount = 0;
+            FailedCount = 0;
+            TotalCount = 2;
+            BytesDownloaded = 0;
+            TotalBytes = 0;
+
+            bool isLocal = IsLocalMirrorFolder(source);
+            string mirrorDir = isLocal ? source.Trim().Trim('"') : null;
+
+            async Task<(bool ok, long bytes, string err)> FetchAndVerifyManifestAsync(string fileName, string dstPath)
+            {
+                string tmpPath = dstPath + ".part";
+                try
+                {
+                    byte[] raw;
+                    if (isLocal)
+                    {
+                        string srcPath = Path.Combine(mirrorDir, fileName);
+                        if (!File.Exists(srcPath))
+                        {
+                            string found = ManifestReader.FindLatestManifestFile(mirrorDir, fileName.StartsWith("common-ext.", StringComparison.OrdinalIgnoreCase) ? "common-ext" : "common");
+                            if (!string.IsNullOrEmpty(found) && string.Equals(Path.GetFileName(found), fileName, StringComparison.OrdinalIgnoreCase))
+                                srcPath = found;
+                        }
+                        if (!File.Exists(srcPath))
+                            return (false, 0, $"{fileName} not found in mirror folder.");
+                        raw = File.ReadAllBytes(srcPath);
+                    }
+                    else
+                    {
+                        string url = BuildManifestUrl(source, fileName);
+                        using (var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseContentRead, ct))
+                        {
+                            if (!resp.IsSuccessStatusCode)
+                                return (false, 0, $"HTTP {(int)resp.StatusCode} for {fileName}");
+                            raw = await resp.Content.ReadAsByteArrayAsync();
+                        }
+                    }
+
+                    if (raw == null || raw.Length == 0)
+                        return (false, 0, $"{fileName} was empty.");
+
+                    // Verify AES-256-CBC + GZip decryption before committing
+                    string json = ManifestReader.DecryptToJson(raw);
+                    if (string.IsNullOrWhiteSpace(json) || json.TrimStart()[0] != '{')
+                        return (false, 0, $"{fileName} failed manifest JSON verification.");
+
+                    File.WriteAllBytes(tmpPath, raw);
+                    if (File.Exists(dstPath)) File.Delete(dstPath);
+                    File.Move(tmpPath, dstPath);
+                    BytesDownloaded += raw.Length;
+                    return (true, raw.Length, null);
+                }
+                catch (OperationCanceledException)
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    return (false, 0, "Cancelled.");
+                }
+                catch (Exception ex)
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    return (false, 0, ex.Message);
+                }
+            }
+
+            StatusMessage = $"Downloading {commonName}...";
+            var commonRes = await FetchAndVerifyManifestAsync(commonName, commonDst);
+            if (!commonRes.ok)
+            {
+                FailedCount++;
+                return (false, $"Failed to update {commonName}: {commonRes.err}");
+            }
+            CompletedCount = 1;
+
+            StatusMessage = $"Downloading {extName}...";
+            var extRes = await FetchAndVerifyManifestAsync(extName, extDst);
+            CompletedCount = 2;
+
+            string sizeText = FormatSize(BytesDownloaded);
+            string summary = extRes.ok
+                ? $"Updated manifest to rev {targetRevision} ({commonName} + {extName}, {sizeText})."
+                : $"Updated manifest to rev {targetRevision} ({commonName}, {sizeText}; {extName} unavailable).";
+            AgaDebugLog.Info("Downloader", summary);
+            return (true, summary);
         }
 
         public Task StartBatchDownloadAsync(
@@ -619,6 +1171,224 @@ namespace AgaViewer.Core
                     onFinished?.Invoke(false, StatusMessage);
                 }
             });
+        }
+
+        /// <summary>
+        /// Downloads ONLY missing stage bundles belonging to a single scene code (e.g. "3001", "1028", "1081").
+        /// Prioritizes hd/home/stage, hd/home/dresser, and hd/photo/stage for fast header scanning,
+        /// falling back to other stage directories only if no match is found.
+        /// </summary>
+        public Task StartSingleSceneDownloadAsync(
+            string source,
+            string targetAssetDir,
+            string revision,
+            string sceneCode,
+            string sceneLabel,
+            List<ManifestReader.ManifestEntry> missingStageEntries,
+            Action<bool, string> onFinished)
+        {
+            if (IsRunning || string.IsNullOrWhiteSpace(sceneCode) || missingStageEntries == null || missingStageEntries.Count == 0)
+            {
+                onFinished?.Invoke(false, "No missing stage bundles available to scan for this scene.");
+                return Task.CompletedTask;
+            }
+
+            string code = sceneCode.Trim();
+            string label = string.IsNullOrWhiteSpace(sceneLabel) ? code : sceneLabel;
+
+            // Split missing stages into fast primary Home/Dresser/Photo directories vs fallback directories
+            var primaryCandidates = new List<ManifestReader.ManifestEntry>();
+            var fallbackCandidates = new List<ManifestReader.ManifestEntry>();
+            for (int i = 0; i < missingStageEntries.Count; i++)
+            {
+                var e = missingStageEntries[i];
+                string d = (e.Directory ?? string.Empty).ToLowerInvariant();
+                if (d == "hd/home/stage" || d == "hd/home/dresser" || d == "hd/photo/stage")
+                    primaryCandidates.Add(e);
+                else if (d != "hd/home/gimmick" && d != "hd/home/bg")
+                    fallbackCandidates.Add(e);
+            }
+
+            if (primaryCandidates.Count == 0 && fallbackCandidates.Count == 0)
+            {
+                onFinished?.Invoke(false, $"No missing stage bundles found in manifest for {label} ({code}).");
+                return Task.CompletedTask;
+            }
+
+            _cts = new CancellationTokenSource();
+            var ct = _cts.Token;
+            IsRunning = true;
+            CompletedCount = 0;
+            FailedCount = 0;
+            TotalCount = primaryCandidates.Count > 0 ? primaryCandidates.Count : fallbackCandidates.Count;
+            BytesDownloaded = 0;
+            TotalBytes = 0;
+            StatusMessage = $"Scanning missing stages for {label} ({code})...";
+
+            var matchPrefixes = new List<string>
+            {
+                $"hstg1_{code}_",
+                $"dstg1_{code}_",
+                $"pstg1_{code}_",
+                $"hstg_{code}_",
+                $"dstg_{code}_",
+                $"pstg_{code}_",
+                $"stg1_{code}_",
+                $"stg0_{code}_",
+                $"gch_stage_{code}"
+            };
+
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    EnsureRemoteMapLoaded();
+                    bool isLocal = IsLocalMirrorFolder(source);
+                    string mirrorDir = isLocal ? source.Trim().Trim('"') : null;
+                    int mapDirty = 0;
+
+                    async Task<List<ManifestReader.ManifestEntry>> ScanPoolAsync(List<ManifestReader.ManifestEntry> pool, bool allowSegmentMatch)
+                    {
+                        var found = new ConcurrentBag<ManifestReader.ManifestEntry>();
+                        int scanned = 0;
+                        CompletedCount = 0;
+                        TotalCount = pool.Count;
+
+                        using (var sem = new SemaphoreSlim(isLocal ? Environment.ProcessorCount : 12))
+                        {
+                            var tasks = new List<Task>(pool.Count);
+                            for (int i = 0; i < pool.Count; i++)
+                            {
+                                if (ct.IsCancellationRequested) break;
+                                var entry = pool[i];
+                                await sem.WaitAsync(ct);
+                                tasks.Add(Task.Run(async () =>
+                                {
+                                    try
+                                    {
+                                        if (ct.IsCancellationRequested) return;
+                                        string[] stems = null;
+                                        if (!_remoteStemMap.TryGetValue(entry.FileName, out stems))
+                                        {
+                                            string[] paths = null;
+                                            if (isLocal)
+                                            {
+                                                string localSrc = FindInMirrorFolder(mirrorDir, entry);
+                                                if (localSrc != null)
+                                                    paths = UnityFsContainerPeeker.TryPeekContainerPaths(localSrc);
+                                            }
+                                            else
+                                            {
+                                                string url = BuildEntryUrl(source, entry, revision);
+                                                paths = await PeekRemoteBundleHeaderAsync(url, entry.Size, ct);
+                                            }
+
+                                            if (paths != null && paths.Length > 0)
+                                            {
+                                                stems = ExtractStems(paths);
+                                                _remoteStemMap[entry.FileName] = stems;
+                                                int dirtyNow = Interlocked.Increment(ref mapDirty);
+                                                if (dirtyNow % 120 == 0)
+                                                    SaveRemoteMap();
+                                            }
+                                        }
+
+                                        if (stems != null && MatchesSceneCode(stems, matchPrefixes, code, allowSegmentMatch))
+                                            found.Add(entry);
+                                    }
+                                    catch { }
+                                    finally
+                                    {
+                                        int done = Interlocked.Increment(ref scanned);
+                                        CompletedCount = done;
+                                        if ((done & 15) == 0 || done == pool.Count)
+                                            StatusMessage = $"Scanning {label} ({code}): {done}/{pool.Count} stages ({found.Count} found)...";
+                                        sem.Release();
+                                    }
+                                }, ct));
+                            }
+                            await Task.WhenAll(tasks);
+                        }
+
+                        return new List<ManifestReader.ManifestEntry>(found);
+                    }
+
+                    List<ManifestReader.ManifestEntry> toDownload = primaryCandidates.Count > 0
+                        ? await ScanPoolAsync(primaryCandidates, allowSegmentMatch: true)
+                        : new List<ManifestReader.ManifestEntry>();
+
+                    if (!ct.IsCancellationRequested && toDownload.Count == 0 && fallbackCandidates.Count > 0)
+                    {
+                        StatusMessage = $"Not in Home/Dresser — scanning other stages for {label} ({code})...";
+                        toDownload = await ScanPoolAsync(fallbackCandidates, allowSegmentMatch: false);
+                    }
+
+                    if (mapDirty > 0)
+                        SaveRemoteMap();
+
+                    if (ct.IsCancellationRequested)
+                    {
+                        StatusMessage = $"Cancelled scan for {label} ({code}).";
+                        IsRunning = false;
+                        onFinished?.Invoke(false, StatusMessage);
+                        return;
+                    }
+
+                    if (toDownload.Count == 0)
+                    {
+                        StatusMessage = $"No missing bundles found for {label} ({code}) (not in manifest or source unreachable).";
+                        IsRunning = false;
+                        onFinished?.Invoke(false, StatusMessage);
+                        return;
+                    }
+
+                    CompletedCount = 0;
+                    FailedCount = 0;
+                    TotalCount = toDownload.Count;
+                    BytesDownloaded = 0;
+                    TotalBytes = 0;
+                    for (int i = 0; i < toDownload.Count; i++) TotalBytes += toDownload[i].Size;
+                    StatusMessage = $"Downloading {toDownload.Count} bundle(s) for {label} ({code})...";
+
+                    await DownloadListInternalAsync(source, targetAssetDir, revision, toDownload, ct);
+                    string summary = ct.IsCancellationRequested
+                        ? $"Cancelled {label} ({code}) download ({CompletedCount}/{TotalCount})."
+                        : $"Downloaded {CompletedCount}/{TotalCount} bundle(s) for {label} ({code}) ({BytesDownloaded / (1024f * 1024f):F1} MB).";
+                    StatusMessage = summary;
+                    IsRunning = false;
+                    onFinished?.Invoke(!ct.IsCancellationRequested && CompletedCount > 0, summary);
+                }
+                catch (Exception ex)
+                {
+                    StatusMessage = $"Scene download error: {ex.Message}";
+                    IsRunning = false;
+                    onFinished?.Invoke(false, StatusMessage);
+                }
+            });
+        }
+
+        private static bool MatchesSceneCode(string[] stems, List<string> prefixes, string code, bool allowSegmentMatch)
+        {
+            if (MatchesAnyPrefix(stems, prefixes))
+                return true;
+
+            for (int s = 0; s < stems.Length; s++)
+            {
+                string st = stems[s];
+                if (string.IsNullOrEmpty(st)) continue;
+                if (string.Equals(st, "hstg1_" + code, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(st, "dstg1_" + code, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(st, "pstg1_" + code, StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                if (allowSegmentMatch)
+                {
+                    string[] segs = st.Split('_');
+                    if (segs.Length >= 2 && string.Equals(segs[1], code, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
         }
 
         private async Task DownloadListInternalAsync(

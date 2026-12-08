@@ -3,6 +3,7 @@ using System.IO;
 using AgaViewer.Core;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.XR;
 #if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
 using UnityEngine.NVIDIA;
 #endif
@@ -100,6 +101,8 @@ namespace AgaViewer.Viewer
             public bool IsNvidiaSupported { get; private set; }
             public bool IsNvidiaRunning { get; private set; }
             public string NvidiaStatus { get; private set; } = "Not probed";
+            public DlssRenderPreset RenderPreset { get; private set; } = DlssRenderPreset.PresetK;
+            public string PresetStatus { get; private set; } = "Preset K";
 
             private Camera _cam;
             private Material _mat;
@@ -111,6 +114,7 @@ namespace AgaViewer.Viewer
             private Matrix4x4 _currVP;
             private Vector2 _jitterUv;
             private Vector2 _jitterPx;
+            private bool _wasXrEnabled;
 
 #if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
             private bool _nvProbed;
@@ -125,6 +129,7 @@ namespace AgaViewer.Viewer
             private int _nvH;
             private bool _nvVerifiedOnce;
             private bool _nvFallbackTriggered;
+            private bool _nvPresetApplied;
 #endif
 
             private void Awake()
@@ -205,13 +210,62 @@ namespace AgaViewer.Viewer
 #endif
             }
 
+            public void SetRenderPreset(DlssRenderPreset preset)
+            {
+                bool changed = RenderPreset != preset;
+                RenderPreset = preset;
+
+#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+                if (NvidiaDlssPresetBridge.ApplyPreset(preset, out string drsDetail))
+                {
+                    _nvPresetApplied = true;
+                    PresetStatus = drsDetail;
+                    AgaDebugLog.Info("DLAA", $"DLSS/DLAA preset set to {DlssRenderPresetInfo.GetDescription(preset)} ({drsDetail}).");
+                }
+                else
+                {
+                    _nvPresetApplied = true;
+                    PresetStatus = drsDetail;
+                    AgaDebugLog.Warn("DLAA", $"DLSS/DLAA preset {DlssRenderPresetInfo.GetShortLabel(preset)} could not update DRS ({drsDetail}).");
+                }
+
+                // Recreate NGX DLSSContext on next frame so nvngx_dlss.dll reloads the selected preset live
+                if (changed || _nvContext != null)
+                {
+                    ReleaseNvidiaResources();
+                    ResetHistory();
+                }
+#else
+                PresetStatus = "Windows only";
+#endif
+            }
+
             private void OnPreCull()
             {
                 if (_cam == null) return;
+                if (XRSettings.enabled)
+                {
+                    _wasXrEnabled = true;
+                    _jitterUv = Vector2.zero;
+                    _jitterPx = Vector2.zero;
+                    IsNvidiaRunning = false;
+                    return;
+                }
+                if (_wasXrEnabled)
+                {
+                    _wasXrEnabled = false;
+                    _cam.ResetWorldToCameraMatrix();
+                    _cam.ResetStereoViewMatrices();
+                    _cam.ResetStereoProjectionMatrices();
+                    _cam.ResetAspect();
+                    _cam.ResetProjectionMatrix();
+                    ResetHistory();
+                }
                 _cam.ResetProjectionMatrix();
 
                 if (Mode == DlaaMode.Off || SuppressForCapture)
                 {
+                    _cam.nonJitteredProjectionMatrix = _cam.projectionMatrix;
                     _jitterUv = Vector2.zero;
                     _jitterPx = Vector2.zero;
                     IsNvidiaRunning = false;
@@ -234,7 +288,13 @@ namespace AgaViewer.Viewer
                 _jitterPx = new Vector2(jx, jy);
                 _jitterUv = new Vector2(jx / Mathf.Max(1, w), -jy / Mathf.Max(1, h));
 
+                // CRITICAL: Assign nonJitteredProjectionMatrix BEFORE jittering projectionMatrix so
+                // Unity's Built-in _CameraMotionVectorsTexture (used by SkinnedMeshRenderer models) computes
+                // unjittered motion vectors matching DLSSFeatureFlags.MVJittered = false!
+                // Without this, DLSS 4 Transformer presets (J/K/L/M) shake the character model every frame.
                 Matrix4x4 proj = _cam.projectionMatrix;
+                _cam.nonJitteredProjectionMatrix = proj;
+                _cam.useJitteredProjectionMatrixForTransparentRendering = true;
                 _currVP = GL.GetGPUProjectionMatrix(proj, true) * _cam.worldToCameraMatrix;
 
                 proj.m02 -= (jx * 2f) / Mathf.Max(1, w);
@@ -288,6 +348,17 @@ namespace AgaViewer.Viewer
 
                 try
                 {
+                    // Ensure the active default/selected DLSS render preset (Preset K by default)
+                    // is applied to NVIDIA DRS before CreateFeature initializes nvngx_dlss.dll.
+                    if (!_nvPresetApplied)
+                    {
+                        _nvPresetApplied = true;
+                        if (NvidiaDlssPresetBridge.ApplyPreset(RenderPreset, out string drsDetail))
+                            PresetStatus = drsDetail;
+                        else if (!string.IsNullOrEmpty(drsDetail))
+                            PresetStatus = drsDetail;
+                    }
+
                     _nvCmd = new CommandBuffer { name = "AgaViewer_NVIDIA_DLAA" };
 
                     _nvInputColor = new RenderTexture(w, h, 0, RenderTextureFormat.ARGBHalf)
@@ -361,8 +432,11 @@ namespace AgaViewer.Viewer
                     _nvH = h;
                     _hasHistory = false;
                     _nvVerifiedOnce = false;
-                    NvidiaStatus = $"RTX Active ({w}×{h})";
-                    AgaDebugLog.Info("DLAA", $"NVIDIA Native DLAA context created at {w}x{h} (quality={initData.quality}).");
+                    string presetTag = RenderPreset == DlssRenderPreset.Default
+                        ? "Default"
+                        : $"Preset {DlssRenderPresetInfo.GetShortLabel(RenderPreset)}";
+                    NvidiaStatus = $"RTX Active ({w}×{h}) · {presetTag}";
+                    AgaDebugLog.Info("DLAA", $"NVIDIA Native DLAA context created at {w}x{h} (quality={initData.quality}, preset={DlssRenderPresetInfo.GetDescription(RenderPreset)}).");
                     return true;
                 }
                 catch (Exception ex)
@@ -445,9 +519,12 @@ namespace AgaViewer.Viewer
                                 return false;
                             }
                             string dllVer = ReadBundledDlssFileVersion();
+                            string presetTag = RenderPreset == DlssRenderPreset.Default
+                                ? "Default"
+                                : (RenderPreset == DlssRenderPreset.Latest ? "Latest" : $"Preset {DlssRenderPresetInfo.GetShortLabel(RenderPreset)}");
                             NvidiaStatus = !string.IsNullOrEmpty(dllVer)
-                                ? $"RTX Native (DLSS {dllVer})"
-                                : $"RTX Native (NGX {ngxVer})";
+                                ? $"RTX Native (DLSS {dllVer}) · {presetTag}"
+                                : $"RTX Native (NGX {ngxVer}) · {presetTag}";
                             AgaDebugLog.Info("DLAA", $"NVIDIA Native DLAA verified active ({NvidiaStatus}, {src.width}x{src.height}).");
                         }
                     }
@@ -522,7 +599,7 @@ namespace AgaViewer.Viewer
 
             private void OnRenderImage(RenderTexture src, RenderTexture dst)
             {
-                if (Mode == DlaaMode.Off || SuppressForCapture)
+                if (Mode == DlaaMode.Off || SuppressForCapture || XRSettings.enabled)
                 {
                     IsNvidiaRunning = false;
                     Graphics.Blit(src, dst);
@@ -602,20 +679,32 @@ namespace AgaViewer.Viewer
         private RenderTexture _ssRT;
 
         private float _renderScale = 1.0f;
-        private int _msaaLevel = 4;
+        private int _msaaLevel = 0;
         private int _rtW;
         private int _rtH;
         private int _rtMsaa;
 
         public float RenderScale => _renderScale;
         public int MsaaLevel => _msaaLevel;
-        public int ActiveRenderWidth => _ssRT != null ? _ssRT.width : Screen.width;
-        public int ActiveRenderHeight => _ssRT != null ? _ssRT.height : Screen.height;
+        public int ActiveRenderWidth => XRSettings.enabled && XRSettings.eyeTextureWidth > 0
+            ? XRSettings.eyeTextureWidth
+            : (_ssRT != null ? _ssRT.width : Screen.width);
+        public int ActiveRenderHeight => XRSettings.enabled && XRSettings.eyeTextureHeight > 0
+            ? XRSettings.eyeTextureHeight
+            : (_ssRT != null ? _ssRT.height : Screen.height);
 
         public DlaaMode CurrentDlaaMode => _dlaa != null ? _dlaa.Mode : DlaaMode.Off;
         public bool IsNvidiaDlaaSupported => _dlaa != null && _dlaa.IsNvidiaSupported;
         public bool IsNvidiaDlaaRunning => _dlaa != null && _dlaa.IsNvidiaRunning;
         public string NvidiaDlaaStatus => _dlaa != null ? _dlaa.NvidiaStatus : "Unavailable";
+        public DlssRenderPreset CurrentDlssPreset => _dlaa != null ? _dlaa.RenderPreset : DlssRenderPreset.PresetK;
+        public string DlssPresetStatus => _dlaa != null ? _dlaa.PresetStatus : "Preset K";
+
+        public void SetDlssPreset(DlssRenderPreset preset)
+        {
+            if (_dlaa == null) return;
+            _dlaa.SetRenderPreset(preset);
+        }
 
         public void SetDlaaMode(DlaaMode mode)
         {
@@ -659,6 +748,7 @@ namespace AgaViewer.Viewer
             QualitySettings.antiAliasing = _msaaLevel;
             if (_mainCam != null)
             {
+                _mainCam.allowMSAA = _msaaLevel > 0;
                 _dlaa = _mainCam.GetComponent<DlaaTemporalEffect>();
                 if (_dlaa == null)
                     _dlaa = _mainCam.gameObject.AddComponent<DlaaTemporalEffect>();
@@ -675,10 +765,17 @@ namespace AgaViewer.Viewer
             SyncRenderTarget();
         }
 
+        public void ForceRefreshRenderTarget()
+        {
+            _dlaa?.ResetHistory();
+            ReleaseRT();
+            SyncRenderTarget();
+        }
+
         public void SetMsaaLevel(int samples)
         {
             if (samples != 0 && samples != 2 && samples != 4 && samples != 8)
-                samples = 4;
+                samples = 0;
             _msaaLevel = samples;
             bool dlaaActive = DlaaEnabled;
             QualitySettings.antiAliasing = dlaaActive ? 0 : _msaaLevel;
@@ -699,6 +796,7 @@ namespace AgaViewer.Viewer
             _presentCam.allowHDR = false;
             _presentCam.allowMSAA = false;
             _presentCam.useOcclusionCulling = false;
+            _presentCam.stereoTargetEye = StereoTargetEyeMask.None;
             _presentCam.enabled = false;
             _presentBlit = go.AddComponent<PresentBlit>();
         }
@@ -713,7 +811,7 @@ namespace AgaViewer.Viewer
         {
             if (_mainCam == null) return;
 
-            if (_renderScale <= 1.001f)
+            if (_renderScale <= 1.001f || XRSettings.enabled)
             {
                 if (_mainCam.targetTexture == _ssRT)
                     _mainCam.targetTexture = null;

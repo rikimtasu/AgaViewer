@@ -2468,6 +2468,68 @@ namespace AgaViewer.Core
             return false;
         }
 
+        /// <summary>
+        /// Looks up a Home animation clip matching a specific AGA state ID (e.g. "n0496" treadmill run,
+        /// "n0747"/"n0746" Valentine two-hand heart, "n0477" Kotatsu sit, "n0986" gaming chair, "n0993" horse).
+        /// Prefers the actress's own Home variant if available, then _001/_002/_003, then any cached variant.
+        /// </summary>
+        public bool TryFindHomeAnimByState(string stateId, string actressId, out string bundleFile, out string clipPath)
+        {
+            bundleFile = null;
+            clipPath = null;
+            if (string.IsNullOrEmpty(stateId)) return false;
+
+            string st = stateId.Trim().ToLowerInvariant();
+            string variant = null;
+            if (!string.IsNullOrEmpty(actressId))
+                _actressHomePoseMap.TryGetValue(actressId, out variant);
+
+            var candidates = new List<string>(6);
+            if (!string.IsNullOrEmpty(variant))
+                candidates.Add($"anim_{st}_{variant}_hom_001");
+            candidates.Add($"anim_{st}_001_hom_001");
+            candidates.Add($"anim_{st}_002_hom_001");
+            candidates.Add($"anim_{st}_003_hom_001");
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (_clipLookup.TryGetValue(candidates[i], out var hit))
+                {
+                    bundleFile = hit.bundleFile;
+                    clipPath = hit.clipPath;
+                    return true;
+                }
+            }
+
+            string prefix = $"anim_{st}_";
+            string fallbackBundle = null;
+            string fallbackClip = null;
+            foreach (var kv in _clipLookup)
+            {
+                if (!kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (kv.Key.EndsWith("_hom_001", StringComparison.OrdinalIgnoreCase))
+                {
+                    bundleFile = kv.Value.bundleFile;
+                    clipPath = kv.Value.clipPath;
+                    return true;
+                }
+                if (fallbackBundle == null)
+                {
+                    fallbackBundle = kv.Value.bundleFile;
+                    fallbackClip = kv.Value.clipPath;
+                }
+            }
+
+            if (fallbackBundle != null)
+            {
+                bundleFile = fallbackBundle;
+                clipPath = fallbackClip;
+                return true;
+            }
+            return false;
+        }
+
         public bool TryFindEffectById(string effectId, out IndexedEffect effect)
         {
             effect = null;

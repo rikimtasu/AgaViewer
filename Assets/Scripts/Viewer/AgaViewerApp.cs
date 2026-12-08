@@ -215,6 +215,7 @@ namespace AgaViewer.Viewer
         private OrbitCameraController _orbitCam;
         private DemoCameraDirector _demoCam;
         private PhotoCameraPath _cameraPath;
+        private NativeVrController _vrController;
         private PhotoPostFx _photoFx;
         private ViewportSupersampler _supersampler;
         private BgmPlayer _bgmPlayer;
@@ -278,6 +279,8 @@ namespace AgaViewer.Viewer
         private bool _hideGearSubClips = true;
         private bool _autoPairFaceHair = true;
         private bool _autoPlayDefaultHomePose = false;
+        private bool _autoStageSpotPose = true;
+        private int _stageSpotPoseCycle;
         private bool _specialGfxEnabled = true;
         private float _specialGfxScale = 1.0f;
         private bool _wideDrawer;
@@ -396,8 +399,63 @@ namespace AgaViewer.Viewer
         private string _stageSearch = string.Empty;
         private int _stageFilterMode = 1; // 1=Home, 2=Sky BG, 3=Battle, 4=Hangar, 5=Gacha, 6=Cut-ins, 7=Maps/Etc, 0=All
         private bool _groupStages = true;
+        private struct QuickScenePreset
+        {
+            public string Label;
+            public string Code;
+        }
+
+        private static readonly QuickScenePreset[] NamedQuickScenes =
+        {
+            new QuickScenePreset { Label = "Gym",                    Code = "3001" },
+            new QuickScenePreset { Label = "Anniversary",            Code = "1036" },
+            new QuickScenePreset { Label = "Kotatsu",                Code = "1028" },
+            new QuickScenePreset { Label = "Outdoor Valentine",      Code = "3103" },
+            new QuickScenePreset { Label = "Outdoor Cat Day",        Code = "3104" },
+            new QuickScenePreset { Label = "Steampunk",              Code = "1081" },
+            new QuickScenePreset { Label = "Swimming Track",         Code = "3201" },
+            new QuickScenePreset { Label = "Strike Witches Outdoor", Code = "3108" },
+            new QuickScenePreset { Label = "Nodoka Reverse",         Code = "1089" },
+            new QuickScenePreset { Label = "Podium",                 Code = "3301" },
+            new QuickScenePreset { Label = "Miku Podium",            Code = "3302" },
+            new QuickScenePreset { Label = "Church",                 Code = "3401" },
+            new QuickScenePreset { Label = "Pool",                   Code = "3501" },
+            new QuickScenePreset { Label = "BGHS Classroom 1",       Code = "3601" },
+            new QuickScenePreset { Label = "BGHS Classroom 2",       Code = "3602" },
+            new QuickScenePreset { Label = "Boat Race Track",        Code = "3801" },
+            new QuickScenePreset { Label = "Gear Mounting Chair",    Code = "1141" },
+            new QuickScenePreset { Label = "PTD Podium",             Code = "3304" },
+            new QuickScenePreset { Label = "Gaming Arcade Chair",    Code = "1143" },
+            new QuickScenePreset { Label = "Gaianotes",              Code = "1148" },
+            new QuickScenePreset { Label = "Horse",                  Code = "1146" }
+        };
+
+        private static readonly Dictionary<string, string> NamedSceneByCode = BuildNamedSceneLookup();
+
+        private static Dictionary<string, string> BuildNamedSceneLookup()
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < NamedQuickScenes.Length; i++)
+                map[NamedQuickScenes[i].Code] = NamedQuickScenes[i].Label;
+            return map;
+        }
+
+        private static bool TryGetNamedSceneLabel(string stageId, out string label)
+        {
+            label = null;
+            if (string.IsNullOrEmpty(stageId)) return false;
+            string[] segs = stageId.Split('_');
+            if (segs.Length < 2) return false;
+            string prefix = segs[0].ToLowerInvariant();
+            if (!prefix.StartsWith("hstg") && !prefix.StartsWith("dstg") && !prefix.StartsWith("pstg"))
+                return false;
+            return NamedSceneByCode.TryGetValue(segs[1], out label);
+        }
+
         private bool _onlyActiveActressStages;
         private bool _stagePickerOpen;
+        private bool _quickSceneDropdownOpen;
+        private Vector2 _quickSceneScroll;
         private readonly List<IndexedStage> _filteredStages = new List<IndexedStage>();
         private readonly List<VirtualStageRow> _virtualStageRows = new List<VirtualStageRow>();
         private readonly HashSet<string> _expandedStageGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -411,6 +469,8 @@ namespace AgaViewer.Viewer
         private string _activeAssetDir = string.Empty;
         private int _lastWindowedWidth = 1440;
         private int _lastWindowedHeight = 900;
+        private string _customResWText = string.Empty;
+        private string _customResHText = string.Empty;
         private bool _autoSaveScene = true;
         private bool _sceneSaveDirty;
         private float _sceneSaveTimer;
@@ -482,6 +542,7 @@ namespace AgaViewer.Viewer
         private GUIStyle _textFieldStyle;
         private GUIStyle _labelStyle;
         private GUIStyle _smallLabelStyle;
+        private GUIStyle _smallWrapLabelStyle;
         private Texture2D _panelBgTex;
         private Texture2D _btnBgTex;
         private Texture2D _btnHoverBgTex;
@@ -509,10 +570,26 @@ namespace AgaViewer.Viewer
         private int _cachedDlActressCount = -1;
         private string _downloaderSourceInput = string.Empty;
         private string _downloaderTestResult = string.Empty;
+        private AgaAssetDownloader.ManifestCheckResult _manifestCheckResult;
+        private string _manifestCheckStatus = string.Empty;
+        private bool _dlUiSnapshotReady;
+        private AgaAssetDownloader.MissingScanSummary _dlUiMissingScan;
+        private bool _dlUiMissingScanRunning;
+        private bool _dlUiShowSensitive;
+        private bool _dlUiManifestUpdateReady;
+        private int _dlUiManifestNextRev;
+        private string _dlUiManifestStatus = string.Empty;
+        private string _dlUiTestResult = string.Empty;
+        private bool _dlUiIsRunning;
+        private string _dlUiStatusMessage = string.Empty;
+        private float _dlUiProgress;
         private string _downloaderActressSearch = string.Empty;
         private Vector2 _downloaderActressScroll;
         private volatile bool _downloaderPendingRefresh;
+        private volatile bool _downloaderPendingStatus;
         private volatile string _downloaderFinishedMsg;
+        private string _pendingAutoLoadSceneCode;
+        private bool _sceneDownloadScanWaiting;
         private bool _debugLogErrorsOnly;
         private Vector2 _debugLogScroll;
 
@@ -553,6 +630,18 @@ namespace AgaViewer.Viewer
         private void Start()
         {
             StartCoroutine(InitializeRoutine(forceReindex: false));
+
+            // Optional CLI flag: launch directly into native OpenXR VR (-vr or --vr)
+            string[] args = Environment.GetCommandLineArgs();
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-vr", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(args[i], "--vr", StringComparison.OrdinalIgnoreCase))
+                {
+                    _vrController?.EnterVr();
+                    break;
+                }
+            }
         }
 
         private void Update()
@@ -564,11 +653,30 @@ namespace AgaViewer.Viewer
             if (Input.GetKeyDown(KeyCode.F11) || (altHeld && Input.GetKeyDown(KeyCode.Return)))
                 ToggleBorderlessFullscreen();
 
+            if (Input.GetKeyDown(KeyCode.F9))
+                _vrController?.ToggleVr();
+
             bool typingInField = GUIUtility.keyboardControl != 0;
+            if (!typingInField && Input.GetKeyDown(KeyCode.L))
+                ToggleMouseLookMode();
             if (!typingInField && Input.GetKeyDown(KeyCode.M))
+            {
                 _actressMoveMode = !_actressMoveMode;
-            if (_actressMoveMode && Input.GetKeyDown(KeyCode.Escape))
-                _actressMoveMode = false;
+                if (_actressMoveMode && _orbitCam != null && _orbitCam.MouseLookMode)
+                    _orbitCam.SetMouseLookMode(false);
+            }
+            if (Input.GetKeyDown(KeyCode.Escape))
+            {
+                if (_orbitCam != null && _orbitCam.MouseLookMode)
+                {
+                    _orbitCam.SetMouseLookMode(false);
+                    _statusText = "Mouse Look: OFF (cursor unlocked)";
+                }
+                else if (_actressMoveMode)
+                {
+                    _actressMoveMode = false;
+                }
+            }
 
             HandleActressViewportReposition();
 
@@ -607,6 +715,9 @@ namespace AgaViewer.Viewer
             {
                 _photoFx.FocusDistance = _dofAutoFocus ? _orbitCam.Distance : _dofManualFocusDist;
             }
+
+            if (_vrController != null && _orbitCam != null)
+                _vrController.CharacterAnchor = _orbitCam.CharacterAnchor;
         }
 
         private void MarkSceneDirty()
@@ -618,7 +729,8 @@ namespace AgaViewer.Viewer
         private void HandleActressViewportReposition()
         {
             bool shiftHeld = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
-            bool moveActive = _actressMoveMode || shiftHeld;
+            bool shiftForMove = shiftHeld && !(_orbitCam != null && (_orbitCam.FreeCamMode || _orbitCam.MouseLookMode));
+            bool moveActive = _actressMoveMode || shiftForMove;
 
             if (_orbitCam != null)
                 _orbitCam.InputSuppressed = moveActive || _draggingActressPos || _draggingActressYaw || _draggingActressY;
@@ -824,6 +936,22 @@ namespace AgaViewer.Viewer
                 _cameraPath = _mainCamera.gameObject.AddComponent<PhotoCameraPath>();
             _cameraPath.Initialize(_mainCamera, _orbitCam);
 
+            _vrController = gameObject.GetComponent<NativeVrController>();
+            if (_vrController == null)
+                _vrController = gameObject.AddComponent<NativeVrController>();
+            _vrController.Init(_mainCamera, _orbitCam);
+            _vrController.OnStatusChanged = msg => _statusText = msg;
+            _vrController.OnVrExited = () =>
+            {
+                if (_mainCamera != null)
+                {
+                    _mainCamera.fieldOfView = _cameraFov;
+                    _mainCamera.ResetAspect();
+                    _mainCamera.ResetProjectionMatrix();
+                }
+                _supersampler?.ForceRefreshRenderTarget();
+            };
+
             _supersampler = GetComponent<ViewportSupersampler>();
             if (_supersampler == null)
                 _supersampler = gameObject.AddComponent<ViewportSupersampler>();
@@ -924,6 +1052,7 @@ namespace AgaViewer.Viewer
             if (saved != null && HasAnyRestorableBody(saved))
             {
                 yield return RestoreSavedSceneRoutine(saved);
+                TryAutoLoadPendingScene();
                 yield break;
             }
 
@@ -939,6 +1068,7 @@ namespace AgaViewer.Viewer
                     _stageFilterMode = 0;
                 _stagesDirty = true;
             }
+            TryAutoLoadPendingScene();
         }
 
         private ActressSlot CreateEmptySlot()
@@ -1801,7 +1931,9 @@ namespace AgaViewer.Viewer
 
                 if (hasSearch &&
                     stg.displayName.IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) < 0 &&
-                    stg.stageId.IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) < 0)
+                    stg.stageId.IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    !(TryGetNamedSceneLabel(stg.stageId, out string sceneAlias) &&
+                      sceneAlias.IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) >= 0))
                     continue;
 
                 _filteredStages.Add(stg);
@@ -1932,6 +2064,11 @@ namespace AgaViewer.Viewer
             {
                 bool isMirrorRoom = lower.StartsWith("dstg");
                 key = (isMirrorRoom ? "mirror_" : "home_") + segs[1];
+                if (TryGetNamedSceneLabel(id, out string namedLabel))
+                {
+                    title = isMirrorRoom ? $"Mirror {namedLabel} #{segs[1]}" : $"{namedLabel} #{segs[1]}";
+                    return;
+                }
                 string baseName = StripStageTag(s.displayName);
                 int paren = baseName.IndexOf(" (", StringComparison.Ordinal);
                 if (paren > 0) baseName = baseName.Substring(0, paren).Trim();
@@ -2038,7 +2175,11 @@ namespace AgaViewer.Viewer
                                  : segs[2] == "03" ? "Night"
                                  : $"Variant {segs[2]}";
                 bool isMirrorRoom = (s.stageId ?? string.Empty).StartsWith("dstg", StringComparison.OrdinalIgnoreCase);
-                string roomPrefix = isMirrorRoom ? $"Mirror Room #{segs[1]}" : $"Room #{segs[1]}";
+                string roomPrefix;
+                if (TryGetNamedSceneLabel(s.stageId, out string namedLabel))
+                    roomPrefix = isMirrorRoom ? $"Mirror {namedLabel} #{segs[1]}" : $"{namedLabel} #{segs[1]}";
+                else
+                    roomPrefix = isMirrorRoom ? $"Mirror Room #{segs[1]}" : $"Room #{segs[1]}";
                 return grouped
                     ? $"{timeLabel} ({s.stageId})"
                     : $"{roomPrefix} — {timeLabel} ({s.stageId})";
@@ -2054,6 +2195,161 @@ namespace AgaViewer.Viewer
                 return $"Scout Cut-in #{segs[4]} ({s.stageId})";
             }
             return clean;
+        }
+
+        private IndexedStage FindStageByCode(string code)
+        {
+            if (_catalog == null || _catalog.Stages == null || string.IsNullOrEmpty(code))
+                return null;
+
+            IndexedStage best = null;
+            int bestScore = int.MinValue;
+            string token = "_" + code;
+
+            for (int i = 0; i < _catalog.Stages.Count; i++)
+            {
+                var s = _catalog.Stages[i];
+                if (s == null || string.IsNullOrEmpty(s.stageId)) continue;
+                string id = s.stageId;
+                if (id.IndexOf(code, StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                string[] segs = id.Split('_');
+                bool exactSeg = segs.Length >= 2 && string.Equals(segs[1], code, StringComparison.OrdinalIgnoreCase);
+                bool tokenHit = id.IndexOf(token + "_", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                id.EndsWith(token, StringComparison.OrdinalIgnoreCase);
+                if (!exactSeg && !tokenHit) continue;
+
+                string lower = id.ToLowerInvariant();
+                if (lower.StartsWith("hgim") || lower.StartsWith("bg1_"))
+                    continue;
+
+                int score = 0;
+                if (exactSeg) score += 100;
+                if (s.category == StageCategory.HomeRoom) score += 80;
+                if (lower.StartsWith("hstg1_")) score += 45;
+                else if (lower.StartsWith("dstg1_")) score += 40;
+                else if (lower.StartsWith("hstg") || lower.StartsWith("dstg")) score += 30;
+                else if (lower.StartsWith("pstg")) score += 20;
+
+                if (segs.Length >= 3)
+                {
+                    if (segs[2] == "01") score += 20;
+                    else if (segs[2] == "02") score += 10;
+                    else if (segs[2] == "03") score += 5;
+                }
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = s;
+                }
+            }
+
+            return best;
+        }
+
+        private void TryAutoLoadPendingScene()
+        {
+            if (string.IsNullOrEmpty(_pendingAutoLoadSceneCode)) return;
+            string code = _pendingAutoLoadSceneCode;
+            _pendingAutoLoadSceneCode = null;
+            var hit = FindStageByCode(code);
+            if (hit != null)
+                StartCoroutine(LoadStageTask(hit));
+        }
+
+        private void StartSingleSceneDownload(string label, string code)
+        {
+            if (_sceneDownloadScanWaiting || (_assetDownloader != null && _assetDownloader.IsRunning))
+            {
+                _statusText = "A download is already in progress. Wait or cancel it first.";
+                return;
+            }
+            StartCoroutine(StartSingleSceneDownloadRoutine(label, code));
+        }
+
+        private IEnumerator StartSingleSceneDownloadRoutine(string label, string code)
+        {
+            EnsureDownloaderReady();
+
+            if (_missingScan == null)
+            {
+                _sceneDownloadScanWaiting = true;
+                _statusText = $"Scanning manifest for {label} ({code})...";
+                float waitStart = Time.realtimeSinceStartup;
+                while (_missingScan == null && Time.realtimeSinceStartup - waitStart < 30f)
+                {
+                    var ready = System.Threading.Interlocked.Exchange(ref _pendingMissingScan, null);
+                    if (ready != null)
+                    {
+                        _missingScan = ready;
+                        break;
+                    }
+                    if (!_missingScanRunning)
+                        break;
+                    yield return null;
+                }
+                _sceneDownloadScanWaiting = false;
+            }
+
+            if (_missingScan == null)
+            {
+                _statusText = $"Cannot download {label} ({code}): manifest scan unavailable in current asset folder.";
+                yield break;
+            }
+
+            if (string.IsNullOrWhiteSpace(_downloaderSourceInput))
+                _downloaderSourceInput = AgaAssetDownloader.DefaultCdnBaseUrl;
+
+            _missingScan.ByCategory.TryGetValue(MissingAssetCategory.Stages, out var missingStages);
+            if (missingStages == null || missingStages.Count == 0)
+            {
+                _statusText = $"No missing stage bundles in manifest for {label} ({code}).";
+                yield break;
+            }
+
+            string targetDir = !string.IsNullOrEmpty(_customAssetPathInput) && Directory.Exists(_customAssetPathInput)
+                ? _customAssetPathInput
+                : AliceGearLocator.FindAssetPath();
+            if (string.IsNullOrEmpty(targetDir))
+            {
+                _statusText = $"Cannot download {label} ({code}): asset folder not found.";
+                yield break;
+            }
+
+            AgaAssetDownloader.SaveSourceUrl(_downloaderSourceInput);
+            _statusText = $"Downloading scene {label} ({code})...";
+            _ = _assetDownloader.StartSingleSceneDownloadAsync(
+                _downloaderSourceInput,
+                targetDir,
+                _missingScan.Revision,
+                code,
+                label,
+                missingStages,
+                (ok, msg) =>
+                {
+                    _downloaderFinishedMsg = msg;
+                    if (ok)
+                    {
+                        _pendingAutoLoadSceneCode = code;
+                        _downloaderPendingRefresh = true;
+                    }
+                    else
+                    {
+                        _downloaderPendingStatus = true;
+                    }
+                });
+        }
+
+        private void LoadQuickStageByCode(string label, string code)
+        {
+            var hit = FindStageByCode(code);
+            if (hit != null)
+            {
+                StartCoroutine(LoadStageTask(hit));
+                return;
+            }
+            _statusText = $"Scene '{label}' ({code}) not found in current asset folder.";
         }
 
         private void LoadQuickStage(params string[] prefixes)
@@ -2072,6 +2368,39 @@ namespace AgaViewer.Viewer
                 }
             }
             _statusText = $"Stage '{prefixes[0]}' not found in current asset folder.";
+        }
+
+        private void ToggleMouseLookMode()
+        {
+            if (_orbitCam == null) return;
+            bool next = !_orbitCam.MouseLookMode;
+            if (next)
+            {
+                _actressMoveMode = false;
+                GUIUtility.keyboardControl = 0;
+            }
+            _orbitCam.SetMouseLookMode(next);
+            string camType = _orbitCam.FreeCamMode ? "Free Cam" : "Orbit";
+            _statusText = next
+                ? $"Mouse Look ({camType}): ON — press [L] or [Esc] to unlock cursor"
+                : "Mouse Look: OFF (cursor unlocked)";
+        }
+
+        private void ApplyDisplayResolution(int width, int height)
+        {
+            int w = Mathf.Clamp(width, 320, 7680);
+            int h = Mathf.Clamp(height, 240, 4320);
+            _lastWindowedWidth = w;
+            _lastWindowedHeight = h;
+            _customResWText = w.ToString();
+            _customResHText = h.ToString();
+            Screen.SetResolution(w, h, Screen.fullScreenMode);
+            AgaDebugLog.Info("Display", $"Display resolution set to {w}x{h} ({Screen.fullScreenMode}).");
+#if UNITY_EDITOR
+            _statusText = $"Display Resolution: {w}×{h} (applies in standalone build)";
+#else
+            _statusText = $"Display Resolution: {w}×{h} ({Screen.fullScreenMode})";
+#endif
         }
 
         private void ToggleBorderlessFullscreen()
@@ -2097,6 +2426,8 @@ namespace AgaViewer.Viewer
             {
                 int w = Display.main != null && Display.main.systemWidth > 0 ? Display.main.systemWidth : Screen.currentResolution.width;
                 int h = Display.main != null && Display.main.systemHeight > 0 ? Display.main.systemHeight : Screen.currentResolution.height;
+                _customResWText = w.ToString();
+                _customResHText = h.ToString();
                 Screen.SetResolution(w, h, targetMode);
                 _statusText = targetMode == FullScreenMode.FullScreenWindow
                     ? $"Display: Borderless Fullscreen ({w}×{h}) — press F11 to exit"
@@ -2104,10 +2435,10 @@ namespace AgaViewer.Viewer
             }
             else
             {
-                int maxW = Display.main != null && Display.main.systemWidth > 0 ? Display.main.systemWidth : 1920;
-                int maxH = Display.main != null && Display.main.systemHeight > 0 ? Display.main.systemHeight : 1080;
-                int w = Mathf.Clamp(_lastWindowedWidth, 800, maxW);
-                int h = Mathf.Clamp(_lastWindowedHeight, 600, maxH);
+                int w = Mathf.Clamp(_lastWindowedWidth, 320, 7680);
+                int h = Mathf.Clamp(_lastWindowedHeight, 240, 4320);
+                _customResWText = w.ToString();
+                _customResHText = h.ToString();
                 Screen.SetResolution(w, h, FullScreenMode.Windowed);
                 _statusText = $"Display: Windowed ({w}×{h})";
             }
@@ -2693,6 +3024,119 @@ namespace AgaViewer.Viewer
                 else
                     _orbitCam.FocusFullBody();
             }
+
+            if (_autoStageSpotPose && _stageLoader.CurrentStage != null)
+            {
+                _stageSpotPoseCycle = 0;
+                StartCoroutine(PlayStageSpotSpecialPoseRoutine(slot, spotIndex, spot.Name, variantOffset: 0, notifyIfMissing: slot == ActiveSlot));
+            }
+        }
+
+        private static string[] GetSpecialStageSpotStates(string stageId, int spotIndex, string spotName)
+        {
+            if (string.IsNullOrEmpty(stageId)) return null;
+            string[] segs = stageId.Split('_');
+            if (segs.Length < 2) return null;
+            string code = segs[1];
+
+            // Parse explicit spot number from name (e.g. "Spot 2" -> 2) so spot matching is exact even if spot order varies
+            int spotNum = spotIndex;
+            if (!string.IsNullOrEmpty(spotName))
+            {
+                string trimmed = spotName.Trim();
+                int sp = trimmed.LastIndexOf(' ');
+                if (sp >= 0 && int.TryParse(trimmed.Substring(sp + 1), out int parsed))
+                    spotNum = parsed;
+            }
+
+            switch (code)
+            {
+                case "3001": // Gym
+                    if (spotNum == 2) return new[] { "n0496", "n0498", "n0501" }; // Treadmill idle / running
+                    if (spotNum == 1) return new[] { "n0780", "n0498", "n0496" }; // Stretch / exercise
+                    return new[] { "n0228", "n0232", "n0021", "n0496" };
+                case "3103": // Outdoor Valentine (two-hand heart gesture between Spots 1 & 2)
+                    if (spotNum == 1) return new[] { "n0747", "n0749", "n0751" }; // Left half of heart
+                    if (spotNum == 2) return new[] { "n0746", "n0748", "n0750" }; // Right half of heart
+                    return new[] { "n0747", "n0746" };
+                case "3104": // Outdoor Cat Day
+                    if (spotNum == 1) return new[] { "n0747", "n0749", "n0751" };
+                    if (spotNum == 2) return new[] { "n0746", "n0748", "n0750" };
+                    return new[] { "n0780", "n16", "n19", "n23" };
+                case "1028": // Kotatsu
+                    return new[] { "n0477", "n0478", "n0479", "n0480", "n0481" };
+                case "1081": // Steampunk
+                    return new[] { "n0486", "n0488", "n0491", "n0397", "p03", "p04", "p11" };
+                case "3108": // Strike Witches Outdoor
+                    return new[] { "p06", "p04", "p10" };
+                case "3301": // Podium
+                case "3302": // Miku Podium
+                case "3304": // PTD Podium
+                    if (spotNum == 1) return new[] { "n0747", "n0749", "n0751", "n0166" };
+                    if (spotNum == 2) return new[] { "n0746", "n0748", "n0750", "n0176" };
+                    return new[] { "n0165", "n0166", "n0176", "n0181", "n65", "n66" };
+                case "3401": // Church
+                    return new[] { "n0825" };
+                case "3501": // Pool
+                    return new[] { "n0117", "n0118" };
+                case "3602": // BGHS Classroom 2
+                    return new[] { "n0953", "n0370" };
+                case "1141": // Gear Mounting Chair
+                    return new[] { "n0118", "n0033", "n0018" };
+                case "1143": // Gaming Arcade Chair
+                    return new[] { "n0986", "n0033", "n0018" };
+                case "1146": // Horse
+                    return new[] { "n0993", "n0477", "n0478" };
+                case "1148": // Gaianotes
+                    return new[] { "n0661", "n0033", "n0018" };
+                default:
+                    return null;
+            }
+        }
+
+        private IEnumerator PlayStageSpotSpecialPoseRoutine(ActressSlot slot, int spotIndex, string spotName, int variantOffset, bool notifyIfMissing)
+        {
+            if (slot == null || _catalog == null || _stageLoader?.CurrentStage == null || slot.Assembler == null || slot.AnimPlayer == null)
+                yield break;
+
+            string[] states = GetSpecialStageSpotStates(_stageLoader.CurrentStage.stageId, spotIndex, spotName);
+            if (states == null || states.Length == 0)
+                yield break;
+
+            string actressId = slot.Assembler.CurrentBody?.actressId;
+            string foundBundle = null;
+            string foundClip = null;
+            string foundState = null;
+
+            for (int k = 0; k < states.Length; k++)
+            {
+                int idx = (k + variantOffset) % states.Length;
+                if (_catalog.TryFindHomeAnimByState(states[idx], actressId, out string bf, out string cp))
+                {
+                    foundBundle = bf;
+                    foundClip = cp;
+                    foundState = states[idx];
+                    break;
+                }
+            }
+
+            if (string.IsNullOrEmpty(foundBundle) || string.IsNullOrEmpty(foundClip))
+            {
+                if (notifyIfMissing)
+                    _statusText = $"Stage pose ({states[0]}) not cached — download 'Clips' via DL to enable.";
+                yield break;
+            }
+
+            slot.EffectPlayer?.StopEffects();
+            if (slot.AnimPlayer.AutoPairedFaceExpression)
+                slot.ActiveFacePresetIdx = 0;
+
+            yield return slot.AnimPlayer.LoadAndPlayClipAsync(_bundles, _catalog, slot.Assembler, foundBundle, foundClip, null);
+            slot.Assembler.ResetPhysics();
+            slot.Assembler.OnClipPlayed(foundClip);
+            slot.EffectPlayer?.OnClipPlayed(foundClip);
+            if (slot == ActiveSlot)
+                _statusText = $"Stage pose ({foundState}): {Path.GetFileNameWithoutExtension(foundClip)}";
         }
 
         private void AutoApplyStageLightPreset(IndexedStage stage)
@@ -3083,6 +3527,11 @@ namespace AgaViewer.Viewer
                 normal = { textColor = new Color(0.80f, 0.87f, 0.96f, 1f) }
             };
 
+            _smallWrapLabelStyle = new GUIStyle(_smallLabelStyle)
+            {
+                wordWrap = true
+            };
+
             _btnStyle = new GUIStyle(GUI.skin.button)
             {
                 font = _cjkFont,
@@ -3188,6 +3637,8 @@ namespace AgaViewer.Viewer
             {
                 if (GUI.Button(new Rect(10, 10, 140, 30), "Show UI [Tab]", _btnStyle))
                     _showUI = true;
+                if (_orbitCam != null && _orbitCam.MouseLookMode)
+                    DrawMouseLookBanner();
                 return;
             }
 
@@ -3202,6 +3653,13 @@ namespace AgaViewer.Viewer
 
             GUILayout.BeginHorizontal(GUILayout.MaxWidth(innerW));
             GUILayout.Label("ALICE GEAR AEGIS // VIEWER", _headerStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(80));
+            if (_vrController != null)
+            {
+                bool vrOn = _vrController.IsVrActive;
+                string vrLbl = _vrController.IsInitializing ? "VR..." : (vrOn ? "VR: ON" : "VR");
+                if (GUILayout.Button(vrLbl, vrOn ? _btnActiveStyle : _resetBtnStyle, GUILayout.Width(54), GUILayout.Height(24)))
+                    _vrController.ToggleVr();
+            }
             if (GUILayout.Button(_showSensitiveInfo ? "Paths: ON" : "Safe", _showSensitiveInfo ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(64), GUILayout.Height(24)))
                 _showSensitiveInfo = !_showSensitiveInfo;
             bool isBorderless = Screen.fullScreenMode == FullScreenMode.FullScreenWindow;
@@ -3256,6 +3714,9 @@ namespace AgaViewer.Viewer
             }
 
             GUILayout.EndArea();
+
+            if (_orbitCam != null && _orbitCam.MouseLookMode)
+                DrawMouseLookBanner();
 
             if (_actressMoveMode && ActiveSlot != null)
             {
@@ -3321,11 +3782,18 @@ namespace AgaViewer.Viewer
             if (_downloaderPendingRefresh)
             {
                 _downloaderPendingRefresh = false;
+                _downloaderPendingStatus = false;
                 if (!string.IsNullOrEmpty(_downloaderFinishedMsg))
                     _statusText = _downloaderFinishedMsg;
                 RefreshMissingScan();
                 if (!_isBusy)
                     StartCoroutine(InitializeRoutine(forceReindex: true, tryRestoreSavedScene: true));
+            }
+            else if (_downloaderPendingStatus)
+            {
+                _downloaderPendingStatus = false;
+                if (!string.IsNullOrEmpty(_downloaderFinishedMsg))
+                    _statusText = _downloaderFinishedMsg;
             }
 
             if (_animPlayer != null && _animPlayer.CurrentClip != null)
@@ -3573,6 +4041,7 @@ namespace AgaViewer.Viewer
                 _stageSearch = nextStageSearch;
                 _stageListScroll = Vector2.zero;
                 _stagePopupScroll = Vector2.zero;
+                _quickSceneScroll = Vector2.zero;
                 _stagesDirty = true;
             }
             if (!string.IsNullOrEmpty(_stageSearch) && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(24), GUILayout.Height(21)))
@@ -3580,9 +4049,96 @@ namespace AgaViewer.Viewer
                 _stageSearch = string.Empty;
                 _stageListScroll = Vector2.zero;
                 _stagePopupScroll = Vector2.zero;
+                _quickSceneScroll = Vector2.zero;
                 _stagesDirty = true;
             }
+            string ddLabel = _quickSceneDropdownOpen ? "Scenes ▴" : "Scenes ▾";
+            if (GUILayout.Button(ddLabel, _quickSceneDropdownOpen ? _btnActiveStyle : _resetBtnStyle, GUILayout.Width(76), GUILayout.Height(21)))
+                _quickSceneDropdownOpen = !_quickSceneDropdownOpen;
             GUILayout.EndHorizontal();
+
+            if (_quickSceneDropdownOpen)
+            {
+                string filter = (_stageSearch ?? string.Empty).Trim();
+                string activeId = _stageLoader?.CurrentStage?.stageId ?? string.Empty;
+                bool dlBusy = _sceneDownloadScanWaiting || (_assetDownloader != null && _assetDownloader.IsRunning);
+                int shown = 0;
+
+                GUILayout.BeginVertical(_panelStyle);
+                if (dlBusy)
+                {
+                    GUILayout.BeginHorizontal();
+                    string dlMsg = _sceneDownloadScanWaiting
+                        ? "Scanning manifest..."
+                        : (_assetDownloader != null ? _assetDownloader.StatusMessage : "Downloading...");
+                    GUILayout.Label(SanitizeSensitiveText(dlMsg), _smallLabelStyle, GUILayout.ExpandWidth(true));
+                    if (_assetDownloader != null && _assetDownloader.IsRunning &&
+                        GUILayout.Button("Cancel", _resetBtnStyle, GUILayout.Width(52), GUILayout.Height(19)))
+                        _assetDownloader.Cancel();
+                    GUILayout.EndHorizontal();
+                }
+
+                _quickSceneScroll = GUILayout.BeginScrollView(_quickSceneScroll, GUILayout.Height(176));
+                for (int i = 0; i < NamedQuickScenes.Length; i++)
+                {
+                    var preset = NamedQuickScenes[i];
+                    if (!string.IsNullOrEmpty(filter) &&
+                        preset.Label.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        preset.Code.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+
+                    shown++;
+                    var matched = FindStageByCode(preset.Code);
+                    bool isCurrent = matched != null &&
+                                     string.Equals(activeId, matched.stageId, StringComparison.OrdinalIgnoreCase);
+
+                    GUILayout.BeginHorizontal();
+                    var rowStyle = isCurrent ? _btnActiveStyle : _btnStyle;
+                    rowStyle.alignment = TextAnchor.MiddleLeft;
+                    string itemText = matched != null
+                        ? $"{preset.Label} ({preset.Code})"
+                        : $"{preset.Label} ({preset.Code}) [not cached]";
+                    if (GUILayout.Button(itemText, rowStyle, GUILayout.Height(22)))
+                    {
+                        if (matched != null)
+                        {
+                            _quickSceneDropdownOpen = false;
+                            LoadQuickStageByCode(preset.Label, preset.Code);
+                        }
+                        else if (!dlBusy)
+                        {
+                            StartSingleSceneDownload(preset.Label, preset.Code);
+                        }
+                    }
+
+                    if (matched != null)
+                    {
+                        if (GUILayout.Button("All", _resetBtnStyle, GUILayout.Width(36), GUILayout.Height(22)))
+                        {
+                            _stageFilterMode = 0;
+                            _stageSearch = preset.Code;
+                            _stageListScroll = Vector2.zero;
+                            _stagePopupScroll = Vector2.zero;
+                            _stagesDirty = true;
+                            _quickSceneDropdownOpen = false;
+                        }
+                    }
+                    else
+                    {
+                        GUI.enabled = !dlBusy;
+                        if (GUILayout.Button("DL", _resetBtnActiveStyle, GUILayout.Width(36), GUILayout.Height(22)))
+                            StartSingleSceneDownload(preset.Label, preset.Code);
+                        GUI.enabled = true;
+                    }
+                    GUILayout.EndHorizontal();
+                }
+
+                if (shown == 0)
+                    GUILayout.Label($"No quick scenes matching '{filter}'.", _smallLabelStyle);
+
+                GUILayout.EndScrollView();
+                GUILayout.EndVertical();
+            }
 
             if (_stagesDirty && Event.current.type == EventType.Layout)
                 RebuildFilteredStages();
@@ -3721,6 +4277,19 @@ namespace AgaViewer.Viewer
                 }
             }
             GUILayout.EndHorizontal();
+        }
+
+        private void DrawMouseLookBanner()
+        {
+            string modeLabel = _orbitCam != null && _orbitCam.FreeCamMode
+                ? "Mouse Look ON (Free Cam) — Move mouse to look | WASD: Move | [L] or [Esc] to unlock"
+                : "Mouse Look ON (Orbit) — Move mouse to rotate | R-Hold: Pan | Scroll: Zoom | [L] or [Esc] to unlock";
+            float bw = Mathf.Min(Screen.width - 20f, 590f);
+            float bx = _showUI
+                ? Mathf.Clamp(_drawerRect.xMax + 14f, 10f, Mathf.Max(10f, Screen.width - bw - 10f))
+                : (Screen.width - bw) * 0.5f;
+            Rect bannerRect = new Rect(bx, 10f, bw, 30f);
+            GUI.Box(bannerRect, modeLabel, _panelStyle);
         }
 
         private void DrawActressMoveBar()
@@ -5141,6 +5710,12 @@ namespace AgaViewer.Viewer
                     _stagePickerOpen = !_stagePickerOpen;
                     if (_stagePickerOpen) _bgmPickerOpen = false;
                 }
+                if (hasStage && _stageLoader.HasStageDesks)
+                {
+                    bool deskOn = _stageLoader.ShowStageDesks;
+                    if (GUILayout.Button(deskOn ? "Desk: ON" : "Desk: OFF", deskOn ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(74), GUILayout.Height(22)))
+                        _stageLoader.SetStageDesksVisible(!deskOn);
+                }
                 if (hasStage || hasSky)
                 {
                     if (GUILayout.Button("Clear", _resetBtnStyle, GUILayout.Width(54), GUILayout.Height(22)))
@@ -5159,6 +5734,18 @@ namespace AgaViewer.Viewer
                     GUILayout.Label(_stageLoader.SpawnSpots.Count > 0
                         ? $"Move {slot.ShortLabel} to Spot:"
                         : "Stage Camera:", _smallLabelStyle);
+                    _autoStageSpotPose = GUILayout.Toggle(_autoStageSpotPose, " Auto Pose", GUILayout.Width(82));
+                    if (_stageLoader.CurrentStage != null && _stageLoader.SpawnSpots.Count > 0)
+                    {
+                        int curSpotIdx = Mathf.Clamp(slot.AssignedSpotIndex, 0, _stageLoader.SpawnSpots.Count - 1);
+                        string curSpotName = _stageLoader.SpawnSpots[curSpotIdx].Name;
+                        if (GetSpecialStageSpotStates(_stageLoader.CurrentStage.stageId, curSpotIdx, curSpotName) != null &&
+                            GUILayout.Button("Stage Pose", _resetBtnStyle, GUILayout.Width(76)))
+                        {
+                            _stageSpotPoseCycle++;
+                            StartCoroutine(PlayStageSpotSpecialPoseRoutine(slot, curSpotIdx, curSpotName, _stageSpotPoseCycle, notifyIfMissing: true));
+                        }
+                    }
                     if (GUILayout.Button("In-Game Cam", _resetBtnStyle, GUILayout.Width(86)))
                     {
                         if (_stageLoader.SpawnSpots.Count > 0)
@@ -5642,41 +6229,149 @@ namespace AgaViewer.Viewer
                 ? _customAssetPathInput
                 : (AliceGearLocator.FindAssetPath() ?? AliceGearLocator.GetDefaultAssetPath());
 
+            if (!_dlUiSnapshotReady || Event.current == null || Event.current.type == EventType.Layout)
+            {
+                _dlUiSnapshotReady = true;
+                _dlUiMissingScan = _missingScan;
+                _dlUiMissingScanRunning = _missingScanRunning;
+                _dlUiShowSensitive = _showSensitiveInfo;
+                int snapLocalRev = 0;
+                if (_dlUiMissingScan != null)
+                    int.TryParse(_dlUiMissingScan.Revision, out snapLocalRev);
+                var snapCheckRes = _manifestCheckResult;
+                _dlUiManifestUpdateReady = snapCheckRes != null && snapCheckRes.Ok &&
+                                           snapCheckRes.HasUpdate && snapCheckRes.LatestRevision > snapLocalRev;
+                _dlUiManifestNextRev = _dlUiManifestUpdateReady ? snapCheckRes.LatestRevision : 0;
+                _dlUiManifestStatus = _manifestCheckStatus ?? string.Empty;
+                _dlUiTestResult = _downloaderTestResult ?? string.Empty;
+                _dlUiIsRunning = _assetDownloader.IsRunning;
+                _dlUiStatusMessage = _assetDownloader.StatusMessage ?? string.Empty;
+                _dlUiProgress = _assetDownloader.Progress;
+            }
+
+            var scan = _dlUiMissingScan;
+            bool scanRunning = _dlUiMissingScanRunning;
+            bool showSensitive = _dlUiShowSensitive;
+            bool manifestUpdateReady = _dlUiManifestUpdateReady;
+            int manifestNextRev = _dlUiManifestNextRev;
+            string manifestStatus = _dlUiManifestStatus;
+            string testResult = _dlUiTestResult;
+            bool dlRunning = _dlUiIsRunning;
+            string dlStatusMsg = _dlUiStatusMessage;
+            float dlProgress = _dlUiProgress;
+
             GUILayout.BeginArea(_downloaderRect, _panelStyle);
+            try
+            {
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("DMM AGA Missing Asset Downloader", _headerStyle, GUILayout.ExpandWidth(true));
-            GUI.enabled = !_missingScanRunning;
-            if (GUILayout.Button(_missingScanRunning ? "Scan..." : "Rescan", _resetBtnStyle, GUILayout.Width(60), GUILayout.Height(22)))
+            GUI.enabled = !scanRunning;
+            if (GUILayout.Button(scanRunning ? "Scan..." : "Rescan", _resetBtnStyle, GUILayout.Width(60), GUILayout.Height(22)))
                 RefreshMissingScan();
             GUI.enabled = true;
             if (GUILayout.Button("✕", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(22)))
                 _downloaderOpen = false;
             GUILayout.EndHorizontal();
 
-            string targetDisplay = _showSensitiveInfo ? targetDir : "<DMM AGA Cache (Hidden)>";
-            string manInfo = _missingScan != null && !string.IsNullOrEmpty(_missingScan.CommonManifestName)
-                ? $"Manifest: {_missingScan.CommonManifestName} (rev {_missingScan.Revision}) -> Target: {targetDisplay}"
-                : (_missingScanRunning
+            string targetDisplay = showSensitive ? targetDir : "<DMM AGA Cache (Hidden)>";
+            string manInfo = scan != null && !string.IsNullOrEmpty(scan.CommonManifestName)
+                ? $"Manifest: {scan.CommonManifestName} (rev {scan.Revision}) -> Target: {targetDisplay}"
+                : (scanRunning
                     ? $"Scanning manifest & local cache in background... ({targetDisplay})"
                     : $"No common.<rev> manifest found in {targetDisplay}");
-            GUILayout.Label(manInfo, _smallLabelStyle);
+            GUILayout.Label(manInfo, _smallWrapLabelStyle);
 
-            if (_missingScan != null && _missingScan.FullTotalCount > 0)
+            // Manifest version check & update controls
+            int localManifestRev = 0;
+            if (scan != null)
+                int.TryParse(scan.Revision, out localManifestRev);
+
+            GUILayout.BeginHorizontal();
+            GUI.enabled = !dlRunning && !string.IsNullOrWhiteSpace(_downloaderSourceInput);
+            if (GUILayout.Button("Check Manifest", _resetBtnStyle, GUILayout.Width(108), GUILayout.Height(21)))
             {
-                float fullPct = _missingScan.FullTotalBytes > 0
-                    ? (float)(_missingScan.CachedTotalBytes * 100.0 / _missingScan.FullTotalBytes)
+                AgaAssetDownloader.SaveSourceUrl(_downloaderSourceInput);
+                _manifestCheckStatus = "Checking for latest DMM AGA manifest...";
+                _ = _assetDownloader.CheckLatestManifestAsync(
+                    _downloaderSourceInput,
+                    targetDir,
+                    localManifestRev,
+                    res =>
+                    {
+                        _manifestCheckResult = res;
+                        _manifestCheckStatus = res != null ? res.Message : string.Empty;
+                        _downloaderFinishedMsg = _manifestCheckStatus;
+                        _downloaderPendingStatus = true;
+                    });
+            }
+            if (manifestUpdateReady)
+            {
+                int nextRev = manifestNextRev;
+                if (GUILayout.Button($"Update to rev {nextRev}", _btnActiveStyle, GUILayout.Width(134), GUILayout.Height(21)))
+                {
+                    AgaAssetDownloader.SaveSourceUrl(_downloaderSourceInput);
+                    _manifestCheckStatus = $"Updating manifest to rev {nextRev}...";
+                    _ = _assetDownloader.StartManifestUpdateAsync(
+                        _downloaderSourceInput,
+                        targetDir,
+                        nextRev,
+                        (ok, msg) =>
+                        {
+                            _manifestCheckStatus = msg;
+                            if (ok && _manifestCheckResult != null)
+                            {
+                                _manifestCheckResult.LocalRevision = nextRev;
+                                _manifestCheckResult.HasUpdate = false;
+                                _manifestCheckResult.Message = msg;
+                            }
+                            _downloaderFinishedMsg = msg;
+                            if (ok) _downloaderPendingRefresh = true;
+                            else _downloaderPendingStatus = true;
+                        });
+                }
+            }
+            else
+            {
+                if (GUILayout.Button("Check & Update", _resetBtnActiveStyle, GUILayout.Width(112), GUILayout.Height(21)))
+                {
+                    AgaAssetDownloader.SaveSourceUrl(_downloaderSourceInput);
+                    _manifestCheckStatus = "Checking for latest DMM AGA manifest...";
+                    _ = _assetDownloader.StartCheckAndUpdateManifestAsync(
+                        _downloaderSourceInput,
+                        targetDir,
+                        localManifestRev,
+                        (res, updated, msg) =>
+                        {
+                            _manifestCheckResult = res;
+                            _manifestCheckStatus = msg;
+                            _downloaderFinishedMsg = msg;
+                            if (updated) _downloaderPendingRefresh = true;
+                            else _downloaderPendingStatus = true;
+                        });
+                }
+            }
+            GUI.enabled = true;
+            GUILayout.EndHorizontal();
+
+            if (!string.IsNullOrEmpty(manifestStatus))
+                GUILayout.Label(SanitizeSensitiveText(manifestStatus), _smallWrapLabelStyle);
+
+            if (scan != null && scan.FullTotalCount > 0)
+            {
+                float fullPct = scan.FullTotalBytes > 0
+                    ? (float)(scan.CachedTotalBytes * 100.0 / scan.FullTotalBytes)
                     : 0f;
-                float viewerPct = _missingScan.FullViewerBytes > 0
-                    ? (float)(_missingScan.CachedViewerBytes * 100.0 / _missingScan.FullViewerBytes)
+                float viewerPct = scan.FullViewerBytes > 0
+                    ? (float)(scan.CachedViewerBytes * 100.0 / scan.FullViewerBytes)
                     : 0f;
                 GUILayout.Label(
-                    $"Current Cache: {AgaAssetDownloader.FormatSize(_missingScan.CachedTotalBytes)} ({_missingScan.CachedTotalCount} files)  /  " +
-                    $"Full Game: {AgaAssetDownloader.FormatSize(_missingScan.FullTotalBytes)} ({_missingScan.FullTotalCount} files)  [{fullPct:F1}%]",
+                    $"Current Cache: {AgaAssetDownloader.FormatSize(scan.CachedTotalBytes)} ({scan.CachedTotalCount} files)  /  " +
+                    $"Full Game: {AgaAssetDownloader.FormatSize(scan.FullTotalBytes)} ({scan.FullTotalCount} files)  [{fullPct:F1}%]",
                     _smallLabelStyle);
                 GUILayout.Label(
-                    $"Viewer Assets: {AgaAssetDownloader.FormatSize(_missingScan.CachedViewerBytes)} / {AgaAssetDownloader.FormatSize(_missingScan.FullViewerBytes)}  " +
-                    $"[{viewerPct:F1}% · Missing {AgaAssetDownloader.FormatSize(_missingScan.BytesByCategory[MissingAssetCategory.ViewerAll])}]",
+                    $"Viewer Assets: {AgaAssetDownloader.FormatSize(scan.CachedViewerBytes)} / {AgaAssetDownloader.FormatSize(scan.FullViewerBytes)}  " +
+                    $"[{viewerPct:F1}% · Missing {AgaAssetDownloader.FormatSize(scan.BytesByCategory[MissingAssetCategory.ViewerAll])}]",
                     _smallLabelStyle);
             }
 
@@ -5684,11 +6379,11 @@ namespace AgaViewer.Viewer
             GUILayout.Space(4);
             GUILayout.BeginHorizontal();
             GUILayout.Label("Source (DMM PC CDN pre-filled, or Local Mirror Folder)", _smallLabelStyle, GUILayout.ExpandWidth(true));
-            if (GUILayout.Button(_showSensitiveInfo ? "Hide URL/Paths" : "Show URL/Paths", _showSensitiveInfo ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(104), GUILayout.Height(19)))
+            if (GUILayout.Button(showSensitive ? "Hide URL/Paths" : "Show URL/Paths", showSensitive ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(104), GUILayout.Height(19)))
                 _showSensitiveInfo = !_showSensitiveInfo;
             GUILayout.EndHorizontal();
             GUILayout.BeginHorizontal();
-            if (_showSensitiveInfo)
+            if (showSensitive)
             {
                 _downloaderSourceInput = GUILayout.TextField(_downloaderSourceInput ?? string.Empty, _textFieldStyle, GUILayout.Height(22));
             }
@@ -5718,36 +6413,38 @@ namespace AgaViewer.Viewer
             {
                 AgaAssetDownloader.SaveSourceUrl(_downloaderSourceInput);
                 _downloaderTestResult = "Testing source...";
-                _ = _assetDownloader.TestSourceAsync(_downloaderSourceInput, _missingScan).ContinueWith(t =>
+                _ = _assetDownloader.TestSourceAsync(_downloaderSourceInput, scan).ContinueWith(t =>
                 {
                     _downloaderTestResult = t.IsFaulted ? $"Test error: {t.Exception?.GetBaseException().Message}" : t.Result.message;
                 });
             }
             GUILayout.EndHorizontal();
 
-            if (!string.IsNullOrEmpty(_downloaderTestResult))
-                GUILayout.Label(SanitizeSensitiveText(_downloaderTestResult), _smallLabelStyle);
+            if (!string.IsNullOrEmpty(testResult))
+                GUILayout.Label(SanitizeSensitiveText(testResult), _smallWrapLabelStyle);
 
             // 2. Active Progress Bar & Cancel
-            if (_assetDownloader.IsRunning)
+            if (dlRunning)
             {
                 GUILayout.Space(4);
                 Rect pb = GUILayoutUtility.GetRect(100, 18);
                 GUI.Box(pb, string.Empty);
-                GUI.Box(new Rect(pb.x, pb.y, pb.width * _assetDownloader.Progress, pb.height), string.Empty, _btnActiveStyle);
+                GUI.Box(new Rect(pb.x, pb.y, pb.width * dlProgress, pb.height), string.Empty, _btnActiveStyle);
                 GUILayout.BeginHorizontal();
-                GUILayout.Label(_assetDownloader.StatusMessage, _smallLabelStyle, GUILayout.ExpandWidth(true));
+                GUILayout.Label(dlStatusMsg, _smallWrapLabelStyle, GUILayout.ExpandWidth(true));
                 if (GUILayout.Button("Cancel", _resetBtnStyle, GUILayout.Width(64), GUILayout.Height(21)))
                     _assetDownloader.Cancel();
                 GUILayout.EndHorizontal();
             }
-            else if (!string.IsNullOrEmpty(_assetDownloader.StatusMessage) && _assetDownloader.StatusMessage != "Idle")
+            else if (!string.IsNullOrEmpty(dlStatusMsg) &&
+                     dlStatusMsg != "Idle" &&
+                     !string.Equals(dlStatusMsg, manifestStatus, StringComparison.Ordinal))
             {
-                GUILayout.Label(_assetDownloader.StatusMessage, _smallLabelStyle);
+                GUILayout.Label(dlStatusMsg, _smallWrapLabelStyle);
             }
 
             // 3. Batch Missing Assets Download (covers what in-game Full Download skipped)
-            if (_missingScan != null)
+            if (scan != null)
             {
                 GUILayout.Space(6);
                 GUILayout.Label("Download Missing Assets to DMM Cache", _headerStyle);
@@ -5773,14 +6470,14 @@ namespace AgaViewer.Viewer
                     "Full Missing Game Cache (common + common-ext)"
                 };
 
-                bool canStart = !_assetDownloader.IsRunning && !string.IsNullOrWhiteSpace(_downloaderSourceInput);
+                bool canStart = !dlRunning && !string.IsNullOrWhiteSpace(_downloaderSourceInput);
                 GUI.enabled = canStart;
                 for (int i = 0; i < cats.Length; i++)
                 {
-                    var list = _missingScan.ByCategory[cats[i]];
-                    string cachedStr = AgaAssetDownloader.FormatSize(_missingScan.CachedBytesByCategory[cats[i]]);
-                    string fullStr = AgaAssetDownloader.FormatSize(_missingScan.FullBytesByCategory[cats[i]]);
-                    string missStr = AgaAssetDownloader.FormatSize(_missingScan.BytesByCategory[cats[i]]);
+                    var list = scan.ByCategory[cats[i]];
+                    string cachedStr = AgaAssetDownloader.FormatSize(scan.CachedBytesByCategory[cats[i]]);
+                    string fullStr = AgaAssetDownloader.FormatSize(scan.FullBytesByCategory[cats[i]]);
+                    string missStr = AgaAssetDownloader.FormatSize(scan.BytesByCategory[cats[i]]);
                     GUILayout.BeginHorizontal();
                     GUILayout.Label($"{catNames[i]}  —  {cachedStr} / {fullStr}  (+{list.Count} · {missStr})", _smallLabelStyle, GUILayout.ExpandWidth(true));
                     if (list.Count > 0 && GUILayout.Button("Download", i == 0 ? _btnActiveStyle : _btnStyle, GUILayout.Width(76), GUILayout.Height(20)))
@@ -5789,7 +6486,7 @@ namespace AgaViewer.Viewer
                         _assetDownloader.StartBatchDownloadAsync(
                             _downloaderSourceInput,
                             targetDir,
-                            _missingScan.Revision,
+                            scan.Revision,
                             list,
                             (ok, msg) =>
                             {
@@ -5808,7 +6505,7 @@ namespace AgaViewer.Viewer
                 _downloaderActressSearch = GUILayout.TextField(_downloaderActressSearch ?? string.Empty, _textFieldStyle, GUILayout.Width(160), GUILayout.Height(20));
                 GUILayout.EndHorizontal();
 
-                var missingParts = _missingScan.ByCategory[MissingAssetCategory.Parts];
+                var missingParts = scan.ByCategory[MissingAssetCategory.Parts];
                 _downloaderActressScroll = GUILayout.BeginScrollView(_downloaderActressScroll, GUILayout.ExpandHeight(true));
                 if (_catalog != null && _catalog.ActressColors != null && _catalog.ActressColors.Count > 0)
                 {
@@ -5872,7 +6569,7 @@ namespace AgaViewer.Viewer
                                 _assetDownloader.StartSingleActressDownloadAsync(
                                     _downloaderSourceInput,
                                     targetDir,
-                                    _missingScan.Revision,
+                                    scan.Revision,
                                     ac.actressId,
                                     ac.actressName,
                                     owned,
@@ -5895,7 +6592,12 @@ namespace AgaViewer.Viewer
                 GUILayout.EndScrollView();
             }
 
-            GUILayout.EndArea();
+            }
+            finally
+            {
+                GUI.enabled = true;
+                GUILayout.EndArea();
+            }
         }
 
         private void CycleActiveVernier()
@@ -6198,7 +6900,9 @@ namespace AgaViewer.Viewer
                 GUILayout.Label("Camera Mode (Orbit / Free Cam)", _headerStyle);
                 if (GUILayout.Button("Reset Cam", _resetBtnStyle, GUILayout.Width(72)))
                 {
+                    _orbitCam.SetMouseLookMode(false);
                     _orbitCam.SetFreeCamMode(false);
+                    _orbitCam.MouseLookSensitivity = 3.5f;
                     _cameraFov = 35f;
                     _mainCamera.fieldOfView = _cameraFov;
                     _orbitCam.Roll = 0f;
@@ -6214,6 +6918,12 @@ namespace AgaViewer.Viewer
                 if (GUILayout.Button("Free Cam (WASD)", _orbitCam.FreeCamMode ? _btnActiveStyle : _btnStyle, GUILayout.Height(24)))
                     _orbitCam.SetFreeCamMode(true);
                 GUILayout.EndHorizontal();
+
+                bool mouseLookOn = _orbitCam.MouseLookMode;
+                if (GUILayout.Button(mouseLookOn ? "Mouse Look (No-Click) [L]: ON" : "Mouse Look (No-Click) [L]: OFF", mouseLookOn ? _btnActiveStyle : _btnStyle, GUILayout.Height(24)))
+                    ToggleMouseLookMode();
+                if (mouseLookOn)
+                    DrawSliderWithReset("Look Sens", ref _orbitCam.MouseLookSensitivity, 0.5f, 10f, 3.5f);
 
                 if (_orbitCam.FreeCamMode)
                 {
@@ -6244,6 +6954,50 @@ namespace AgaViewer.Viewer
                 DrawSliderWithReset("Hand Shake", ref _orbitCam.ShakeStrength, 0f, 1.0f, 0f);
                 if (_orbitCam.ShakeStrength > 0.001f)
                     DrawSliderWithReset("Shake Freq", ref _orbitCam.ShakeFrequency, 0.2f, 6.0f, 1.4f);
+
+                // Native VR (OpenXR)
+                if (_vrController != null)
+                {
+                    GUILayout.Space(8);
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("Native VR (OpenXR)", _headerStyle);
+                    if (_vrController.IsVrActive && GUILayout.Button("Recenter", _resetBtnStyle, GUILayout.Width(68), GUILayout.Height(19)))
+                        _vrController.RecenterToCharacter();
+                    GUILayout.EndHorizontal();
+
+                    bool vrOn = _vrController.IsVrActive;
+                    string vrBtnText = _vrController.IsInitializing
+                        ? "Starting OpenXR VR..."
+                        : (vrOn ? $"Exit VR [F9] ({_vrController.ActiveHmdName})" : "Enter Native VR [F9]");
+                    if (GUILayout.Button(vrBtnText, vrOn ? _btnActiveStyle : _btnStyle, GUILayout.Height(26)))
+                        _vrController.ToggleVr();
+
+                    if (vrOn)
+                    {
+                        GUILayout.Label("L-Stick: Move | R-Stick: Turn/Height | A/X: Recenter | L-Trig: Fast | R-Grip: Slow", _smallWrapLabelStyle);
+                        float vrScale = _vrController.VrRenderScale;
+                        if (DrawSliderWithReset("VR Res Scale", ref vrScale, 0.6f, 2.0f, 1.0f))
+                            _vrController.SetVrRenderScale(vrScale);
+                        DrawSliderWithReset("World Scale", ref _vrController.WorldScale, 0.25f, 2.5f, 1.0f);
+                        GUILayout.BeginHorizontal();
+                        GUILayout.Label("Scale:", _smallLabelStyle, GUILayout.Width(42));
+                        if (GUILayout.Button("0.5x Fig", _resetBtnStyle, GUILayout.Height(19))) _vrController.WorldScale = 0.5f;
+                        if (GUILayout.Button("1.0x Life", _resetBtnStyle, GUILayout.Height(19))) _vrController.WorldScale = 1.0f;
+                        if (GUILayout.Button("1.5x", _resetBtnStyle, GUILayout.Height(19))) _vrController.WorldScale = 1.5f;
+                        if (GUILayout.Button("2.0x", _resetBtnStyle, GUILayout.Height(19))) _vrController.WorldScale = 2.0f;
+                        GUILayout.EndHorizontal();
+                        DrawSliderWithReset("Height Offset", ref _vrController.HeightOffset, -1.0f, 1.5f, 0.0f);
+                        DrawSliderWithReset("VR Move Spd", ref _vrController.MoveSpeed, 0.4f, 5.0f, 1.8f);
+                        GUILayout.BeginHorizontal();
+                        _vrController.SnapTurn = GUILayout.Toggle(_vrController.SnapTurn, " Snap Turn (30°)");
+                        _vrController.ShowControllers = GUILayout.Toggle(_vrController.ShowControllers, " Show Hands");
+                        GUILayout.EndHorizontal();
+                    }
+                    else
+                    {
+                        GUILayout.Label("Supports SteamVR, Quest Link / Air Link, Virtual Desktop (VDXR) & WMR via OpenXR.", _smallWrapLabelStyle);
+                    }
+                }
 
                 // Camera Paths ("Dolly Cam")
                 if (_cameraPath != null)
@@ -6454,9 +7208,10 @@ namespace AgaViewer.Viewer
                 if (GUILayout.Button("Reset", _resetBtnStyle, GUILayout.Width(52)))
                 {
                     _supersampler.SetRenderScale(1.0f);
-                    _supersampler.SetMsaaLevel(4);
+                    _supersampler.SetMsaaLevel(0);
                     _supersampler.DlaaEnabled = false;
                     _supersampler.DlaaSharpness = 0.35f;
+                    _supersampler.SetDlssPreset(DlssRenderPreset.PresetK);
                     PlanarMirrorRenderer.GlobalMirrorScale = 1.0f;
                     PlanarMirrorRenderer.GlobalMirrorGlassSheen = true;
                     _shadowResolution = _shadingStyleMode == 1 ? 2048 : 0;
@@ -6524,7 +7279,51 @@ namespace AgaViewer.Viewer
 
                 if (curDlaa == DlaaMode.NvidiaNative)
                 {
-                    GUILayout.Label($"  NGX Status: {_supersampler.NvidiaDlaaStatus}", _smallLabelStyle);
+                    DlssRenderPreset curPreset = _supersampler.CurrentDlssPreset;
+
+                    // Row 1: Primary DLSS 4 / 4.5 Transformer presets + Default / Latest
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("Preset:", _smallLabelStyle, GUILayout.Width(48));
+                    DlssRenderPreset[] primaryPresets =
+                    {
+                        DlssRenderPreset.Default,
+                        DlssRenderPreset.Latest,
+                        DlssRenderPreset.PresetJ,
+                        DlssRenderPreset.PresetK,
+                        DlssRenderPreset.PresetL,
+                        DlssRenderPreset.PresetM
+                    };
+                    for (int i = 0; i < primaryPresets.Length; i++)
+                    {
+                        DlssRenderPreset p = primaryPresets[i];
+                        bool active = curPreset == p;
+                        if (GUILayout.Button(DlssRenderPresetInfo.GetShortLabel(p), active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
+                            _supersampler.SetDlssPreset(p);
+                    }
+                    GUILayout.EndHorizontal();
+
+                    // Row 2: Legacy CNN (E, F) & SDK Reserved/Experimental (N, O) presets
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Space(52);
+                    DlssRenderPreset[] extraPresets =
+                    {
+                        DlssRenderPreset.PresetE,
+                        DlssRenderPreset.PresetF,
+                        DlssRenderPreset.PresetN,
+                        DlssRenderPreset.PresetO
+                    };
+                    string[] extraLabels = { "E (CNN)", "F (CNN)", "N", "O" };
+                    for (int i = 0; i < extraPresets.Length; i++)
+                    {
+                        DlssRenderPreset p = extraPresets[i];
+                        bool active = curPreset == p;
+                        if (GUILayout.Button(extraLabels[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                            _supersampler.SetDlssPreset(p);
+                    }
+                    GUILayout.EndHorizontal();
+
+                    GUILayout.Label($"  NGX: {_supersampler.NvidiaDlaaStatus}", _smallLabelStyle);
+                    GUILayout.Label($"  Model: {DlssRenderPresetInfo.GetDescription(curPreset)} ({_supersampler.DlssPresetStatus})", _smallLabelStyle);
                 }
 
                 if (_supersampler.DlaaEnabled)
@@ -6534,19 +7333,22 @@ namespace AgaViewer.Viewer
                         _supersampler.DlaaSharpness = sharp;
                 }
 
-                // Planar Mirror Resolution & Glass Sheen
-                GUILayout.BeginHorizontal();
-                GUILayout.Label("Mirror:", _smallLabelStyle, GUILayout.Width(48));
-                float[] mScales = { 1.0f, 1.5f, 2.0f };
-                string[] mLabels = { "1x Native", "1.5x", "2x Ultra" };
-                for (int i = 0; i < mScales.Length; i++)
+                // Planar Mirror Resolution & Glass Sheen (shown only when the current scene has an active mirror)
+                if (PlanarMirrorRenderer.HasActiveMirror)
                 {
-                    bool active = Mathf.Abs(PlanarMirrorRenderer.GlobalMirrorScale - mScales[i]) < 0.08f;
-                    if (GUILayout.Button(mLabels[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
-                        PlanarMirrorRenderer.GlobalMirrorScale = mScales[i];
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("Mirror:", _smallLabelStyle, GUILayout.Width(48));
+                    float[] mScales = { 1.0f, 1.5f, 2.0f };
+                    string[] mLabels = { "1x Native", "1.5x", "2x Ultra" };
+                    for (int i = 0; i < mScales.Length; i++)
+                    {
+                        bool active = Mathf.Abs(PlanarMirrorRenderer.GlobalMirrorScale - mScales[i]) < 0.08f;
+                        if (GUILayout.Button(mLabels[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                            PlanarMirrorRenderer.GlobalMirrorScale = mScales[i];
+                    }
+                    PlanarMirrorRenderer.GlobalMirrorGlassSheen = GUILayout.Toggle(PlanarMirrorRenderer.GlobalMirrorGlassSheen, " Sheen", GUILayout.Width(64));
+                    GUILayout.EndHorizontal();
                 }
-                PlanarMirrorRenderer.GlobalMirrorGlassSheen = GUILayout.Toggle(PlanarMirrorRenderer.GlobalMirrorGlassSheen, " Sheen", GUILayout.Width(64));
-                GUILayout.EndHorizontal();
 
                 // Real-Time Shadow Map Resolution & Smoothness Quick Controls
                 bool photoShadowChg = false;
@@ -6613,15 +7415,40 @@ namespace AgaViewer.Viewer
                     SwitchGraphicsApiAndRelaunch("-force-d3d11", "Direct3D 11");
                 GUILayout.EndHorizontal();
 
-#if !UNITY_EDITOR
+                if (string.IsNullOrEmpty(_customResWText)) _customResWText = Screen.width.ToString();
+                if (string.IsNullOrEmpty(_customResHText)) _customResHText = Screen.height.ToString();
+
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Size:", _smallLabelStyle, GUILayout.Width(54));
-                if (GUILayout.Button("720p", _resetBtnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 1280; _lastWindowedHeight = 720; Screen.SetResolution(1280, 720, Screen.fullScreenMode); }
-                if (GUILayout.Button("1080p", _resetBtnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 1920; _lastWindowedHeight = 1080; Screen.SetResolution(1920, 1080, Screen.fullScreenMode); }
-                if (GUILayout.Button("1440p", _resetBtnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 2560; _lastWindowedHeight = 1440; Screen.SetResolution(2560, 1440, Screen.fullScreenMode); }
-                if (GUILayout.Button("4K", _resetBtnStyle, GUILayout.Height(20))) { _lastWindowedWidth = 3840; _lastWindowedHeight = 2160; Screen.SetResolution(3840, 2160, Screen.fullScreenMode); }
+                if (GUILayout.Button("720p", (Screen.width == 1280 && Screen.height == 720) ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                    ApplyDisplayResolution(1280, 720);
+                if (GUILayout.Button("1080p", (Screen.width == 1920 && Screen.height == 1080) ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                    ApplyDisplayResolution(1920, 1080);
+                if (GUILayout.Button("1440p", (Screen.width == 2560 && Screen.height == 1440) ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                    ApplyDisplayResolution(2560, 1440);
+                if (GUILayout.Button("4K", (Screen.width == 3840 && Screen.height == 2160) ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                    ApplyDisplayResolution(3840, 2160);
                 GUILayout.EndHorizontal();
-#endif
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Custom:", _smallLabelStyle, GUILayout.Width(54));
+                _customResWText = GUILayout.TextField(_customResWText, GUILayout.Width(58));
+                GUILayout.Label("×", _smallLabelStyle, GUILayout.Width(12));
+                _customResHText = GUILayout.TextField(_customResHText, GUILayout.Width(58));
+                if (GUILayout.Button("Swap", _resetBtnStyle, GUILayout.Width(44), GUILayout.Height(20)))
+                {
+                    string tmp = _customResWText;
+                    _customResWText = _customResHText;
+                    _customResHText = tmp;
+                }
+                if (GUILayout.Button("Apply", _resetBtnActiveStyle, GUILayout.Height(20)))
+                {
+                    if (int.TryParse(_customResWText.Trim(), out int cw) && int.TryParse(_customResHText.Trim(), out int ch))
+                        ApplyDisplayResolution(cw, ch);
+                    else
+                        _statusText = "Invalid custom resolution. Enter numeric width and height (e.g. 1920 x 1080).";
+                }
+                GUILayout.EndHorizontal();
             }
 
 

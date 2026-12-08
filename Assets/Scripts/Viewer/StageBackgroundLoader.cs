@@ -40,6 +40,9 @@ namespace AgaViewer.Viewer
         public bool HasSkyBg => _skyBgRoot != null;
 
         public List<StageSpawnSpot> SpawnSpots { get; } = new List<StageSpawnSpot>();
+        private readonly List<GameObject> _stageDesks = new List<GameObject>();
+        public bool HasStageDesks => _stageDesks.Count > 0;
+        public bool ShowStageDesks { get; private set; } = true;
         public int ActiveSpotIndex { get; private set; } = -1;
         public Transform DefaultStageCamera { get; private set; }
         public Transform DefaultStageLookAt { get; private set; }
@@ -108,6 +111,7 @@ namespace AgaViewer.Viewer
 
             ResetStageTransform();
             ApplyStageShaders(_stageRoot);
+            ActivateStageFxAndAnimations(_stageRoot);
             DiscoverAndApplyStageSkybox(bundle, _stageRoot);
             SetupPlanarMirrors(_stageRoot);
             DiscoverSpawnSpots();
@@ -475,6 +479,7 @@ namespace AgaViewer.Viewer
         public void UnloadStage()
         {
             SpawnSpots.Clear();
+            _stageDesks.Clear();
             ActiveSpotIndex = -1;
 
             if (_stageRoot != null)
@@ -564,17 +569,70 @@ namespace AgaViewer.Viewer
             if (mirrorOverlay != null)
                 mirrorOverlay.gameObject.layer = PlanarMirrorRenderer.MirrorLayer;
 
-            // Hide the accessory display pedestal (homeBg_dresserRoom_desk / desk0_main) in dressing rooms
-            // so the full actress stands cleanly on the floor in front of the mirror instead of clipping into the box.
+            // Collect toggleable desk / dressing-room pedestal / floating collab drone stand objects
+            // (homeBg_dresserRoom_desk, desk0_main..deskN_main, drone_scaffold*).
+            // Default to hidden in dressing rooms (dstg*) and on stages whose desk stands are floating
+            // collab drone scaffolds (e.g. Outdoor Valentine hstg1_3103_03), and visible in normal indoor
+            // rooms (e.g. Office hstg1_001_01), while letting the user toggle anytime via Desk: ON/OFF.
+            _stageDesks.Clear();
+            var deskSet = new HashSet<GameObject>();
+            bool hasDroneScaffold = false;
             foreach (var tr in root.GetComponentsInChildren<Transform>(true))
             {
                 if (tr == null) continue;
                 string nm = tr.name;
-                if (nm.Equals("homeBg_dresserRoom_desk", StringComparison.OrdinalIgnoreCase) ||
-                    nm.Equals("desk0_main", StringComparison.OrdinalIgnoreCase))
+                bool isDeskRoot = nm.Equals("homeBg_dresserRoom_desk", StringComparison.OrdinalIgnoreCase) ||
+                                  (nm.StartsWith("desk", StringComparison.OrdinalIgnoreCase) &&
+                                   nm.EndsWith("_main", StringComparison.OrdinalIgnoreCase));
+                bool isDroneScaffold = nm.IndexOf("drone_scaffold", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (isDroneScaffold)
+                    hasDroneScaffold = true;
+
+                if (isDeskRoot)
                 {
-                    tr.gameObject.SetActive(false);
+                    if (deskSet.Add(tr.gameObject))
+                        _stageDesks.Add(tr.gameObject);
                 }
+            }
+
+            // If any drone_scaffold exists outside a desk*_main parent, include it directly too
+            if (hasDroneScaffold)
+            {
+                foreach (var tr in root.GetComponentsInChildren<Transform>(true))
+                {
+                    if (tr == null) continue;
+                    if (tr.name.IndexOf("drone_scaffold", StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+
+                    bool coveredByParent = false;
+                    for (Transform p = tr.parent; p != null; p = p.parent)
+                    {
+                        if (deskSet.Contains(p.gameObject))
+                        {
+                            coveredByParent = true;
+                            break;
+                        }
+                    }
+
+                    if (!coveredByParent && deskSet.Add(tr.gameObject))
+                        _stageDesks.Add(tr.gameObject);
+                }
+            }
+
+            bool isDressingRoom = CurrentStage != null &&
+                                  !string.IsNullOrEmpty(CurrentStage.stageId) &&
+                                  CurrentStage.stageId.StartsWith("dstg", StringComparison.OrdinalIgnoreCase);
+            SetStageDesksVisible(!isDressingRoom && !hasDroneScaffold);
+        }
+
+        public void SetStageDesksVisible(bool visible)
+        {
+            ShowStageDesks = visible;
+            for (int i = 0; i < _stageDesks.Count; i++)
+            {
+                if (_stageDesks[i] != null)
+                    _stageDesks[i].SetActive(visible);
             }
         }
 
@@ -647,6 +705,45 @@ namespace AgaViewer.Viewer
             }
         }
 
+        /// <summary>
+        /// Ensures embedded stage VFX (ParticleSystems, TrailRenderers) and animated stage props
+        /// (Animators like floating chocolates, monitors, banners, treadmills, and legacy Animations)
+        /// actually play in the viewer without relying on stripped game-only controller scripts.
+        /// </summary>
+        private static void ActivateStageFxAndAnimations(GameObject root)
+        {
+            if (root == null) return;
+
+            foreach (var ps in root.GetComponentsInChildren<ParticleSystem>(true))
+            {
+                if (ps == null) continue;
+                if (ps.gameObject.activeInHierarchy)
+                {
+                    if (!ps.isPlaying)
+                        ps.Play(true);
+                }
+            }
+
+            foreach (var anim in root.GetComponentsInChildren<Animator>(true))
+            {
+                if (anim == null || !anim.gameObject.activeInHierarchy) continue;
+                if (anim.runtimeAnimatorController != null)
+                {
+                    anim.enabled = true;
+                    anim.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+                }
+            }
+
+            foreach (var legacyAnim in root.GetComponentsInChildren<Animation>(true))
+            {
+                if (legacyAnim == null || !legacyAnim.gameObject.activeInHierarchy) continue;
+                legacyAnim.enabled = true;
+                legacyAnim.cullingType = AnimationCullingType.AlwaysAnimate;
+                if (!legacyAnim.isPlaying && legacyAnim.clip != null)
+                    legacyAnim.Play();
+            }
+        }
+
         private void ApplyStageShaders(GameObject root)
         {
             bool isOpenGLCore = SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.OpenGLCore;
@@ -657,8 +754,10 @@ namespace AgaViewer.Viewer
                 // Stage interiors already have baked lighting; disable shadow casting so ceilings/walls
                 // never block the directional light on actresses, while keeping shadow receiving ON!
                 rend.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-                rend.receiveShadows = true;
+                bool isFxRenderer = rend is ParticleSystemRenderer || rend is TrailRenderer || rend is LineRenderer;
+                rend.receiveShadows = !isFxRenderer;
                 var mats = rend.sharedMaterials;
+                bool anyFxMat = isFxRenderer;
                 for (int i = 0; i < mats.Length; i++)
                 {
                     Material mat = mats[i];
@@ -668,11 +767,26 @@ namespace AgaViewer.Viewer
                     string currLower = currName.ToLowerInvariant();
                     string matLower = mat.name.ToLowerInvariant();
 
-                    // Properly preserve & repair native AGA VFX / Particles / Distortion shaders on 3D stages!
-                    if (currLower.Contains("fx_standard") || currLower.Contains("eff_") ||
-                        currLower.Contains("distortionplane") || currLower.Contains("particles/") ||
-                        rend is ParticleSystemRenderer || rend is TrailRenderer || rend is LineRenderer)
+                    // Properly preserve & repair native AGA VFX / Particles / Additive Planes / Holograms / Distortion on 3D stages!
+                    bool isStageFxShader = isFxRenderer ||
+                        currLower.Contains("fx_standard") ||
+                        currLower.Contains("eff_") ||
+                        currLower.Contains("distortionplane") ||
+                        currLower.Contains("particles/") ||
+                        currLower.Contains("plane_add") ||
+                        currLower.Contains("alpha_holo") ||
+                        currLower.Contains("sfholo") ||
+                        currLower.Contains("gpup/dance_gradation") ||
+                        currLower.Contains("gpup/debris") ||
+                        currLower.Contains("scenario/emotion") ||
+                        ((string.IsNullOrEmpty(currName) || currName == "Hidden/InternalErrorShader") &&
+                         (matLower.Contains("_fxs") || matLower.Contains("eff_") || matLower.Contains("_add") ||
+                          matLower.Contains("holo") || matLower.Contains("beam") || matLower.Contains("flare") ||
+                          matLower.Contains("glow")));
+
+                    if (isStageFxShader)
                     {
+                        anyFxMat = true;
                         AnimationEffectPlayer.FixFxMaterial(mat, _bundles, rend);
                         if (rend is ParticleSystemRenderer psr && psr.trailMaterial != null)
                         {
@@ -722,6 +836,8 @@ namespace AgaViewer.Viewer
                             mat.shader = sh;
                     }
                 }
+                if (anyFxMat)
+                    rend.receiveShadows = false;
             }
         }
     }

@@ -21,6 +21,18 @@ namespace AgaViewer.Viewer
         /// <summary>Toggle the subtle frosted glass overlay (mirrorOver) on top of the mirror.</summary>
         public static bool GlobalMirrorGlassSheen = true;
 
+        private static int _activeMirrorCount;
+
+        /// <summary>True while at least one enabled PlanarMirrorRenderer exists in the active scene.</summary>
+        public static bool HasActiveMirror => _activeMirrorCount > 0;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticState()
+        {
+            _activeMirrorCount = 0;
+            _insideRendering = false;
+        }
+
         private static bool _insideRendering;
 
         private Renderer _renderer;
@@ -44,6 +56,16 @@ namespace AgaViewer.Viewer
             gameObject.layer = MirrorLayer;
             ComputeLocalPlaneNormal();
             SetupMirrorMaterial();
+        }
+
+        private void OnEnable()
+        {
+            _activeMirrorCount++;
+        }
+
+        private void OnDisable()
+        {
+            _activeMirrorCount = Mathf.Max(0, _activeMirrorCount - 1);
         }
 
         private void ComputeLocalPlaneNormal()

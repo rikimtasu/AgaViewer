@@ -8,4 +8,6 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/Scenes/MainViewer.unity
     guid: 6dcd9d85da097dc44b46da496c0c5785
-  m_configObjects: {}
+  m_configObjects:
+    com.unity.xr.management.loader_settings: {fileID: 11400000, guid: c129043cd9fbffe4c8b5d9edf27a5ea1, type: 2}
+    com.unity.xr.openxr.settings4: {fileID: 11400000, guid: b1bc52fe5799a4349a52097154f37a16, type: 2}

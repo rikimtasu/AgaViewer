@@ -21,8 +21,10 @@ namespace AgaViewer.Viewer
         public float PanSensitivity = 0.0022f;
         public float ZoomSensitivity = 1.6f;
 
-        // Free-Roam Camera, Smooth Damping & Hand-Held Shake
+        // Free-Roam Camera, Mouse Look (no-click rotate), Smooth Damping & Hand-Held Shake
         public bool FreeCamMode;
+        public bool MouseLookMode { get; private set; }
+        public float MouseLookSensitivity = 3.5f;
         public float FreeCamSpeed = 2.4f;
         public float CameraDamping = 0.0f;      // 0 = instant, up to 0.92 = cinematic smooth
         public float ShakeStrength = 0.0f;      // 0..1 handheld sway
@@ -51,6 +53,18 @@ namespace AgaViewer.Viewer
         public bool ExternalControl;
 
         /// <summary>
+        /// Set while native VR (OpenXR) is active so the XR Rig and HMD own the camera transform.
+        /// </summary>
+        public bool VrActive;
+
+        /// <summary>
+        /// Invoked whenever a framing helper (AlignToInGameCamera, FocusFullBody, FocusBust, FocusFace, FocusGroup)
+        /// moves the camera to a new viewpoint, passing (cameraWorldPos, lookAtWorldPos).
+        /// Used by NativeVrController to reposition the XR Rig on stage/spot switches.
+        /// </summary>
+        public System.Action<Vector3, Vector3> OnCameraReframed;
+
+        /// <summary>
         /// Set while the user is in Move Actress mode (or holding Shift to reposition) so mouse input moves the actress instead of the camera.
         /// </summary>
         public bool InputSuppressed;
@@ -63,9 +77,26 @@ namespace AgaViewer.Viewer
         private bool _draggingOrbit;
         private bool _draggingPan;
         private Vector3 _lastMousePos;
+        private bool _skipNextMouseLookFrame;
 
         private Vector3 AnchorPos => CharacterAnchor != null ? CharacterAnchor.position : Vector3.zero;
         private float AnchorFrontYaw => CharacterAnchor != null ? CharacterAnchor.eulerAngles.y + 180f : 180f;
+
+        private Vector3 ComputeOrbitWorldPos()
+        {
+            Quaternion orbitRot = Quaternion.Euler(Pitch, Yaw, 0f);
+            return Target + orbitRot * new Vector3(0f, 0f, -Distance);
+        }
+
+        private void CommitReframe()
+        {
+            ExternalControl = false;
+            _freePos = ComputeOrbitWorldPos();
+            _smoothInitialized = false;
+            if (!VrActive)
+                ApplyTransform();
+            OnCameraReframed?.Invoke(_freePos, Target);
+        }
 
         public void FocusFullBody()
         {
@@ -74,7 +105,7 @@ namespace AgaViewer.Viewer
             Yaw = AnchorFrontYaw;
             Pitch = 8f;
             Roll = 0f;
-            ApplyTransform();
+            CommitReframe();
         }
 
         public void FocusBust()
@@ -84,7 +115,7 @@ namespace AgaViewer.Viewer
             Yaw = AnchorFrontYaw;
             Pitch = 5f;
             Roll = 0f;
-            ApplyTransform();
+            CommitReframe();
         }
 
         public void FocusFace()
@@ -94,7 +125,7 @@ namespace AgaViewer.Viewer
             Yaw = AnchorFrontYaw;
             Pitch = 3f;
             Roll = 0f;
-            ApplyTransform();
+            CommitReframe();
         }
 
         public void FocusGroup(Vector3 center, float spanRadius)
@@ -104,7 +135,7 @@ namespace AgaViewer.Viewer
             Yaw = 180f;
             Pitch = 9f;
             Roll = 0f;
-            ApplyTransform();
+            CommitReframe();
         }
 
         public void AlignToInGameCamera(Vector3 cameraWorldPos, Vector3 lookAtWorldPos)
@@ -125,7 +156,8 @@ namespace AgaViewer.Viewer
             Yaw = euler.y;
             Pitch = euler.x > 180f ? euler.x - 360f : euler.x;
             Pitch = Mathf.Clamp(Pitch, -75f, 80f);
-            ApplyTransform();
+            Roll = 0f;
+            CommitReframe();
         }
 
         public void SetFreeCamMode(bool enable)
@@ -173,6 +205,38 @@ namespace AgaViewer.Viewer
             transform.rotation = rot;
         }
 
+        public void SetMouseLookMode(bool enable)
+        {
+            if (MouseLookMode == enable) return;
+            MouseLookMode = enable;
+            _draggingOrbit = false;
+            _draggingPan = false;
+            if (enable)
+            {
+                Cursor.lockState = CursorLockMode.Locked;
+                Cursor.visible = false;
+                _skipNextMouseLookFrame = true;
+            }
+            else
+            {
+                Cursor.lockState = CursorLockMode.None;
+                Cursor.visible = true;
+                _lastMousePos = Input.mousePosition;
+            }
+        }
+
+        private void OnApplicationFocus(bool hasFocus)
+        {
+            if (!hasFocus && MouseLookMode)
+                SetMouseLookMode(false);
+        }
+
+        private void OnDisable()
+        {
+            if (MouseLookMode)
+                SetMouseLookMode(false);
+        }
+
         private void Start()
         {
             _freePos = transform.position;
@@ -182,15 +246,110 @@ namespace AgaViewer.Viewer
         private void LateUpdate()
         {
             UserTookControlThisFrame = false;
+            if (VrActive)
+            {
+                if (MouseLookMode)
+                    SetMouseLookMode(false);
+                _draggingOrbit = false;
+                _draggingPan = false;
+                return;
+            }
             Vector3 mousePos = Input.mousePosition;
             Vector2 guiPos = new Vector2(mousePos.x, Screen.height - mousePos.y);
             bool overUI = IsPointerOverUI != null && IsPointerOverUI(guiPos);
 
             if (InputSuppressed)
             {
+                if (MouseLookMode)
+                    SetMouseLookMode(false);
                 _draggingOrbit = false;
                 _draggingPan = false;
                 _lastMousePos = mousePos;
+                if (!ExternalControl)
+                    ApplyTransform();
+                return;
+            }
+
+            if (MouseLookMode && Cursor.lockState != CursorLockMode.Locked)
+                SetMouseLookMode(false);
+
+            bool typingInTextField = !MouseLookMode && GUIUtility.keyboardControl != 0;
+
+            if (MouseLookMode)
+            {
+                float mx = Input.GetAxisRaw("Mouse X");
+                float my = Input.GetAxisRaw("Mouse Y");
+                if (_skipNextMouseLookFrame)
+                {
+                    _skipNextMouseLookFrame = false;
+                    mx = 0f;
+                    my = 0f;
+                }
+
+                if (Mathf.Abs(mx) > 0.0001f || Mathf.Abs(my) > 0.0001f)
+                {
+                    if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                }
+
+                if (FreeCamMode)
+                {
+                    Yaw += mx * MouseLookSensitivity;
+                    Pitch = Mathf.Clamp(Pitch - my * MouseLookSensitivity, -88f, 88f);
+
+                    float scroll = Input.mouseScrollDelta.y;
+                    if (Mathf.Abs(scroll) > 0.001f)
+                    {
+                        if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                        _freePos += transform.forward * (scroll * FreeCamSpeed * 0.22f);
+                    }
+
+                    if (!ExternalControl)
+                    {
+                        float dt = Time.unscaledDeltaTime;
+                        float mult = 1f;
+                        if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) mult = 3.0f;
+                        else if (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) mult = 0.25f;
+
+                        Vector3 move = Vector3.zero;
+                        if (Input.GetKey(KeyCode.W)) move += transform.forward;
+                        if (Input.GetKey(KeyCode.S)) move -= transform.forward;
+                        if (Input.GetKey(KeyCode.D)) move += transform.right;
+                        if (Input.GetKey(KeyCode.A)) move -= transform.right;
+                        if (Input.GetKey(KeyCode.E) || Input.GetKey(KeyCode.Space)) move += Vector3.up;
+                        if (Input.GetKey(KeyCode.Q) || Input.GetKey(KeyCode.C)) move -= Vector3.up;
+                        if (move.sqrMagnitude > 0.0001f)
+                            _freePos += move.normalized * (FreeCamSpeed * mult * dt);
+
+                        if (Input.GetKey(KeyCode.Z)) Roll = Mathf.Clamp(Roll + RollSensitivity * dt, -180f, 180f);
+                        if (Input.GetKey(KeyCode.X)) Roll = Mathf.Clamp(Roll - RollSensitivity * dt, -180f, 180f);
+                    }
+                }
+                else
+                {
+                    if (Input.GetMouseButton(1) || Input.GetMouseButton(2))
+                    {
+                        float scale = Distance * PanSensitivity * 10f;
+                        Target -= transform.right * (mx * scale);
+                        Target -= transform.up * (my * scale);
+                    }
+                    else
+                    {
+                        Yaw += mx * MouseLookSensitivity;
+                        Pitch = Mathf.Clamp(Pitch - my * MouseLookSensitivity, -75f, 80f);
+                    }
+
+                    float scroll = Input.mouseScrollDelta.y;
+                    if (Mathf.Abs(scroll) > 0.001f)
+                    {
+                        if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                        Distance = Mathf.Clamp(Distance * Mathf.Pow(0.88f, scroll * ZoomSensitivity), MinDistance, MaxDistance);
+                    }
+
+                    if (Input.GetKeyDown(KeyCode.F)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFullBody(); }
+                    if (Input.GetKeyDown(KeyCode.H)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFace(); }
+                    if (Input.GetKeyDown(KeyCode.R)) { ExternalControl = false; UserTookControlThisFrame = true; FocusFullBody(); }
+                }
+
                 if (!ExternalControl)
                     ApplyTransform();
                 return;
@@ -216,8 +375,6 @@ namespace AgaViewer.Viewer
 
             Vector3 delta = mousePos - _lastMousePos;
             _lastMousePos = mousePos;
-
-            bool typingInTextField = GUIUtility.keyboardControl != 0;
 
             if (FreeCamMode)
             {

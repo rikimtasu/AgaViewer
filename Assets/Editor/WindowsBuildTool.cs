@@ -37,6 +37,9 @@ namespace AgaViewer.Editor
                 return;
             }
 
+            // Ensure Native VR (OpenXR) settings are configured before building
+            AgaVrSetup.EnsureOpenXrConfigured(silent: false);
+
             PlayerSettings.productName = "AgaViewer";
             PlayerSettings.runInBackground = true;
             PlayerSettings.fullScreenMode = FullScreenMode.Windowed;
