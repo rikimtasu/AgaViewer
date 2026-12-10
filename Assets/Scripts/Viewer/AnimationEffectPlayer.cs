@@ -648,6 +648,22 @@ namespace AgaViewer.Viewer
                 mat.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent;
         }
 
+        /// <summary>
+        /// True for materials no port can draw on a scene mesh: screen-grab DistortionPlane quads (no _MainTex;
+        /// would be a giant white square) and full-screen post/blit shaders (Glitch, *PostFx, FeedbackBlur,
+        /// ScreenOverlay, ColorCorrection, Kino bloom...). Renderers using them must stay disabled.
+        /// The original shader is left on the material, so this can be re-checked later (e.g. display-mode switches).
+        /// </summary>
+        public static bool IsUndrawableOnMesh(Material mat)
+        {
+            if (mat == null || mat.shader == null) return false;
+            string shName = mat.shader.name;
+            string shLower = shName.ToLowerInvariant();
+            return AssetBundleManager.IsScreenSpaceFxShader(shName) ||
+                   shLower.Contains("distortionplane") ||
+                   (shLower.Contains("distort") && !mat.HasProperty("_MainTex"));
+        }
+
         public static bool FixFxMaterial(Material mat, AssetBundleManager bundles, Renderer ownerRenderer = null)
         {
             if (mat == null) return false;
@@ -666,8 +682,8 @@ namespace AgaViewer.Viewer
                 return !shLower.Contains("alpha");
             }
 
-            // 2. Screen-grab DistortionPlane quads have no _MainTex; swapping them to FX_Standard draws a giant white square!
-            if (shLower.Contains("distortionplane") || (shLower.Contains("distort") && !mat.HasProperty("_MainTex")))
+            // 2. Screen-grab DistortionPlane quads and full-screen post/blit shaders can't be drawn on a mesh.
+            if (IsUndrawableOnMesh(mat))
             {
                 if (ownerRenderer != null)
                     ownerRenderer.enabled = false;

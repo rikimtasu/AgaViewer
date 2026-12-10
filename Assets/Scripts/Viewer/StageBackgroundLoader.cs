@@ -767,6 +767,13 @@ namespace AgaViewer.Viewer
                     string currLower = currName.ToLowerInvariant();
                     string matLower = mat.name.ToLowerInvariant();
 
+                    // Full-screen post/blit shaders on a stage mesh would draw as a solid quad: hide the renderer.
+                    if (AssetBundleManager.IsScreenSpaceFxShader(currName))
+                    {
+                        rend.enabled = false;
+                        break;
+                    }
+
                     // Properly preserve & repair native AGA VFX / Particles / Additive Planes / Holograms / Distortion on 3D stages!
                     bool isStageFxShader = isFxRenderer ||
                         currLower.Contains("fx_standard") ||

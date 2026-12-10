@@ -830,18 +830,26 @@ namespace AgaViewer.Viewer
             }
         }
 
+        private static bool HasUndrawableMaterial(Renderer r)
+        {
+            foreach (var m in r.sharedMaterials)
+                if (AnimationEffectPlayer.IsUndrawableOnMesh(m)) return true;
+            return false;
+        }
+
         private void ApplyDisplayMode(AvatarDisplayMode mode)
         {
             if (CharacterRoot == null) return;
 
             bool isHome = mode == AvatarDisplayMode.Home;
 
-            // 1. Re-enable all renderers first
+            // 1. Re-enable all renderers first (except ones whose material can't be drawn on a mesh:
+            //    DistortionPlane / full-screen post FX would reappear as solid squares after a mode switch)
             foreach (var r in CharacterRoot.GetComponentsInChildren<Renderer>(true))
             {
                 if (r != null)
                 {
-                    r.enabled = true;
+                    r.enabled = !HasUndrawableMaterial(r);
                     r.gameObject.SetActive(true);
                 }
             }
@@ -1736,6 +1744,14 @@ namespace AgaViewer.Viewer
                 {
                     Material mat = mats[i];
                     if (mat == null) continue;
+
+                    // Full-screen post/blit shaders on gear/accessory meshes would draw as a solid quad: hide the renderer.
+                    // Checked before the fixedMats cache so every renderer sharing the material is hidden.
+                    if (AnimationEffectPlayer.IsUndrawableOnMesh(mat))
+                    {
+                        rend.enabled = false;
+                        break;
+                    }
 
                     if (!fixedMats.Contains(mat))
                     {

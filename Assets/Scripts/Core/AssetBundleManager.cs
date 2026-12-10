@@ -330,6 +330,27 @@ namespace AgaViewer.Core
             return resolved;
         }
 
+        /// <summary>
+        /// Game shaders that are full-screen post effects or blit helpers (glitch/noise wipes, feedback blur,
+        /// screen overlays, loading spinners, colour correction, bloom, copy/nothing). They only make sense as
+        /// camera image effects; when one sits on a scene renderer, no port can draw it correctly and it shows up
+        /// as a solid quad, so callers should disable that renderer.
+        /// </summary>
+        public static bool IsScreenSpaceFxShader(string shaderName)
+        {
+            if (string.IsNullOrEmpty(shaderName)) return false;
+            string s = shaderName;
+            bool Has(string t) => s.IndexOf(t, StringComparison.OrdinalIgnoreCase) >= 0;
+            bool Starts(string t) => s.StartsWith(t, StringComparison.OrdinalIgnoreCase);
+            bool Is(string t) => string.Equals(s, t, StringComparison.OrdinalIgnoreCase);
+            return Has("PostFx") || Has("PostFilter") ||
+                   Starts("Common/Glitch/") ||
+                   Has("FeedbackBlur") || Has("ForceScreenOverlay") || Has("LoadingEffect/") ||
+                   Starts("FullScreenBlur/") || Starts("ColorCorrection/") || Starts("Hidden/Kino/") ||
+                   Has("MonitorFadeFx") || Has("GradWipeFx") ||
+                   Is("Common/CrtFx") || Is("Pyd/Copy") || Is("Pyd/Nothing") || Is("Alice/UniversalFade");
+        }
+
         public static Shader FindCompatShader(string shaderName)
         {
             if (string.IsNullOrEmpty(shaderName))
