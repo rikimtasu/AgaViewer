@@ -158,6 +158,15 @@ Shader "AgaViewer/Alice_FX_Standard"
                 float3 rgb = tex.rgb * tint.rgb * burst;
                 float alpha = saturate(tex.a * tint.a);
 
+                // Alice/FX_Standard _MULRGB2A: the texture's brightness also drives coverage, so dark texels are
+                // transparent. Without this, alpha-blended FX with opaque-alpha textures and a black _Color
+                // (e.g. eff_4163_tex_WaveS03_fxs darkening ripples) draw as a solid black disc.
+                // Only for OneMinusSrcAlpha destinations: additive already hides dark texels, and multiply relies on them.
+                if (_MulRGB2A > 0.5 && abs(_BlendDst - 10.0) < 0.5)
+                {
+                    alpha *= saturate(max(tex.r, max(tex.g, tex.b)));
+                }
+
                 if (_MoveAlphaToRGB > 0.5)
                 {
                     rgb *= alpha;
