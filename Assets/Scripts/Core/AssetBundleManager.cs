@@ -343,8 +343,22 @@ namespace AgaViewer.Core
 
             if (shaderName.IndexOf("FX_Standard", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 shaderName.IndexOf("eff_", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                shaderName.IndexOf("Particle", StringComparison.OrdinalIgnoreCase) >= 0)
+                shaderName.IndexOf("Particle", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                // Game particle/trail/aura/hologram shaders that don't say "Particle" (Common/SparkPtcl,
+                // SmokePtcl, ShellPtcl, TrailEx, SimpleAura, SFHolo3D). Without this they fell through to the
+                // opaque character toon shader and drew as solid outlined quads.
+                shaderName.IndexOf("Ptcl", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                shaderName.IndexOf("Trail", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                shaderName.IndexOf("Aura", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                shaderName.IndexOf("Holo", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                shaderName.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) >= 0)
                 return Shader.Find("AgaViewer/Alice_FX_Standard") ?? Shader.Find("AgaViewer/Alice_Map_Transparent");
+
+            // See-through world surfaces (Common/Water/*, caustics, glass) must stay alpha-blended.
+            if (shaderName.IndexOf("Water", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                shaderName.IndexOf("Caustics", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                shaderName.IndexOf("Glass", StringComparison.OrdinalIgnoreCase) >= 0 && shaderName.IndexOf("SimpleGlasses", StringComparison.OrdinalIgnoreCase) < 0)
+                return Shader.Find("AgaViewer/Alice_Map_Transparent");
 
             if (shaderName.IndexOf("Map_Transparent", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 shaderName.IndexOf("SpaceBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -365,6 +379,11 @@ namespace AgaViewer.Core
             if (shaderName.IndexOf("Alice", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 shaderName.IndexOf("Toon", StringComparison.OrdinalIgnoreCase) >= 0)
                 return Shader.Find("AgaViewer/Alice_Toon_Line_01_Home");
+
+            // Remaining game world shaders (Common/TokyoMap/*, Planet/*, Lava/*, VColony/*, PlateCRT, FarAwayView...)
+            // are stage geometry, not characters: use the opaque map port instead of the outlined toon shader.
+            if (shaderName.StartsWith("Common/", StringComparison.OrdinalIgnoreCase))
+                return Shader.Find("AgaViewer/Alice_Map_01");
 
             return null;
         }
