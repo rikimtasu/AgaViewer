@@ -80,6 +80,8 @@ Shader "AgaViewer/Alice_FX_Standard"
             float _OverExpPwr;
             float _OverExpScl;
             float _MulRGB2A;
+            float _BlendSrc;
+            float _BlendDst;
             float _MoveAlphaToRGB;
             float _Rim_BB_Mode;
 
@@ -212,6 +214,13 @@ Shader "AgaViewer/Alice_FX_Standard"
 
                 // Prevent absurd HDR whiteout while keeping vivid luminous energy effects
                 rgb = min(rgb, float3(3.5, 3.5, 3.5));
+
+                // Multiply blend (DstColor, Zero) ignores alpha, so transparent texels would darken the scene into a
+                // black quad. Fade toward white (the multiply identity) by alpha instead.
+                if (abs(_BlendSrc - 2.0) < 0.5 && abs(_BlendDst) < 0.5)
+                {
+                    rgb = lerp(float3(1.0, 1.0, 1.0), saturate(rgb), saturate(alpha));
+                }
                 return fixed4(rgb, alpha);
             }
             ENDCG

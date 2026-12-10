@@ -23,10 +23,15 @@ namespace AgaViewer.Viewer
         private readonly List<Vector3> _activeBaseScales = new List<Vector3>();
         private readonly List<GameObject> _gearSocketEffects = new List<GameObject>();
         private readonly List<Vector3> _gearSocketBaseScales = new List<Vector3>();
+        private readonly List<Material> _gearSocketFxMaterials = new List<Material>();
+        private readonly Dictionary<Renderer, float> _baseWidths = new Dictionary<Renderer, float>();
+        private readonly HashSet<ParticleSystem> _pausedSystems = new HashSet<ParticleSystem>();
+        private bool _particlesPaused;
         private Coroutine _spawnRoutine;
         private Coroutine _gearSocketRoutine;
         private string _lastClipPath;
         private float _lastAnimTime;
+        private AnimationClip _lastAnimClip;
         private int _effectVariantOffset;
         private int _gearSocketVariantOffset;
 
@@ -35,6 +40,25 @@ namespace AgaViewer.Viewer
         public float EffectScaleMultiplier { get; private set; } = 1.0f;
         public string ActiveEffectId { get; private set; } = string.Empty;
         public string ActiveGearSocketFxId { get; private set; } = string.Empty;
+        /// <summary>Effect id + the catalog role it was matched by (effects are auto-matched, not authored per clip).</summary>
+        public string ActiveEffectLabel { get; private set; } = string.Empty;
+        public string ActiveGearSocketFxLabel { get; private set; } = string.Empty;
+
+        private static string DescribeEffect(IndexedEffect eff, string context)
+        {
+            if (eff == null) return string.Empty;
+            string role = string.IsNullOrEmpty(eff.role) ? "general" : eff.role.ToLowerInvariant();
+            string roleLabel;
+            switch (role)
+            {
+                case "melee": roleLabel = "Melee"; break;
+                case "shot": roleLabel = "Shot"; break;
+                case "skill": roleLabel = "Skill"; break;
+                case "dynamic": roleLabel = "Avatar Dynamic"; break;
+                default: roleLabel = "General"; break;
+            }
+            return string.IsNullOrEmpty(context) ? $"{eff.effectId} [{roleLabel}]" : $"{eff.effectId} [{roleLabel}, {context}]";
+        }
 
         public void SetEffectScale(float scale)
         {
@@ -49,6 +73,7 @@ namespace AgaViewer.Viewer
                 if (_gearSocketEffects[i] != null)
                     _gearSocketEffects[i].transform.localScale = _gearSocketBaseScales[i] * EffectScaleMultiplier;
             }
+            ApplyWidthScale();
         }
 
         public void SetGearSocketFxEnabled(bool enabled)
@@ -88,17 +113,42 @@ namespace AgaViewer.Viewer
             for (int i = 0; i < _gearSocketEffects.Count; i++)
             {
                 if (_gearSocketEffects[i] != null)
+                {
+                    ForgetWidths(_gearSocketEffects[i]);
                     Destroy(_gearSocketEffects[i]);
+                }
             }
             _gearSocketEffects.Clear();
             _gearSocketBaseScales.Clear();
+            for (int i = 0; i < _gearSocketFxMaterials.Count; i++)
+            {
+                if (_gearSocketFxMaterials[i] != null)
+                    Destroy(_gearSocketFxMaterials[i]);
+            }
+            _gearSocketFxMaterials.Clear();
             ActiveGearSocketFxId = string.Empty;
+            ActiveGearSocketFxLabel = string.Empty;
         }
 
         public void SetParticlesPaused(bool paused)
         {
-            ApplyPauseToList(_activeEffects, paused);
-            ApplyPauseToList(_gearSocketEffects, paused);
+            if (_particlesPaused == paused) return;
+            _particlesPaused = paused;
+            if (paused)
+            {
+                _pausedSystems.Clear();
+                CollectAndPause(_activeEffects);
+                CollectAndPause(_gearSocketEffects);
+            }
+            else
+            {
+                // Resume only what we froze; finished one-shot systems must not restart.
+                foreach (var ps in _pausedSystems)
+                {
+                    if (ps != null && ps.isPaused) ps.Play(false);
+                }
+                _pausedSystems.Clear();
+            }
         }
 
         public void StepParticles(float dt)
@@ -108,19 +158,65 @@ namespace AgaViewer.Viewer
             StepList(_gearSocketEffects, dt);
         }
 
-        private static void ApplyPauseToList(List<GameObject> list, bool paused)
+        private void CollectAndPause(List<GameObject> list)
         {
+            _pausedSystems.RemoveWhere(p => p == null);
             for (int i = 0; i < list.Count; i++)
             {
                 GameObject go = list[i];
                 if (go == null) continue;
                 foreach (var ps in go.GetComponentsInChildren<ParticleSystem>(true))
-                {
-                    if (ps == null) continue;
-                    if (paused) ps.Pause(true);
-                    else ps.Play(true);
-                }
+                    PauseSystem(ps);
             }
+        }
+
+        private void PauseSystem(ParticleSystem ps)
+        {
+            // Only freeze systems that are actually running so unpausing never restarts finished one-shots.
+            if (ps == null || !ps.isPlaying) return;
+            ps.Pause(false);
+            _pausedSystems.Add(ps);
+        }
+
+        private void PauseIfFrozen(ParticleSystem[] systems)
+        {
+            if (!_particlesPaused || systems == null) return;
+            _pausedSystems.RemoveWhere(p => p == null);
+            for (int i = 0; i < systems.Length; i++)
+                PauseSystem(systems[i]);
+        }
+
+        private void RegisterWidths(GameObject instance, float normalizeScale)
+        {
+            // Trail/Line widths ignore transform scale, so remember the base width to follow SetEffectScale later.
+            foreach (var tr in instance.GetComponentsInChildren<TrailRenderer>(true))
+            {
+                float w = tr.widthMultiplier * normalizeScale;
+                _baseWidths[tr] = w;
+                tr.widthMultiplier = w * EffectScaleMultiplier;
+            }
+            foreach (var lr in instance.GetComponentsInChildren<LineRenderer>(true))
+            {
+                float w = lr.widthMultiplier * normalizeScale;
+                _baseWidths[lr] = w;
+                lr.widthMultiplier = w * EffectScaleMultiplier;
+            }
+        }
+
+        private void ApplyWidthScale()
+        {
+            foreach (var kv in _baseWidths)
+            {
+                if (kv.Key is TrailRenderer tr && tr != null) tr.widthMultiplier = kv.Value * EffectScaleMultiplier;
+                else if (kv.Key is LineRenderer lr && lr != null) lr.widthMultiplier = kv.Value * EffectScaleMultiplier;
+            }
+        }
+
+        private void ForgetWidths(GameObject go)
+        {
+            if (go == null || _baseWidths.Count == 0) return;
+            foreach (var tr in go.GetComponentsInChildren<TrailRenderer>(true)) _baseWidths.Remove(tr);
+            foreach (var lr in go.GetComponentsInChildren<LineRenderer>(true)) _baseWidths.Remove(lr);
         }
 
         private static void StepList(List<GameObject> list, float dt)
@@ -132,7 +228,9 @@ namespace AgaViewer.Viewer
                 foreach (var ps in go.GetComponentsInChildren<ParticleSystem>(true))
                 {
                     if (ps == null) continue;
-                    ps.Simulate(dt, true, false, false);
+                    // Every system is enumerated individually; withChildren=false avoids advancing sub-emitters 2-3x per step.
+                    if (ps.isStopped && ps.particleCount == 0) continue;
+                    ps.Simulate(dt, false, false, false);
                 }
             }
         }
@@ -204,19 +302,24 @@ namespace AgaViewer.Viewer
                     normalizeScale / Mathf.Max(0.05f, Mathf.Abs(pScale.y)),
                     normalizeScale / Mathf.Max(0.05f, Mathf.Abs(pScale.z)));
                 instance.transform.localScale = baseScale * EffectScaleMultiplier;
+                RegisterWidths(instance, normalizeScale);
 
-                ApplyFxShaders(instance);
+                // Gear FX materials are tracked separately: StopEffects() (clip change) must not destroy them.
+                ApplyFxShaders(instance, _gearSocketFxMaterials);
                 foreach (var ps in particleSystems)
                 {
                     ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                     ps.Play(true);
                 }
+                PauseIfFrozen(particleSystems);
 
                 _gearSocketEffects.Add(instance);
                 _gearSocketBaseScales.Add(baseScale);
             }
 
             ActiveGearSocketFxId = eff.effectId;
+            ActiveGearSocketFxLabel = DescribeEffect(eff, $"{_gearSocketEffects.Count} socket{(_gearSocketEffects.Count == 1 ? "" : "s")}");
+            _gearSocketRoutine = null;
         }
 
         public void Initialize(
@@ -276,7 +379,10 @@ namespace AgaViewer.Viewer
             for (int i = 0; i < _activeEffects.Count; i++)
             {
                 if (_activeEffects[i] != null)
+                {
+                    ForgetWidths(_activeEffects[i]);
                     Destroy(_activeEffects[i]);
+                }
             }
             _activeEffects.Clear();
             _activeBaseScales.Clear();
@@ -287,6 +393,7 @@ namespace AgaViewer.Viewer
             }
             _ownedFxMaterials.Clear();
             ActiveEffectId = string.Empty;
+            ActiveEffectLabel = string.Empty;
         }
 
         public void ReplayActiveEffects()
@@ -310,6 +417,8 @@ namespace AgaViewer.Viewer
                     anim.Update(0f);
                 }
             }
+            if (_particlesPaused)
+                CollectAndPause(_activeEffects);
         }
 
         private void Update()
@@ -318,6 +427,14 @@ namespace AgaViewer.Viewer
                 return;
 
             float t = _animPlayer.CurrentTime;
+            AnimationClip clip = _animPlayer.CurrentClip;
+            // Entry -> loop chaining resets time to 0 on a DIFFERENT clip; that is not a wrap, so don't re-burst mid-motion.
+            if (clip != _lastAnimClip)
+            {
+                _lastAnimClip = clip;
+                _lastAnimTime = t;
+                return;
+            }
             // Detect animation loop wrap-around and re-trigger burst particles cleanly
             if (t + 0.08f < _lastAnimTime && _animPlayer.Duration > 0.25f)
             {
@@ -435,25 +552,22 @@ namespace AgaViewer.Viewer
 
             instance.transform.localScale = baseScale * EffectScaleMultiplier;
 
-            if (!isDynamicAvatarFx)
-            {
-                foreach (var tr in instance.GetComponentsInChildren<TrailRenderer>(true))
-                    tr.widthMultiplier *= normalizeScale * EffectScaleMultiplier;
-                foreach (var lr in instance.GetComponentsInChildren<LineRenderer>(true))
-                    lr.widthMultiplier *= normalizeScale * EffectScaleMultiplier;
-            }
+            // Dynamic avatar FX keep native width but still follow the user scale slider (like their transform does).
+            RegisterWidths(instance, isDynamicAvatarFx ? 1.0f : normalizeScale);
 
-            ApplyFxShaders(instance);
+            ApplyFxShaders(instance, _ownedFxMaterials);
 
             foreach (var ps in particleSystems)
             {
                 ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                 ps.Play(true);
             }
+            PauseIfFrozen(particleSystems);
 
             _activeEffects.Add(instance);
             _activeBaseScales.Add(baseScale);
             ActiveEffectId = eff.effectId;
+            ActiveEffectLabel = DescribeEffect(eff, parent != null ? $"@{parent.name}" : null);
         }
 
         private Transform ResolveAttachTransform(string preferredBone)
@@ -479,9 +593,9 @@ namespace AgaViewer.Viewer
             return center != null ? center : _assembler.CharacterRoot.transform;
         }
 
-        private void ApplyFxShaders(GameObject root)
+        private void ApplyFxShaders(GameObject root, List<Material> owned)
         {
-            if (root == null) return;
+            if (root == null || owned == null) return;
             foreach (var r in root.GetComponentsInChildren<Renderer>(true))
             {
                 if (r == null) continue;
@@ -490,7 +604,7 @@ namespace AgaViewer.Viewer
                 for (int i = 0; i < mats.Length; i++)
                 {
                     if (mats[i] == null) continue;
-                    _ownedFxMaterials.Add(mats[i]);
+                    owned.Add(mats[i]);
                     bool keptAsToon = FixFxMaterial(mats[i], _bundles, r);
                     if (keptAsToon) isOpaqueToonProp = true;
                 }
@@ -500,7 +614,7 @@ namespace AgaViewer.Viewer
                 if (r is ParticleSystemRenderer psr && psr.trailMaterial != null)
                 {
                     Material trailMat = new Material(psr.trailMaterial);
-                    _ownedFxMaterials.Add(trailMat);
+                    owned.Add(trailMat);
                     FixFxMaterial(trailMat, _bundles, null);
                     psr.trailMaterial = trailMat;
                 }
@@ -522,6 +636,18 @@ namespace AgaViewer.Viewer
         /// - Maps legacy Alice/eff_* (Add, Alpha, PreMultiplied, Distotion, Fresnel, Animate) accurately.
         /// Returns true if the material is an opaque Toon/Map prop (not a transparent VFX).
         /// </summary>
+        /// <summary>
+        /// Transparent FX with ZWrite off left in a Geometry/AlphaTest queue get painted over by the skybox
+        /// (and sort wrongly against other FX). Move them into the transparent range.
+        /// </summary>
+        private static void EnsureTransparentQueue(Material mat)
+        {
+            if (mat == null) return;
+            bool zWrite = mat.HasProperty("_ZWrite") && mat.GetFloat("_ZWrite") > 0.5f;
+            if (!zWrite && mat.renderQueue <= (int)UnityEngine.Rendering.RenderQueue.GeometryLast)
+                mat.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent;
+        }
+
         public static bool FixFxMaterial(Material mat, AssetBundleManager bundles, Renderer ownerRenderer = null)
         {
             if (mat == null) return false;
@@ -595,6 +721,7 @@ namespace AgaViewer.Viewer
                 float bDst = mat.HasProperty("_BlendDst") ? mat.GetFloat("_BlendDst") : 1f;
                 if (float.IsNaN(bSrc) || bSrc < 0f || bSrc > 10f) mat.SetFloat("_BlendSrc", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
                 if (float.IsNaN(bDst) || bDst < 0f || bDst > 10f) mat.SetFloat("_BlendDst", (float)UnityEngine.Rendering.BlendMode.One);
+                EnsureTransparentQueue(mat);
                 return false;
             }
 
@@ -608,7 +735,8 @@ namespace AgaViewer.Viewer
             Vector4 uvAnim = mat.HasProperty("_UV_Anim_Vec") ? mat.GetVector("_UV_Anim_Vec")
                            : (mat.HasProperty("_ScrSpd") ? mat.GetVector("_ScrSpd") : Vector4.zero);
             Color baseCol = mat.HasProperty("_Color") ? mat.GetColor("_Color") : Color.white;
-            Color tintCol = mat.HasProperty("_TintColor") ? mat.GetColor("_TintColor") : Color.white;
+            bool hadTintColor = mat.HasProperty("_TintColor");
+            Color tintCol = hadTintColor ? mat.GetColor("_TintColor") : Color.white;
             Color addCol = mat.HasProperty("_AddColor") ? mat.GetColor("_AddColor") : Color.clear;
             Color emisCol = mat.HasProperty("_EmissionColor") ? mat.GetColor("_EmissionColor") : Color.clear;
             float emisBurst = mat.HasProperty("_Emission_Burst") ? mat.GetFloat("_Emission_Burst") : 1f;
@@ -617,7 +745,7 @@ namespace AgaViewer.Viewer
 
             // Resolve true blend mode from original shader name first, then material name suffixes
             bool isPreMul = shLower.Contains("premultipl") || matLower.Contains("_pre");
-            bool isSub = shLower.Contains("sub") && !shLower.Contains("subshader");
+            bool isSub = shLower.Contains("subtract") || shLower.Contains("_sub") || shLower.Contains("/sub") || matLower.EndsWith("_sub");
             bool isMul = shLower.Contains("multiply") || matLower.EndsWith("_mul");
             bool isAlpha = shLower.Contains("eff_alpha") || shLower.Contains("alpha blended") || shLower.Contains("transparent") ||
                            matLower.Contains("_alp") || matLower.Contains("smoke") || matLower.Contains("dust") || matLower.Contains("shadow") || matLower.Contains("dark");
@@ -629,7 +757,8 @@ namespace AgaViewer.Viewer
             bool useAnim = (shLower.Contains("animate") || matLower.Contains("_ani")) && uvAnim.sqrMagnitude > 0.0001f;
 
             // Unity Legacy Particles/Additive uses 2x * _TintColor (where 0.5 gray = 1.0x)
-            bool isLegacyParticle = shLower.Contains("particles/");
+            // Only the _TintColor variants use the 2x convention; Particles/Standard Unlit uses _Color and would go overbright.
+            bool isLegacyParticle = shLower.Contains("particles/") && hadTintColor;
             if (isLegacyParticle)
                 tintCol = new Color(tintCol.r * 2f, tintCol.g * 2f, tintCol.b * 2f, Mathf.Clamp01(tintCol.a * 2f));
 
@@ -691,6 +820,8 @@ namespace AgaViewer.Viewer
                 mat.SetFloat("_BlendOp", (float)UnityEngine.Rendering.BlendOp.Add);
                 mat.SetFloat("_MulRGB2A", 0f);
             }
+
+            EnsureTransparentQueue(mat);
 
             if (useDist || useAnim)
             {

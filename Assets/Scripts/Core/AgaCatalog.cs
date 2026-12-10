@@ -41,7 +41,9 @@ namespace AgaViewer.Core
         public string assetPath;    // assets/assetbundle/hd/avatar/parts/...prefab
         public PartCategory category;
         public bool isOptionalPart; // *_opt.prefab
-        public bool isUnimplemented; // COLOPL dummy / placeholder model (ダミーモデル)
+        public bool isUnimplemented; // COLOPL dummy / placeholder model (chr1_999 / ダミーモデル)
+        public bool isUnusedInGame;  // Real asset not referenced by active game tables or dev placeholder
+        public string unusedReason;  // Short human-readable reason why asset is unused/dummy
     }
 
     [Serializable]
@@ -52,6 +54,7 @@ namespace AgaViewer.Core
         public string displayName;  // enriched pack label (e.g. "Battle Pack #008: 2H Sword — 膝丸 (anim_008, 135 clips)")
         public string[] clipPaths;
         public bool isHomeClip;
+        public bool isUnusedInGame;
     }
 
     public enum StageCategory
@@ -71,6 +74,7 @@ namespace AgaViewer.Core
         public string bundleFile;
         public string assetPath;
         public StageCategory category;
+        public bool isUnusedInGame;
     }
 
     [Serializable]
@@ -91,6 +95,7 @@ namespace AgaViewer.Core
         public string fileName;
         public string cpkFile;
         public string displayName;
+        public bool isUnusedInGame;
     }
 
     [Serializable]
@@ -170,31 +175,46 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, IndexedPart> _firstFaceByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedPart> _firstHairByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
 
-        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v16.json");
+        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v17.json");
 
         private sealed class MasterNameBank
         {
+            public bool MasterTablesLoaded;
             public readonly Dictionary<string, string> ActressByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> PlaceholderActressNums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> ActressReadingByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> ActressRomaByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> ActressReleaseDateByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> PartReleaseDateByModel = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, Color> ActressColorByNum = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<uint, (string num, string name)> ActressByHash = new Dictionary<uint, (string, string)>();
-            public readonly Dictionary<string, (string name, string faceId, string hairId, string actressNum)> CostumeMeta = new Dictionary<string, (string, string, string, string)>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, (string name, string faceId, string hairId, string actressNum, bool isPlaceholderName)> CostumeMeta = new Dictionary<string, (string, string, string, string, bool)>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, (string baseCostumeId, string styleName)> CostumeStyleByModel = new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> HairVariantName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> FaceVariantName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, (string itemName, string actressNum, string actressName, string subTag)> ModelMeta = new Dictionary<string, (string, string, string, string)>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, (string itemName, string actressName)> ModelPrefixMeta = new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> AccessoryMsgByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, string> AccessoryDetailByModel = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> PlaceholderAccessoryModels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<int, string> AnimTypeLabel = new Dictionary<int, string>();
             public readonly Dictionary<string, string> PhotoBgName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> HomeStageTimeLabel = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, string> ActressHomeN01Variant = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            public readonly Dictionary<string, (string bgmId, string title)> BgmMetaByFile = new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, (string bgmId, string title, string album)> BgmMetaByFile = new Dictionary<string, (string, string, string)>(StringComparer.OrdinalIgnoreCase);
             public readonly HashSet<string> MeleeEffectIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly HashSet<string> ShotEffectIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly List<DynamicEffectRule> DynamicEffects = new List<DynamicEffectRule>();
+
+            // In-game reference sets extracted from master tables to spot unused / unreferenced assets
+            public readonly HashSet<string> ReferencedCostumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> ReferencedFaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> ReferencedHairs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> ReferencedGears = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> ReferencedWeapons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> ReferencedAccessories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> ReferencedSpGears = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> ReferencedHomeStages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         public IEnumerator BuildAsync(AssetBundleManager bundles, Action<string, float> onProgress = null)
@@ -323,6 +343,7 @@ namespace AgaViewer.Core
                     string subTag = string.Empty;
                     string defFace = string.Empty;
                     string defHair = string.Empty;
+                    bool isPlaceholderCostume = false;
 
                     // Only prefixes where seg[1] is genuinely an actress ID should inherit actressNum from filename
                     bool prefixUsesActressId =
@@ -339,8 +360,31 @@ namespace AgaViewer.Core
                         itemName = cm.name;
                         defFace = cm.faceId;
                         defHair = cm.hairId;
+                        isPlaceholderCostume = cm.isPlaceholderName;
                         if (!string.IsNullOrEmpty(cm.actressNum))
                             actressNum = cm.actressNum;
+
+                        // Enrich with costume_style (e.g. sock/form variants or resolving コスチューム_91 -> アニバスーツSDS — プライド)
+                        if (bank.CostumeStyleByModel.TryGetValue(fileStem, out var styleInfo) && !string.IsNullOrEmpty(styleInfo.styleName))
+                        {
+                            if (isPlaceholderCostume || string.IsNullOrEmpty(itemName))
+                            {
+                                string baseName = (!string.IsNullOrEmpty(styleInfo.baseCostumeId) &&
+                                                   bank.CostumeMeta.TryGetValue(styleInfo.baseCostumeId, out var baseCm) &&
+                                                   !string.IsNullOrEmpty(baseCm.name) && !baseCm.isPlaceholderName)
+                                    ? baseCm.name
+                                    : string.Empty;
+                                itemName = !string.IsNullOrEmpty(baseName) && !string.Equals(baseName, styleInfo.styleName, StringComparison.Ordinal)
+                                    ? $"{baseName} — {styleInfo.styleName}"
+                                    : styleInfo.styleName;
+                                isPlaceholderCostume = false;
+                            }
+                            else if (!string.Equals(itemName, styleInfo.styleName, StringComparison.Ordinal) &&
+                                     itemName.IndexOf(styleInfo.styleName, StringComparison.OrdinalIgnoreCase) < 0)
+                            {
+                                subTag = styleInfo.styleName;
+                            }
+                        }
                     }
                     else
                     {
@@ -362,9 +406,20 @@ namespace AgaViewer.Core
 
                     string relDate = ResolvePartReleaseDate(fileStem, actressNum, bank);
                     long relOrder = ComputePartReleaseOrder(fileStem, cat, actressNum, relDate);
-                    bool isUnimplemented = dummyFlags.TryGetValue(entry.FileName, out bool isDum) && isDum;
+                    bool isUnimplemented = (dummyFlags.TryGetValue(entry.FileName, out bool isDum) && isDum)
+                                        || UnityFsContainerPeeker.IsDummyAssetName(fileStem);
 
-                    string display = FormatPartDisplayName(fileStem, cat, isOpt, actressName, itemName, subTag, isUnimplemented);
+                    bool isUnused = false;
+                    string unusedReason = isUnimplemented ? "Dummy placeholder model" : string.Empty;
+                    if (!isUnimplemented)
+                    {
+                        EvaluatePartUnusedStatus(
+                            fileStem, cat, isOpt, actressNum, isPlaceholderCostume, bank,
+                            out isUnused, out unusedReason);
+                    }
+
+                    string display = FormatPartDisplayName(
+                        fileStem, cat, isOpt, actressName, itemName, subTag, isUnimplemented, isUnused);
 
                     AllParts.Add(new IndexedPart
                     {
@@ -383,7 +438,9 @@ namespace AgaViewer.Core
                         assetPath = ap,
                         category = cat,
                         isOptionalPart = isOpt,
-                        isUnimplemented = isUnimplemented
+                        isUnimplemented = isUnimplemented,
+                        isUnusedInGame = isUnused,
+                        unusedReason = unusedReason ?? string.Empty
                     });
                 }
 
@@ -409,9 +466,15 @@ namespace AgaViewer.Core
                     string group = isMulti ? $"{parentDir} ({anims.Length} clips)" : firstName;
                     bool isHome = anims.Any(a => a.IndexOf("_hom", StringComparison.OrdinalIgnoreCase) >= 0);
 
+                    bool clipUnused = false;
                     string packDisplay = isMulti
-                        ? BuildClipPackDisplayName(parentDir, anims, bank)
+                        ? BuildClipPackDisplayName(parentDir, anims, bank, out clipUnused)
                         : AnimationLabeler.Describe(anims[0]).DisplayLabel;
+
+                    if (!clipUnused && IsUnusedClipName(isMulti ? parentDir : firstName))
+                        clipUnused = true;
+                    if (clipUnused && !packDisplay.StartsWith("[UNUSED]", StringComparison.OrdinalIgnoreCase))
+                        packDisplay = "[UNUSED] " + packDisplay;
 
                     ClipBundles.Add(new IndexedClipBundle
                     {
@@ -419,7 +482,8 @@ namespace AgaViewer.Core
                         groupName = group,
                         displayName = packDisplay,
                         clipPaths = anims,
-                        isHomeClip = isHome
+                        isHomeClip = isHome,
+                        isUnusedInGame = clipUnused
                     });
                 }
 
@@ -460,7 +524,10 @@ namespace AgaViewer.Core
                             continue;
 
                         StageCategory scat = ClassifyStageCategory(entry.Directory, stem, prefabPath);
+                        bool stageUnused = EvaluateStageUnusedStatus(stem, entry.Directory, scat, bank);
                         string display = BuildStageDisplayName(stem, entry.Directory, scat, bank);
+                        if (stageUnused && !display.StartsWith("[UNUSED]", StringComparison.OrdinalIgnoreCase))
+                            display = "[UNUSED] " + display;
 
                         Stages.Add(new IndexedStage
                         {
@@ -468,7 +535,8 @@ namespace AgaViewer.Core
                             displayName = display,
                             bundleFile = entry.FileName,
                             assetPath = prefabPath,
-                            category = scat
+                            category = scat,
+                            isUnusedInGame = stageUnused
                         });
                     }
                 }
@@ -596,18 +664,20 @@ namespace AgaViewer.Core
                 Stages.Add(new IndexedStage
                 {
                     stageId = "benchmark_stage1",
-                    displayName = "[Hangar] Benchmark 3D Stage 1",
+                    displayName = "[UNUSED] [Hangar] Benchmark 3D Stage 1 (Test)",
                     bundleFile = globalAssetsBundle,
                     assetPath = "assets/assetbundle/jp/globalassets/benchmarktester/teststage1/bechmarktester_teststage1.prefab",
-                    category = StageCategory.HangarOrUi
+                    category = StageCategory.HangarOrUi,
+                    isUnusedInGame = true
                 });
                 Stages.Add(new IndexedStage
                 {
                     stageId = "benchmark_stage2",
-                    displayName = "[Hangar] Benchmark 3D Stage 2",
+                    displayName = "[UNUSED] [Hangar] Benchmark 3D Stage 2 (Test)",
                     bundleFile = globalAssetsBundle,
                     assetPath = "assets/assetbundle/jp/globalassets/benchmarktester/teststage2/bechmarktester_teststage2.prefab",
-                    category = StageCategory.HangarOrUi
+                    category = StageCategory.HangarOrUi,
+                    isUnusedInGame = true
                 });
             }
 
@@ -650,12 +720,18 @@ namespace AgaViewer.Core
             }
 
             AllParts.Sort((a, b) => string.Compare(a.partId, b.partId, StringComparison.OrdinalIgnoreCase));
+            ResolveDuplicatePartIds(AllParts);
+            DisambiguateDuplicatePartLabels(AllParts);
+
             ClipBundles.Sort((a, b) => string.Compare(a.groupName, b.groupName, StringComparison.OrdinalIgnoreCase));
+            DisambiguateDuplicateClipBundleLabels(ClipBundles);
+
             Stages.Sort((a, b) =>
             {
                 int c = a.category.CompareTo(b.category);
                 return c != 0 ? c : string.Compare(a.stageId, b.stageId, StringComparison.OrdinalIgnoreCase);
             });
+            DisambiguateDuplicateStageLabels(Stages);
 
             RebuildLookups();
             SaveDiskCache(assetDir, manifestName, cached.Count);
@@ -693,12 +769,14 @@ namespace AgaViewer.Core
         {
             string s = (stem ?? string.Empty).ToLowerInvariant();
             string d = (dir ?? string.Empty).ToLowerInvariant();
+            string ap = (prefabPath ?? string.Empty).ToLowerInvariant();
 
+            if (d == "hd/gpup" || s.StartsWith("gpup") || s == "bg_accessory" || s == "gch_stage_0927") return StageCategory.HangarOrUi;
+            if (d == "hd/gacha" || ap.Contains("/hd/gacha/")) return StageCategory.GachaStage;
             if (d == "hd/home/dresser" || s.StartsWith("dstg")) return StageCategory.HomeRoom;
             if (d == "hd/home/stage" || d == "hd/photo/stage" || s.StartsWith("hstg")) return StageCategory.HomeRoom;
             if (d == "hd/home/bg" || d == "hd/quest/frontierbg" || d == "hd/enigma/bg" || s.StartsWith("bg1_")) return StageCategory.HomeBg;
             if (d == "hd/stage" || d == "hd/invasion/stage" || s.StartsWith("stg0_") || s.StartsWith("stg1_")) return StageCategory.BattleStage;
-            if (d == "hd/gpup" || s.StartsWith("gpup") || s == "bg_accessory" || s == "gch_stage_0927") return StageCategory.HangarOrUi;
             return StageCategory.GachaStage;
         }
 
@@ -973,24 +1051,34 @@ namespace AgaViewer.Core
 
                     string bgmId = stem;
                     string title = stem;
+                    string album = string.Empty;
+                    bool inMusicTable = false;
                     if (bank != null && bank.BgmMetaByFile.TryGetValue(stem, out var meta))
                     {
+                        inMusicTable = true;
                         if (!string.IsNullOrEmpty(meta.bgmId)) bgmId = meta.bgmId;
                         if (!string.IsNullOrEmpty(meta.title)) title = meta.title;
+                        album = meta.album ?? string.Empty;
                     }
 
+                    bool isUnused = bank != null && bank.MasterTablesLoaded && !inMusicTable;
                     string display = string.Equals(title, stem, StringComparison.OrdinalIgnoreCase)
                         ? stem
                         : $"{title} ({stem})";
+                    if (isUnused)
+                        display = $"[UNUSED] {display}";
 
                     BgmTracks.Add(new IndexedBgmTrack
                     {
                         bgmId = bgmId,
                         fileName = stem,
                         cpkFile = storedPath,
-                        displayName = display
+                        displayName = display,
+                        isUnusedInGame = isUnused
                     });
                 }
+
+                DisambiguateDuplicateBgmLabels(BgmTracks, bank);
 
                 // Natural sort with bgm01 (Home), bgm02 (Hangar), bgm03 (Lounge) at the very top
                 BgmTracks.Sort((a, b) =>
@@ -1035,6 +1123,11 @@ namespace AgaViewer.Core
                 if (!string.IsNullOrEmpty(exact.actressNum)) actressNum = exact.actressNum;
                 if (!string.IsNullOrEmpty(exact.actressName)) actressName = exact.actressName;
                 subTag = exact.subTag;
+                if (cat == PartCategory.Accessory && bank.AccessoryDetailByModel.TryGetValue(fileStem, out string acsDet) &&
+                    !string.IsNullOrEmpty(acsDet) && string.IsNullOrEmpty(subTag))
+                {
+                    subTag = acsDet;
+                }
                 if (!string.IsNullOrEmpty(itemName) || cat != PartCategory.Accessory)
                     return;
             }
@@ -1082,6 +1175,11 @@ namespace AgaViewer.Core
             if (cat == PartCategory.Accessory && fileStem.Length > 5)
             {
                 string sfx = fileStem.Substring(5);
+                if (bank.AccessoryDetailByModel.TryGetValue(fileStem, out string acsDet) &&
+                    !string.IsNullOrEmpty(acsDet) && string.IsNullOrEmpty(subTag))
+                {
+                    subTag = acsDet;
+                }
                 if (bank.AccessoryMsgByKey.TryGetValue(sfx, out string acsJp))
                 {
                     itemName = acsJp;
@@ -1089,7 +1187,8 @@ namespace AgaViewer.Core
                 }
                 if (segs.Length >= 3 && bank.AccessoryMsgByKey.TryGetValue($"{segs[1]}_01", out string acsVarJp))
                 {
-                    itemName = $"{acsVarJp} (Var #{segs[2]})";
+                    itemName = acsVarJp;
+                    subTag = string.IsNullOrEmpty(subTag) ? $"Var #{segs[2]}" : $"{subTag} · Var #{segs[2]}";
                     return;
                 }
             }
@@ -1134,7 +1233,8 @@ namespace AgaViewer.Core
             string actressName,
             string itemName,
             string subTag,
-            bool isUnimplemented = false)
+            bool isUnimplemented = false,
+            bool isUnusedInGame = false)
         {
             string tag = string.Empty;
             if (!string.IsNullOrEmpty(subTag))
@@ -1142,19 +1242,49 @@ namespace AgaViewer.Core
             else if (isOpt)
                 tag = " [Sub-Part]";
 
-            string unimpPrefix = isUnimplemented ? "[Unimplemented] " : string.Empty;
+            string statusPrefix = isUnimplemented
+                ? "[DUMMY] "
+                : (isUnusedInGame ? "[UNUSED] " : string.Empty);
 
-            if (!string.IsNullOrEmpty(actressName) && !string.IsNullOrEmpty(itemName))
-                return $"{actressName} — {unimpPrefix}{itemName}{tag} ({fileStem})";
-            if (!string.IsNullOrEmpty(itemName))
-                return $"{unimpPrefix}{itemName}{tag} ({fileStem})";
+            string resolvedItem = itemName;
+            if (string.IsNullOrEmpty(resolvedItem))
+            {
+                resolvedItem = FormatUnnamedPartFallback(fileStem, cat);
+            }
+
             if (!string.IsNullOrEmpty(actressName))
-                return $"{actressName} — {unimpPrefix}{cat}{tag} ({fileStem})";
-            return $"{unimpPrefix}{cat}{tag} ({fileStem})";
+                return $"{actressName} — {statusPrefix}{resolvedItem}{tag} ({fileStem})";
+            return $"{statusPrefix}{resolvedItem}{tag} ({fileStem})";
         }
 
-        private static string BuildClipPackDisplayName(string parentDir, string[] clipPaths, MasterNameBank bank)
+        private static string FormatUnnamedPartFallback(string fileStem, PartCategory cat)
         {
+            string catLabel;
+            switch (cat)
+            {
+                case PartCategory.Body: catLabel = "Unnamed Costume"; break;
+                case PartCategory.Face: catLabel = "Unnamed Face"; break;
+                case PartCategory.Hair: catLabel = "Unnamed Hair"; break;
+                case PartCategory.TopGear: catLabel = "Unnamed Top Gear"; break;
+                case PartCategory.BottomGear: catLabel = "Unnamed Bottom Gear"; break;
+                case PartCategory.ShotWeapon: catLabel = "Unnamed Shot Weapon"; break;
+                case PartCategory.MeleeWeapon: catLabel = "Unnamed Melee Weapon"; break;
+                case PartCategory.Accessory: catLabel = "Unnamed Accessory"; break;
+                case PartCategory.SpGear: catLabel = "Unnamed SP Gear"; break;
+                case PartCategory.Vernier: catLabel = "Vernier Thruster"; break;
+                default: catLabel = cat.ToString(); break;
+            }
+            string[] segs = (fileStem ?? string.Empty).Split('_');
+            if (segs.Length >= 3)
+                return $"{catLabel} #{segs[1]}-{segs[2]}";
+            if (segs.Length == 2)
+                return $"{catLabel} #{segs[1]}";
+            return catLabel;
+        }
+
+        private static string BuildClipPackDisplayName(string parentDir, string[] clipPaths, MasterNameBank bank, out bool isUnused)
+        {
+            isUnused = false;
             if (string.IsNullOrEmpty(parentDir))
                 return AnimationLabeler.DescribeBundleGroup(parentDir, clipPaths);
 
@@ -1220,7 +1350,8 @@ namespace AgaViewer.Core
             if (m.Success)
             {
                 string num = m.Groups[1].Value;
-                string who = bank.ActressByNum.TryGetValue(num, out string an) ? an : $"Actress #{num}";
+                isUnused = bank.PlaceholderActressNums.Contains(num);
+                string who = (!isUnused && bank.ActressByNum.TryGetValue(num, out string an)) ? an : $"Actress #{num}";
                 return $"SP Skill: {who} ({parentDir}, {count} clips)";
             }
 
@@ -1230,7 +1361,8 @@ namespace AgaViewer.Core
             {
                 string mode = m.Groups[1].Value.Equals("melee", StringComparison.OrdinalIgnoreCase) ? "SP Melee Combo" : "SP Shot Combo";
                 string num = m.Groups[2].Value;
-                string who = bank.ActressByNum.TryGetValue(num, out string an) ? an : $"Actress #{num}";
+                isUnused = bank.PlaceholderActressNums.Contains(num);
+                string who = (!isUnused && bank.ActressByNum.TryGetValue(num, out string an)) ? an : $"Actress #{num}";
                 return $"{mode}: {who} ({parentDir}, {count} clips)";
             }
 
@@ -1239,7 +1371,8 @@ namespace AgaViewer.Core
             if (m.Success)
             {
                 string num = m.Groups[1].Value;
-                string who = bank.ActressByNum.TryGetValue(num, out string an) ? an : $"Actress #{num}";
+                isUnused = bank.PlaceholderActressNums.Contains(num);
+                string who = (!isUnused && bank.ActressByNum.TryGetValue(num, out string an)) ? an : $"Actress #{num}";
                 return $"Hangar Special: {who} ({parentDir}, {count} clips)";
             }
 
@@ -1248,7 +1381,8 @@ namespace AgaViewer.Core
             if (m.Success)
             {
                 string num = m.Groups[1].Value;
-                string who = bank.ActressByNum.TryGetValue(num, out string an) ? an : $"Actress #{num}";
+                isUnused = bank.PlaceholderActressNums.Contains(num);
+                string who = (!isUnused && bank.ActressByNum.TryGetValue(num, out string an)) ? an : $"Actress #{num}";
                 return $"Interlock Combat: {who} ({parentDir}, {count} clips)";
             }
 
@@ -1263,7 +1397,9 @@ namespace AgaViewer.Core
             if (dir == "hd/home/dresser" || stem.StartsWith("dstg", StringComparison.OrdinalIgnoreCase))
             {
                 string timeTag = bank.HomeStageTimeLabel.TryGetValue(stem, out string tl) ? tl : InferTimeSlot(stem);
-                return $"[Mirror Room] Dressing Room ({timeTag}) ({stem})";
+                string[] ds = stem.Split('_');
+                string roomId = ds.Length >= 2 ? $" #{ds[1]}" : string.Empty;
+                return $"[Mirror Room] Dressing Room{roomId} ({timeTag}) ({stem})";
             }
 
             if (dir == "hd/photo/stage")
@@ -1292,9 +1428,13 @@ namespace AgaViewer.Core
             if (cat == StageCategory.HomeBg)
             {
                 if (dir == "hd/quest/frontierbg")
-                    return $"[Sky/BG] Frontier Backdrop ({stem})";
+                    return $"[Sky/BG] Frontier Backdrop — {stem} ({stem})";
                 if (dir == "hd/enigma/bg")
-                    return $"[Sky/BG] Enigma Backdrop ({stem})";
+                {
+                    string[] es = stem.Split('_');
+                    string suffix = es.Length >= 3 ? $" #{es[1]}-{es[2]}" : $" — {stem}";
+                    return $"[Sky/BG] Enigma Backdrop{suffix} ({stem})";
+                }
                 string skyName = DescribeHomeBg(stem, out bool isSkyDome);
                 return isSkyDome ? $"[Sky Dome] {skyName} ({stem})" : $"[2D Backdrop] {skyName} ({stem})";
             }
@@ -1308,7 +1448,13 @@ namespace AgaViewer.Core
             }
 
             if (cat == StageCategory.HangarOrUi && (dir == "hd/gpup" || stem.StartsWith("gpup", StringComparison.OrdinalIgnoreCase)))
-                return $"[Hangar] Gear-Up Stage ({stem})";
+            {
+                string[] gs = stem.Split('_');
+                string varLabel = gs.Length >= 3 ? $" #{gs[1]}-{gs[2]}"
+                                : gs.Length == 2 ? $" #{gs[1]}"
+                                : string.Empty;
+                return $"[Hangar] Gear-Up Stage{varLabel} ({stem})";
+            }
 
             if (dir == "hd/home/gimmick" || stem.StartsWith("hgim", StringComparison.OrdinalIgnoreCase))
                 return $"[Home Prop] {stem}";
@@ -1337,6 +1483,12 @@ namespace AgaViewer.Core
                 return $"[Gacha] {who} Scout Cut-in{varStr} ({stem})";
             }
 
+            if (dir == "hd/gacha" && stem.StartsWith("hstg", StringComparison.OrdinalIgnoreCase))
+            {
+                string timeTag = InferTimeSlot(stem);
+                return $"[Gacha] Cutscene Room ({timeTag}) ({stem})";
+            }
+
             if (stem.Equals("bg_accessory", StringComparison.OrdinalIgnoreCase))
                 return $"[Hangar] Accessory Fitting Room ({stem})";
             if (stem.Equals("gch_stage_0001", StringComparison.OrdinalIgnoreCase))
@@ -1363,21 +1515,26 @@ namespace AgaViewer.Core
         {
             string[] segs = stem.Split('_');
             string id = segs.Length >= 2 ? segs[1] : stem;
+            string varSuffix = (segs.Length >= 3 && !string.Equals(segs[2], "01", StringComparison.Ordinal))
+                ? $" #{segs[2]}"
+                : string.Empty;
             isSkyDome = true;
             switch (id)
             {
-                case "001": return "Clear Day Sky (Tokyo Shard)";
-                case "002": return "Sunset / Dusk Sky";
-                case "003": return "Night Starry Sky";
-                case "007": return "Evening Glow Sky";
-                case "009": return "Overcast / Cloudy Sky";
-                case "022": return "Special Event Sky #022";
-                case "027": return "Special Event Sky #027";
-                case "036": return "Special Event Sky #036";
-                case "998": return "Neutral Backdrop Dome";
+                case "001": return "Clear Day Sky (Tokyo Shard)" + varSuffix;
+                case "002": return "Sunset / Dusk Sky" + varSuffix;
+                case "003": return "Night Starry Sky" + varSuffix;
+                case "007": return "Evening Glow Sky" + varSuffix;
+                case "009": return "Overcast / Cloudy Sky" + varSuffix;
+                case "022": return "Special Event Sky #022" + varSuffix;
+                case "027": return "Special Event Sky #027" + varSuffix;
+                case "036": return "Special Event Sky #036" + varSuffix;
+                case "998": return "Neutral Backdrop Dome" + varSuffix;
                 default:
                     isSkyDome = false;
-                    return $"2D Backdrop Panel #{id}";
+                    return segs.Length >= 3
+                        ? $"2D Backdrop Panel #{id}-{segs[2]}"
+                        : $"2D Backdrop Panel #{id}";
             }
         }
 
@@ -1453,6 +1610,10 @@ namespace AgaViewer.Core
                 var homeStageTbl = LoadTable(tableBundle, "assets/home_stage.json.bytes");
                 var photoBgTbl = LoadTable(tableBundle, "assets/photo_background.json.bytes");
                 var photoBgMsgTbl = LoadTable(tableBundle, "assets/photo_background_message.json.bytes");
+                var equipGearColorTbl = LoadTable(tableBundle, "assets/equip_gear_color.json.bytes");
+                var weaponGearColorTbl = LoadTable(tableBundle, "assets/weapon_gear_color.json.bytes");
+
+                bank.MasterTablesLoaded = costumeTbl != null || equipBaseTbl != null || weaponBaseTbl != null || acsBaseTbl != null;
 
                 // 1. Actresses: number ("001") + CRC32("actress_001_001") -> Japanese name, kana reading, romaji & official imageColor
                 if (actressTbl != null && actressMsg != null)
@@ -1468,15 +1629,28 @@ namespace AgaViewer.Core
                         var cells = actressTbl.GetRowCells(key);
                         string msgKey = MsgPackTableReader.ReadCellString(cells, colName);
                         string jp = !string.IsNullOrEmpty(msgKey) ? ReadMsgJp(actressMsg, msgKey, colJp) : string.Empty;
-                        if (string.IsNullOrEmpty(jp)) continue;
-
                         string num = ExtractActressNumber(key);
-                        uint hash = MsgPackTableReader.ComputeCrc32(key);
-                        bank.ActressByHash[hash] = (num, jp);
-                        if (!string.IsNullOrEmpty(num) && !bank.ActressByNum.ContainsKey(num))
-                            bank.ActressByNum[num] = jp;
+                        if (string.IsNullOrEmpty(jp))
+                        {
+                            if (!string.IsNullOrEmpty(num)) bank.PlaceholderActressNums.Add(num);
+                            continue;
+                        }
 
-                        if (!string.IsNullOrEmpty(num) && !bank.ActressReadingByNum.ContainsKey(num))
+                        bool isPlaceholderActress = IsPlaceholderActressName(jp);
+                        if (isPlaceholderActress && !string.IsNullOrEmpty(num))
+                            bank.PlaceholderActressNums.Add(num);
+
+                        uint hash = MsgPackTableReader.ComputeCrc32(key);
+                        if (!isPlaceholderActress)
+                            bank.ActressByHash[hash] = (num, jp);
+                        if (!string.IsNullOrEmpty(num) && !bank.ActressByNum.ContainsKey(num))
+                        {
+                            // Keep "？？？" visible for mysterious NPCs/dummies, but never pollute labels with generic "アクトレス"
+                            if (!string.Equals(jp, "アクトレス", StringComparison.Ordinal))
+                                bank.ActressByNum[num] = jp;
+                        }
+
+                        if (!isPlaceholderActress && !string.IsNullOrEmpty(num) && !bank.ActressReadingByNum.ContainsKey(num))
                         {
                             string readKey = MsgPackTableReader.ReadCellString(cells, colReading);
                             string readVal = !string.IsNullOrEmpty(readKey) ? ReadMsgJp(actressMsg, readKey, colJp) : string.Empty;
@@ -1489,7 +1663,7 @@ namespace AgaViewer.Core
                                 bank.ActressReadingByNum[num] = readVal;
                         }
 
-                        if (!string.IsNullOrEmpty(num) && !bank.ActressRomaByNum.ContainsKey(num))
+                        if (!isPlaceholderActress && !string.IsNullOrEmpty(num) && !bank.ActressRomaByNum.ContainsKey(num))
                         {
                             string romaKey = MsgPackTableReader.ReadCellString(cells, colRoma);
                             string romaVal = !string.IsNullOrEmpty(romaKey) ? ReadMsgJp(actressMsg, romaKey, colJp) : string.Empty;
@@ -1497,7 +1671,7 @@ namespace AgaViewer.Core
                                 bank.ActressRomaByNum[num] = romaVal;
                         }
 
-                        if (!string.IsNullOrEmpty(num) && !bank.ActressColorByNum.ContainsKey(num) &&
+                        if (!isPlaceholderActress && !string.IsNullOrEmpty(num) && !bank.ActressColorByNum.ContainsKey(num) &&
                             colColor >= 0 && cells != null && colColor < cells.Length &&
                             TryParseRgbCell(cells[colColor], out Color imgCol))
                         {
@@ -1531,17 +1705,30 @@ namespace AgaViewer.Core
                 }
 
                 var costumeDateByHash = new Dictionary<uint, string>();
+                var costumeStyleRows = new List<(uint cosHash, uint partsHash, string partsStr, string styleName)>();
                 var costumeStyleTbl = LoadTable(tableBundle, "assets/costume_style.json.bytes");
                 if (costumeStyleTbl != null)
                 {
                     int csCosCol = costumeStyleTbl.GetColumnIndex("costumeId");
+                    int csPartsCol = costumeStyleTbl.GetColumnIndex("partsId");
+                    int csNameCol = costumeStyleTbl.GetColumnIndex("name");
                     int csRelCol = costumeStyleTbl.GetColumnIndex("releaseAt");
+                    int csPartsJp = partsMsgTbl != null ? partsMsgTbl.GetColumnIndex("jp") : -1;
                     foreach (string key in costumeStyleTbl.RowKeys)
                     {
                         var cells = costumeStyleTbl.GetRowCells(key);
+                        uint cosHash = MsgPackTableReader.ReadCellUInt(cells, csCosCol);
+                        uint partsHash = MsgPackTableReader.ReadCellUInt(cells, csPartsCol);
+                        string partsStr = partsHash == 0u ? MsgPackTableReader.ReadCellString(cells, csPartsCol) : string.Empty;
+                        string styleNameKey = MsgPackTableReader.ReadCellString(cells, csNameCol);
+                        string styleJp = (partsMsgTbl != null && !string.IsNullOrEmpty(styleNameKey))
+                            ? ReadMsgJp(partsMsgTbl, styleNameKey, csPartsJp)
+                            : string.Empty;
+                        if (!string.IsNullOrEmpty(styleJp) && (partsHash != 0u || !string.IsNullOrEmpty(partsStr)))
+                            costumeStyleRows.Add((cosHash, partsHash, partsStr, styleJp));
+
                         string rawDt = MsgPackTableReader.ReadCellString(cells, csRelCol);
                         if (!TryParseGameDate(rawDt, out string ymd, out _)) continue;
-                        uint cosHash = MsgPackTableReader.ReadCellUInt(cells, csCosCol);
                         if (cosHash != 0u)
                             TrySetEarliestDate(costumeDateByHash, cosHash, ymd);
                         else
@@ -1556,15 +1743,16 @@ namespace AgaViewer.Core
                 var equipDateByHash = new Dictionary<uint, string>();
                 CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/equipment_recipe.json.bytes"), "remodelId", "startAt", equipDateByHash);
                 CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/equipment_recipe_change_attribute.json.bytes"), "remodelId", "startAt", equipDateByHash);
-                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/equip_gear_color.json.bytes"), "overridePartsId", "releaseFrom", equipDateByHash);
+                CollectRecipeDatesByHash(equipGearColorTbl, "overridePartsId", "releaseFrom", equipDateByHash);
 
                 var weaponDateByHash = new Dictionary<uint, string>();
                 CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/weapon_recipe.json.bytes"), "remodelId", "startAt", weaponDateByHash);
                 CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/weapon_recipe_change_attribute.json.bytes"), "remodelId", "startAt", weaponDateByHash);
-                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/weapon_gear_color.json.bytes"), "weaponId", "releaseFrom", weaponDateByHash);
-                CollectRecipeDatesByHash(LoadTable(tableBundle, "assets/weapon_gear_color.json.bytes"), "overrideAttachId", "releaseFrom", weaponDateByHash);
+                CollectRecipeDatesByHash(weaponGearColorTbl, "weaponId", "releaseFrom", weaponDateByHash);
+                CollectRecipeDatesByHash(weaponGearColorTbl, "overrideAttachId", "releaseFrom", weaponDateByHash);
 
                 // 2. Costumes (chr1_*) + reverse variant names for non-default Hair & Face
+                var costumeKeyByHash = new Dictionary<uint, string>();
                 if (costumeTbl != null)
                 {
                     int cName = costumeTbl.GetColumnIndex("name");
@@ -1584,13 +1772,27 @@ namespace AgaViewer.Core
                         string faceId = MsgPackTableReader.ReadCellString(cells, cFace);
                         string actressId = MsgPackTableReader.ReadCellString(cells, cAct);
                         string actressNum = ExtractActressNumber(actressId);
+                        if (string.IsNullOrEmpty(actressNum))
+                        {
+                            uint actHash = MsgPackTableReader.ReadCellUInt(cells, cAct);
+                            if (actHash != 0u && bank.ActressByHash.TryGetValue(actHash, out var ah))
+                                actressNum = ah.num;
+                        }
 
-                        bank.CostumeMeta[key] = (jpName, faceId, hairId, actressNum);
+                        bool isPlaceholder = IsPlaceholderCostumeName(jpName);
+                        bank.CostumeMeta[key] = (jpName, faceId, hairId, actressNum, isPlaceholder);
+                        bank.ReferencedCostumes.Add(key);
+                        uint cosHash = MsgPackTableReader.ComputeCrc32(key);
+                        if (!costumeKeyByHash.ContainsKey(cosHash))
+                            costumeKeyByHash[cosHash] = key;
 
-                        if (costumeDateByHash.TryGetValue(MsgPackTableReader.ComputeCrc32(key), out string cosDate))
+                        if (!string.IsNullOrEmpty(hairId)) bank.ReferencedHairs.Add(hairId);
+                        if (!string.IsNullOrEmpty(faceId)) bank.ReferencedFaces.Add(faceId);
+
+                        if (costumeDateByHash.TryGetValue(cosHash, out string cosDate))
                             TrySetEarliestDate(bank.PartReleaseDateByModel, key, cosDate);
 
-                        if (!string.IsNullOrEmpty(jpName))
+                        if (!string.IsNullOrEmpty(jpName) && !isPlaceholder)
                         {
                             if (!string.IsNullOrEmpty(hairId) && !hairId.EndsWith("_01", StringComparison.OrdinalIgnoreCase) && !bank.HairVariantName.ContainsKey(hairId))
                                 bank.HairVariantName[hairId] = jpName;
@@ -1600,28 +1802,20 @@ namespace AgaViewer.Core
                     }
                 }
 
-                // 3. Top & Bottom Gears (arm1_* / leg1_*): avatarparts -> equipment_base -> parts_message
-                if (avatarPartsTbl != null && equipBaseTbl != null && partsMsgTbl != null)
+                // 3. Top & Bottom Gears (arm1_* / leg1_*): avatarparts -> equipment_base + equip_gear_color + tune_equip_*
+                var apModelByHash = new Dictionary<uint, string>();
+                var ebMetaByHash = new Dictionary<uint, (string jpName, string actNum, string actName)>();
+                var ebMetaByPrefix = new Dictionary<string, (string jpName, string actNum, string actName)>(StringComparer.OrdinalIgnoreCase);
+
+                if (equipBaseTbl != null && partsMsgTbl != null)
                 {
-                    int apModel = avatarPartsTbl.GetColumnIndex("modelName");
                     int ebName = equipBaseTbl.GetColumnIndex("name");
                     int ebAct = equipBaseTbl.GetColumnIndex("actressId");
                     int pmJp = partsMsgTbl.GetColumnIndex("jp");
-
-                    foreach (string key in avatarPartsTbl.RowKeys)
+                    foreach (string key in equipBaseTbl.RowKeys)
                     {
-                        if (!key.StartsWith("ea_", StringComparison.OrdinalIgnoreCase) &&
-                            !key.StartsWith("el_", StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        var apCells = avatarPartsTbl.GetRowCells(key);
-                        string modelName = MsgPackTableReader.ReadCellString(apCells, apModel);
-                        if (string.IsNullOrEmpty(modelName) || bank.ModelMeta.ContainsKey(modelName))
-                            continue;
-
                         var ebCells = equipBaseTbl.GetRowCells(key);
                         if (ebCells == null) continue;
-
                         string nameKey = MsgPackTableReader.ReadCellString(ebCells, ebName);
                         string jpName = !string.IsNullOrEmpty(nameKey) ? ReadMsgJp(partsMsgTbl, nameKey, pmJp) : string.Empty;
                         if (string.IsNullOrEmpty(jpName)) continue;
@@ -1633,25 +1827,123 @@ namespace AgaViewer.Core
                             actNum = ah.num;
                             actName = ah.name;
                         }
+                        uint kh = MsgPackTableReader.ComputeCrc32(key);
+                        if (!ebMetaByHash.ContainsKey(kh))
+                            ebMetaByHash[kh] = (jpName, actNum, actName);
 
-                        bank.ModelMeta[modelName] = (jpName, actNum, actName, string.Empty);
-
-                        if (equipDateByHash.TryGetValue(MsgPackTableReader.ComputeCrc32(key), out string eqDate))
-                            TrySetEarliestDate(bank.PartReleaseDateByModel, modelName, eqDate);
-
-                        // Store 2-segment prefix (e.g. arm1_093 -> gear name) for skill_anim_arm_093 labeling
-                        string[] segs = modelName.Split('_');
-                        if (segs.Length >= 2)
+                        // Prefix index (e.g. ea_c039_70 -> ダイコクA/T) for tune_equip_ea_c039_70_* matching
+                        string[] ks = key.Split('_');
+                        if (ks.Length >= 3)
                         {
-                            string p2 = $"{segs[0]}_{segs[1]}";
-                            if (!bank.ModelPrefixMeta.ContainsKey(p2))
-                                bank.ModelPrefixMeta[p2] = (jpName, actName);
+                            string p3 = $"{ks[0]}_{ks[1]}_{ks[2]}";
+                            if (!ebMetaByPrefix.ContainsKey(p3))
+                                ebMetaByPrefix[p3] = (jpName, actNum, actName);
+                        }
+                    }
+                }
+
+                if (avatarPartsTbl != null)
+                {
+                    int apModel = avatarPartsTbl.GetColumnIndex("modelName");
+                    foreach (string key in avatarPartsTbl.RowKeys)
+                    {
+                        var apCells = avatarPartsTbl.GetRowCells(key);
+                        string modelName = MsgPackTableReader.ReadCellString(apCells, apModel);
+                        if (string.IsNullOrEmpty(modelName))
+                            continue;
+
+                        uint kh = MsgPackTableReader.ComputeCrc32(key);
+                        if (!apModelByHash.ContainsKey(kh))
+                            apModelByHash[kh] = modelName;
+
+                        bool isEquip = key.StartsWith("ea_", StringComparison.OrdinalIgnoreCase) ||
+                                       key.StartsWith("el_", StringComparison.OrdinalIgnoreCase);
+                        bool isTuneEquip = !isEquip && (key.StartsWith("tune_equip_ea_", StringComparison.OrdinalIgnoreCase) ||
+                                                        key.StartsWith("tune_equip_el_", StringComparison.OrdinalIgnoreCase));
+                        if (!isEquip && !isTuneEquip)
+                            continue;
+
+                        if (isEquip && ebMetaByHash.TryGetValue(kh, out var eb))
+                        {
+                            bank.ReferencedGears.Add(modelName);
+                            if (!bank.ModelMeta.ContainsKey(modelName))
+                                bank.ModelMeta[modelName] = (eb.jpName, eb.actNum, eb.actName, string.Empty);
+
+                            if (equipDateByHash.TryGetValue(kh, out string eqDate))
+                                TrySetEarliestDate(bank.PartReleaseDateByModel, modelName, eqDate);
+
+                            // Store 2-segment prefix (e.g. arm1_093 -> gear name) for skill_anim_arm_093 labeling
+                            string[] segs = modelName.Split('_');
+                            if (segs.Length >= 2)
+                            {
+                                string p2 = $"{segs[0]}_{segs[1]}";
+                                if (!bank.ModelPrefixMeta.ContainsKey(p2))
+                                    bank.ModelPrefixMeta[p2] = (eb.jpName, eb.actName);
+                            }
+                        }
+                        else if (isTuneEquip)
+                        {
+                            string stripped = key.Substring("tune_equip_".Length);
+                            string[] ks = stripped.Split('_');
+                            string p3 = ks.Length >= 3 ? $"{ks[0]}_{ks[1]}_{ks[2]}" : string.Empty;
+                            bank.ReferencedGears.Add(modelName);
+                            if (!bank.ModelMeta.ContainsKey(modelName) && !string.IsNullOrEmpty(p3) &&
+                                ebMetaByPrefix.TryGetValue(p3, out var teb))
+                            {
+                                bank.ModelMeta[modelName] = (teb.jpName, teb.actNum, teb.actName, "Tuned");
+                            }
+                        }
+                    }
+                }
+
+                // 3b. Resolve costume_style.partsId -> modelName (now that avatarparts + costume_base hashes are ready)
+                for (int i = 0; i < costumeStyleRows.Count; i++)
+                {
+                    var sr = costumeStyleRows[i];
+                    string modelName = string.Empty;
+                    if (sr.partsHash != 0u)
+                    {
+                        if (!apModelByHash.TryGetValue(sr.partsHash, out modelName))
+                            costumeKeyByHash.TryGetValue(sr.partsHash, out modelName);
+                    }
+                    else if (!string.IsNullOrEmpty(sr.partsStr))
+                    {
+                        modelName = sr.partsStr;
+                    }
+                    if (string.IsNullOrEmpty(modelName)) continue;
+
+                    costumeKeyByHash.TryGetValue(sr.cosHash, out string baseCosId);
+                    if (!bank.CostumeStyleByModel.ContainsKey(modelName))
+                        bank.CostumeStyleByModel[modelName] = (baseCosId ?? string.Empty, sr.styleName);
+                    bank.ReferencedCostumes.Add(modelName);
+                }
+
+                // 3c. Gear color variants (equip_gear_color -> equipment_base + avatarparts)
+                if (equipGearColorTbl != null)
+                {
+                    int cEq = equipGearColorTbl.GetColumnIndex("equipId");
+                    int cOv = equipGearColorTbl.GetColumnIndex("overridePartsId");
+                    int cIdx = equipGearColorTbl.GetColumnIndex("index");
+                    foreach (string key in equipGearColorTbl.RowKeys)
+                    {
+                        var cells = equipGearColorTbl.GetRowCells(key);
+                        uint eqHash = MsgPackTableReader.ReadCellUInt(cells, cEq);
+                        uint ovHash = MsgPackTableReader.ReadCellUInt(cells, cOv);
+                        if (eqHash == 0u || ovHash == 0u) continue;
+                        if (!apModelByHash.TryGetValue(ovHash, out string modelName) || string.IsNullOrEmpty(modelName))
+                            continue;
+                        bank.ReferencedGears.Add(modelName);
+                        if (!bank.ModelMeta.ContainsKey(modelName) && ebMetaByHash.TryGetValue(eqHash, out var eb))
+                        {
+                            int colorIdx = MsgPackTableReader.ReadCellInt(cells, cIdx, 1);
+                            bank.ModelMeta[modelName] = (eb.jpName, eb.actNum, eb.actName, $"Color #{Math.Max(1, colorIdx)}");
                         }
                     }
                 }
 
                 // 4. Avatar attachments lookup (attachmentId -> modelName, animationType)
                 var attToModel = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var attToModelByHash = new Dictionary<uint, string>();
                 var animTypeFirstAtt = new Dictionary<int, (string attId, string categoryType)>();
                 if (avatarAttTbl != null)
                 {
@@ -1666,7 +1958,12 @@ namespace AgaViewer.Core
                         var cells = avatarAttTbl.GetRowCells(key);
                         string modelName = MsgPackTableReader.ReadCellString(cells, aaModel);
                         if (!string.IsNullOrEmpty(modelName))
+                        {
                             attToModel[key] = modelName;
+                            uint kh = MsgPackTableReader.ComputeCrc32(key);
+                            if (!attToModelByHash.ContainsKey(kh))
+                                attToModelByHash[kh] = modelName;
+                        }
 
                         int animType = MsgPackTableReader.ReadCellInt(cells, aaAnim, -1);
                         string catType = MsgPackTableReader.ReadCellString(cells, aaCat);
@@ -1683,23 +1980,27 @@ namespace AgaViewer.Core
                         // SP Gear (spa1_*) from spSkill_* rows
                         if (key.StartsWith("spSkill", StringComparison.OrdinalIgnoreCase) &&
                             !string.IsNullOrEmpty(modelName) &&
-                            !bank.ModelMeta.ContainsKey(modelName) &&
                             skillActiveTbl != null && skillMsgTbl != null)
                         {
                             var saCells = skillActiveTbl.GetRowCells(key);
                             if (saCells != null)
                             {
-                                string nk = MsgPackTableReader.ReadCellString(saCells, saName);
-                                string jp = !string.IsNullOrEmpty(nk) ? ReadMsgJp(skillMsgTbl, nk, smJp) : string.Empty;
-                                if (!string.IsNullOrEmpty(jp))
-                                    bank.ModelMeta[modelName] = (jp, string.Empty, string.Empty, "SP");
+                                bank.ReferencedSpGears.Add(modelName);
+                                if (!bank.ModelMeta.ContainsKey(modelName))
+                                {
+                                    string nk = MsgPackTableReader.ReadCellString(saCells, saName);
+                                    string jp = !string.IsNullOrEmpty(nk) ? ReadMsgJp(skillMsgTbl, nk, smJp) : string.Empty;
+                                    if (!string.IsNullOrEmpty(jp))
+                                        bank.ModelMeta[modelName] = (jp, string.Empty, string.Empty, "SP");
+                                }
                             }
                         }
                     }
                 }
 
-                // 5. Shot & Melee Weapons (shw1_* / fiw1_*): weapon_base -> weapon_message
+                // 5. Shot & Melee Weapons (shw1_* / fiw1_*): weapon_base + weapon_gear_color -> weapon_message
                 var weaponInfoByAtt = new Dictionary<string, (string jp, string subtype, string actName)>(StringComparer.OrdinalIgnoreCase);
+                var wbMetaByHash = new Dictionary<uint, (string jpName, string actNum, string actName, string subtype)>();
                 if (weaponBaseTbl != null && weaponMsgTbl != null)
                 {
                     int wbAtt = weaponBaseTbl.GetColumnIndex("attachmentId");
@@ -1730,18 +2031,65 @@ namespace AgaViewer.Core
                             actNum = ah.num;
                             actName = ah.name;
                         }
+                        if (string.IsNullOrEmpty(actNum))
+                        {
+                            // Infer owner from weapon key like ws_pset_c026_04_001_01 / wc_c037_* when actressId is 0
+                            Match cm = Regex.Match(key, @"_c(\d{3})_", RegexOptions.IgnoreCase);
+                            if (cm.Success && bank.ActressByNum.TryGetValue(cm.Groups[1].Value, out string inferredName) &&
+                                !bank.PlaceholderActressNums.Contains(cm.Groups[1].Value))
+                            {
+                                actNum = cm.Groups[1].Value;
+                                actName = inferredName;
+                            }
+                        }
+
+                        uint wHash = MsgPackTableReader.ComputeCrc32(key);
+                        if (!wbMetaByHash.ContainsKey(wHash))
+                            wbMetaByHash[wHash] = (jpName, actNum, actName, subtype);
 
                         if (!weaponInfoByAtt.ContainsKey(attId))
                             weaponInfoByAtt[attId] = (jpName, subtype, actName);
 
                         string modelName = attToModel.TryGetValue(attId, out string mn) ? mn : attId;
+                        bank.ReferencedWeapons.Add(modelName);
                         if (!bank.ModelMeta.ContainsKey(modelName))
                             bank.ModelMeta[modelName] = (jpName, actNum, actName, subtype);
 
-                        if (weaponDateByHash.TryGetValue(MsgPackTableReader.ComputeCrc32(key), out string wDate))
+                        if (weaponDateByHash.TryGetValue(wHash, out string wDate))
                             TrySetEarliestDate(bank.PartReleaseDateByModel, modelName, wDate);
                         else if (weaponDateByHash.TryGetValue(MsgPackTableReader.ComputeCrc32(attId), out string waDate))
                             TrySetEarliestDate(bank.PartReleaseDateByModel, modelName, waDate);
+                    }
+                }
+
+                // 5b. Weapon color variants (weapon_gear_color -> weapon_base + avatarattachment)
+                if (weaponGearColorTbl != null)
+                {
+                    int cWp = weaponGearColorTbl.GetColumnIndex("weaponId");
+                    int cOv = weaponGearColorTbl.GetColumnIndex("overrideAttachId");
+                    int cIdx = weaponGearColorTbl.GetColumnIndex("index");
+                    foreach (string key in weaponGearColorTbl.RowKeys)
+                    {
+                        var cells = weaponGearColorTbl.GetRowCells(key);
+                        uint wpHash = MsgPackTableReader.ReadCellUInt(cells, cWp);
+                        uint ovHash = MsgPackTableReader.ReadCellUInt(cells, cOv);
+                        string ovStr = ovHash == 0u ? MsgPackTableReader.ReadCellString(cells, cOv) : string.Empty;
+                        string modelName = string.Empty;
+                        if (ovHash != 0u)
+                            attToModelByHash.TryGetValue(ovHash, out modelName);
+                        else if (!string.IsNullOrEmpty(ovStr))
+                            attToModel.TryGetValue(ovStr, out modelName);
+                        if (string.IsNullOrEmpty(modelName)) continue;
+
+                        bank.ReferencedWeapons.Add(modelName);
+                        if (!bank.ModelMeta.ContainsKey(modelName) && wbMetaByHash.TryGetValue(wpHash, out var wb))
+                        {
+                            int colorIdx = MsgPackTableReader.ReadCellInt(cells, cIdx, 1);
+                            string tag = !string.IsNullOrEmpty(wb.subtype)
+                                ? $"{wb.subtype} · Color #{Math.Max(1, colorIdx)}"
+                                : $"Color #{Math.Max(1, colorIdx)}";
+                            bank.ModelMeta[modelName] = (wb.jpName, wb.actNum, wb.actName, tag);
+                        }
                     }
                 }
 
@@ -1765,7 +2113,8 @@ namespace AgaViewer.Core
                     else if (attId.StartsWith("spSkill", StringComparison.OrdinalIgnoreCase))
                     {
                         string num = ExtractActressNumber(attId);
-                        string actName = !string.IsNullOrEmpty(num) && bank.ActressByNum.TryGetValue(num, out string an) ? an : string.Empty;
+                        string actName = !string.IsNullOrEmpty(num) && !bank.PlaceholderActressNums.Contains(num) &&
+                                         bank.ActressByNum.TryGetValue(num, out string an) ? an : string.Empty;
                         string skJp = string.Empty;
                         if (skillActiveTbl != null && skillMsgTbl != null)
                         {
@@ -1782,7 +2131,7 @@ namespace AgaViewer.Core
                     }
                 }
 
-                // 7. Accessories message index (ACSRY_MSG_NAME_XXX_YY -> jp) + Actress ownership from accessory_base.json.bytes
+                // 7. Accessories message index (ACSRY_MSG_NAME_XXX_YY -> jp) + Actress ownership & details from accessory_base.json.bytes
                 IndexAccessoryMessageTable(acsMsg1Tbl, "ACSRY_MSG_NAME_", bank.AccessoryMsgByKey);
                 IndexAccessoryMessageTable(acsMsg2Tbl, "ACSRY_MSG2_NAME_", bank.AccessoryMsgByKey);
 
@@ -1791,7 +2140,10 @@ namespace AgaViewer.Core
                     int abAtt = acsBaseTbl.GetColumnIndex("attachmentId");
                     int abAct = acsBaseTbl.GetColumnIndex("actressId");
                     int abName = acsBaseTbl.GetColumnIndex("name");
+                    int abDesc = acsBaseTbl.GetColumnIndex("desc");
                     int abDef = acsBaseTbl.GetColumnIndex("isDefault");
+                    int abHair = acsBaseTbl.GetColumnIndex("hairId");
+                    int abFace = acsBaseTbl.GetColumnIndex("faceId");
                     int am1Jp = acsMsg1Tbl != null ? acsMsg1Tbl.GetColumnIndex("jp") : -1;
                     int am2Jp = acsMsg2Tbl != null ? acsMsg2Tbl.GetColumnIndex("jp") : -1;
 
@@ -1802,11 +2154,21 @@ namespace AgaViewer.Core
                     foreach (string key in acsBaseTbl.RowKeys)
                     {
                         var cells = acsBaseTbl.GetRowCells(key);
-                        string attId = MsgPackTableReader.ReadCellString(cells, abAtt);
-                        string modelName = (!string.IsNullOrEmpty(attId) && attToModel.TryGetValue(attId, out string mn))
-                            ? mn
-                            : string.Empty;
+                        string hairId = MsgPackTableReader.ReadCellString(cells, abHair);
+                        string faceId = MsgPackTableReader.ReadCellString(cells, abFace);
+                        if (!string.IsNullOrEmpty(hairId)) bank.ReferencedHairs.Add(hairId);
+                        if (!string.IsNullOrEmpty(faceId)) bank.ReferencedFaces.Add(faceId);
 
+                        string modelName = string.Empty;
+                        uint attHash = MsgPackTableReader.ReadCellUInt(cells, abAtt);
+                        if (attHash != 0u)
+                            attToModelByHash.TryGetValue(attHash, out modelName);
+                        if (string.IsNullOrEmpty(modelName))
+                        {
+                            string attId = MsgPackTableReader.ReadCellString(cells, abAtt);
+                            if (!string.IsNullOrEmpty(attId))
+                                attToModel.TryGetValue(attId, out modelName);
+                        }
                         if (string.IsNullOrEmpty(modelName))
                         {
                             // Fallback: accessory_XXX_YY(_NNN) -> acs1_XXX_YY
@@ -1817,18 +2179,20 @@ namespace AgaViewer.Core
                         if (string.IsNullOrEmpty(modelName))
                             continue;
 
+                        bank.ReferencedAccessories.Add(modelName);
+
                         // Resolve actress owner (supports string "actress_052_001", uint CRC32 hash, or key suffix)
                         string actNum = string.Empty;
-                        string actStr = MsgPackTableReader.ReadCellString(cells, abAct);
-                        if (!string.IsNullOrEmpty(actStr))
+                        uint actHash = MsgPackTableReader.ReadCellUInt(cells, abAct);
+                        if (actHash != 0u && bank.ActressByHash.TryGetValue(actHash, out var ah))
                         {
-                            actNum = ExtractActressNumber(actStr);
+                            actNum = ah.num;
                         }
                         else
                         {
-                            uint actHash = MsgPackTableReader.ReadCellUInt(cells, abAct);
-                            if (actHash != 0 && bank.ActressByHash.TryGetValue(actHash, out var ah))
-                                actNum = ah.num;
+                            string actStr = MsgPackTableReader.ReadCellString(cells, abAct);
+                            if (!string.IsNullOrEmpty(actStr))
+                                actNum = ExtractActressNumber(actStr);
                         }
                         if (string.IsNullOrEmpty(actNum))
                         {
@@ -1842,7 +2206,7 @@ namespace AgaViewer.Core
                             set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                             acsActressSets[modelName] = set;
                         }
-                        if (!string.IsNullOrEmpty(actNum) && bank.ActressByNum.ContainsKey(actNum))
+                        if (!string.IsNullOrEmpty(actNum) && bank.ActressByNum.ContainsKey(actNum) && !bank.PlaceholderActressNums.Contains(actNum))
                         {
                             set.Add(actNum);
                             int isDef = MsgPackTableReader.ReadCellInt(cells, abDef);
@@ -1860,7 +2224,25 @@ namespace AgaViewer.Core
                                 if (string.IsNullOrEmpty(jp) && acsMsg2Tbl != null) jp = ReadMsgJp(acsMsg2Tbl, nk, am2Jp);
                             }
                             if (!string.IsNullOrEmpty(jp))
+                            {
                                 acsFirstName[modelName] = jp;
+                                if (IsPlaceholderAccessoryName(jp))
+                                    bank.PlaceholderAccessoryModels.Add(modelName);
+                            }
+                        }
+
+                        if (!bank.AccessoryDetailByModel.ContainsKey(modelName))
+                        {
+                            string dk = MsgPackTableReader.ReadCellString(cells, abDesc);
+                            if (!string.IsNullOrEmpty(dk))
+                            {
+                                string djp = acsMsg1Tbl != null ? ReadMsgJp(acsMsg1Tbl, dk, am1Jp) : string.Empty;
+                                if (string.IsNullOrEmpty(djp) && acsMsg2Tbl != null)
+                                    djp = ReadMsgJp(acsMsg2Tbl, dk, am2Jp);
+                                string extracted = ExtractAccessoryDetailHint(djp);
+                                if (!string.IsNullOrEmpty(extracted))
+                                    bank.AccessoryDetailByModel[modelName] = extracted;
+                            }
                         }
                     }
 
@@ -1884,9 +2266,10 @@ namespace AgaViewer.Core
                             ? an
                             : string.Empty;
                         acsFirstName.TryGetValue(modelName, out string jpName);
+                        bank.AccessoryDetailByModel.TryGetValue(modelName, out string detailTag);
 
                         if (!string.IsNullOrEmpty(chosenActNum) || !string.IsNullOrEmpty(jpName))
-                            bank.ModelMeta[modelName] = (jpName ?? string.Empty, chosenActNum, chosenActName, string.Empty);
+                            bank.ModelMeta[modelName] = (jpName ?? string.Empty, chosenActNum, chosenActName, detailTag ?? string.Empty);
                     }
                 }
 
@@ -1904,10 +2287,10 @@ namespace AgaViewer.Core
                         string m1 = MsgPackTableReader.ReadCellString(cells, t1);
                         string m2 = MsgPackTableReader.ReadCellString(cells, t2);
                         string m3 = MsgPackTableReader.ReadCellString(cells, t3);
-                        if (!string.IsNullOrEmpty(m0)) bank.HomeStageTimeLabel[m0] = "Day";
-                        if (!string.IsNullOrEmpty(m1)) bank.HomeStageTimeLabel[m1] = "Evening / Night";
-                        if (!string.IsNullOrEmpty(m2)) bank.HomeStageTimeLabel[m2] = "Late Night";
-                        if (!string.IsNullOrEmpty(m3)) bank.HomeStageTimeLabel[m3] = "Special Time";
+                        if (!string.IsNullOrEmpty(m0)) { bank.HomeStageTimeLabel[m0] = "Day"; bank.ReferencedHomeStages.Add(m0); }
+                        if (!string.IsNullOrEmpty(m1)) { bank.HomeStageTimeLabel[m1] = "Evening / Night"; bank.ReferencedHomeStages.Add(m1); }
+                        if (!string.IsNullOrEmpty(m2)) { bank.HomeStageTimeLabel[m2] = "Late Night"; bank.ReferencedHomeStages.Add(m2); }
+                        if (!string.IsNullOrEmpty(m3)) { bank.HomeStageTimeLabel[m3] = "Special Time"; bank.ReferencedHomeStages.Add(m3); }
                     }
                 }
                 if (photoBgTbl != null && photoBgMsgTbl != null)
@@ -1919,6 +2302,7 @@ namespace AgaViewer.Core
                     {
                         var cells = photoBgTbl.GetRowCells(key);
                         string prefab = MsgPackTableReader.ReadCellString(cells, pPrefab);
+                        if (!string.IsNullOrEmpty(prefab)) bank.ReferencedHomeStages.Add(prefab);
                         string nk = MsgPackTableReader.ReadCellString(cells, pName);
                         if (string.IsNullOrEmpty(prefab) || string.IsNullOrEmpty(nk)) continue;
                         string jp = ReadMsgJp(photoBgMsgTbl, nk, pJp);
@@ -1961,6 +2345,7 @@ namespace AgaViewer.Core
                     int mIdCol = musicTbl.GetColumnIndex("id");
                     int mFileCol = musicTbl.GetColumnIndex("fileName");
                     int mTitleCol = musicTbl.GetColumnIndex("titleName");
+                    int mAlbumCol = musicTbl.GetColumnIndex("albumName");
                     int mJpCol = musicMsgTbl != null ? musicMsgTbl.GetColumnIndex("jp") : -1;
                     foreach (string key in musicTbl.RowKeys)
                     {
@@ -1968,10 +2353,12 @@ namespace AgaViewer.Core
                         string id = MsgPackTableReader.ReadCellString(cells, mIdCol);
                         string fn = MsgPackTableReader.ReadCellString(cells, mFileCol);
                         string tKey = MsgPackTableReader.ReadCellString(cells, mTitleCol);
+                        string aKey = MsgPackTableReader.ReadCellString(cells, mAlbumCol);
                         if (string.IsNullOrEmpty(fn)) fn = id;
                         if (string.IsNullOrEmpty(fn) || bank.BgmMetaByFile.ContainsKey(fn)) continue;
                         string jp = ReadMsgJp(musicMsgTbl, tKey, mJpCol);
-                        bank.BgmMetaByFile[fn] = (id, string.IsNullOrEmpty(jp) ? fn : jp);
+                        string albumJp = ReadMsgJp(musicMsgTbl, aKey, mJpCol);
+                        bank.BgmMetaByFile[fn] = (id, string.IsNullOrEmpty(jp) ? fn : jp, albumJp ?? string.Empty);
                     }
                 }
 
@@ -2035,6 +2422,491 @@ namespace AgaViewer.Core
             {
                 // Unload 50 MB master table bundle immediately after extracting lightweight dictionaries
                 bundles.UnloadBundle(AssetBundleManager.MasterTableBundleFileName, true);
+            }
+        }
+
+        private static readonly Regex PlaceholderCostumeRegex = new Regex(@"^コスチューム(?:_\d+(?:_\d+)?)?$", RegexOptions.Compiled);
+        private static readonly Regex BirthstoneRegex = new Regex(@"(\d{1,2}月)の誕生石「([^」]+)」", RegexOptions.Compiled);
+
+        private static bool IsPlaceholderActressName(string jp)
+        {
+            if (string.IsNullOrWhiteSpace(jp)) return true;
+            string t = jp.Trim();
+            return string.Equals(t, "アクトレス", StringComparison.Ordinal) ||
+                   string.Equals(t, "？？？", StringComparison.Ordinal) ||
+                   string.Equals(t, "???", StringComparison.Ordinal) ||
+                   string.Equals(t, "ダミー", StringComparison.Ordinal) ||
+                   t.IndexOf("dummy", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   t.IndexOf("test", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsPlaceholderCostumeName(string jp)
+        {
+            if (string.IsNullOrWhiteSpace(jp)) return false;
+            return PlaceholderCostumeRegex.IsMatch(jp.Trim());
+        }
+
+        private static bool IsPlaceholderAccessoryName(string jp)
+        {
+            if (string.IsNullOrWhiteSpace(jp)) return false;
+            string t = jp.Trim();
+            return string.Equals(t, "アクセサリー", StringComparison.Ordinal) ||
+                   t.StartsWith("Dbアクセサリー", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ExtractAccessoryDetailHint(string desc)
+        {
+            if (string.IsNullOrWhiteSpace(desc)) return string.Empty;
+            Match bm = BirthstoneRegex.Match(desc);
+            if (bm.Success)
+                return $"{bm.Groups[1].Value} {bm.Groups[2].Value}";
+            if (desc.IndexOf("レプリカ", StringComparison.Ordinal) >= 0)
+                return "レプリカ";
+            return string.Empty;
+        }
+
+        private static bool IsReferencedSpGear(string fileStem, MasterNameBank bank)
+        {
+            if (string.IsNullOrEmpty(fileStem)) return false;
+            if (bank.ReferencedSpGears.Contains(fileStem)) return true;
+            string[] segs = fileStem.Split('_');
+            if (segs.Length >= 3)
+            {
+                string p3 = $"{segs[0]}_{segs[1]}_{segs[2]}";
+                if (bank.ReferencedSpGears.Contains(p3)) return true;
+            }
+            return false;
+        }
+
+        private static void EvaluatePartUnusedStatus(
+            string fileStem,
+            PartCategory cat,
+            bool isOpt,
+            string actressNum,
+            bool isPlaceholderCostume,
+            MasterNameBank bank,
+            out bool isUnused,
+            out string reason)
+        {
+            isUnused = false;
+            reason = string.Empty;
+
+            if (!string.IsNullOrEmpty(actressNum) && bank != null && bank.PlaceholderActressNums.Contains(actressNum))
+            {
+                isUnused = true;
+                reason = "Unimplemented / placeholder actress";
+                return;
+            }
+
+            if (bank == null || !bank.MasterTablesLoaded || isOpt)
+                return;
+
+            switch (cat)
+            {
+                case PartCategory.Body:
+                    if (!bank.ReferencedCostumes.Contains(fileStem))
+                    {
+                        isUnused = true;
+                        reason = "Not referenced in costume_base";
+                    }
+                    else if (isPlaceholderCostume)
+                    {
+                        isUnused = true;
+                        reason = "Dev placeholder costume (not released in dressing room)";
+                    }
+                    break;
+
+                case PartCategory.Face:
+                    if (!bank.ReferencedFaces.Contains(fileStem))
+                    {
+                        isUnused = true;
+                        reason = "Unused face (not paired with any costume/accessory)";
+                    }
+                    break;
+
+                case PartCategory.Hair:
+                    if (!bank.ReferencedHairs.Contains(fileStem))
+                    {
+                        isUnused = true;
+                        reason = "Unused hair (not paired with any costume/accessory)";
+                    }
+                    break;
+
+                case PartCategory.TopGear:
+                case PartCategory.BottomGear:
+                    if (!fileStem.StartsWith("arm0_000", StringComparison.OrdinalIgnoreCase) &&
+                        !fileStem.StartsWith("leg0_000", StringComparison.OrdinalIgnoreCase) &&
+                        !bank.ReferencedGears.Contains(fileStem))
+                    {
+                        isUnused = true;
+                        reason = "Not referenced in equipment_base / gear colors";
+                    }
+                    break;
+
+                case PartCategory.ShotWeapon:
+                case PartCategory.MeleeWeapon:
+                    if (!bank.ReferencedWeapons.Contains(fileStem))
+                    {
+                        isUnused = true;
+                        reason = "Not referenced in weapon_base / weapon colors";
+                    }
+                    break;
+
+                case PartCategory.Accessory:
+                    if (!bank.ReferencedAccessories.Contains(fileStem))
+                    {
+                        isUnused = true;
+                        reason = "Not referenced in accessory_base";
+                    }
+                    else if (bank.PlaceholderAccessoryModels.Contains(fileStem))
+                    {
+                        isUnused = true;
+                        reason = "Internal / placeholder accessory";
+                    }
+                    break;
+
+                case PartCategory.SpGear:
+                    if (!IsReferencedSpGear(fileStem, bank))
+                    {
+                        isUnused = true;
+                        reason = "Not referenced in skillactive";
+                    }
+                    break;
+            }
+        }
+
+        private static bool EvaluateStageUnusedStatus(string stem, string dir, StageCategory cat, MasterNameBank bank)
+        {
+            string s = (stem ?? string.Empty).ToLowerInvariant();
+            if (s.Contains("teststage") || s.Contains("benchmark") || s.Contains("dummy") || s.Contains("dammy") || s.StartsWith("test_", StringComparison.Ordinal))
+                return true;
+
+            if (bank != null && bank.MasterTablesLoaded && cat == StageCategory.HomeRoom)
+            {
+                // Dressing rooms (dstg*) & photo stages have separate loaders; check standard home rooms (hstg1_*) against home_stage + photo_background
+                if (s.StartsWith("hstg1_", StringComparison.Ordinal) && !bank.ReferencedHomeStages.Contains(stem))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsUnusedClipName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string n = name.ToLowerInvariant();
+            return n.Contains("dummy") || n.Contains("dammy") || n.StartsWith("test_", StringComparison.Ordinal) || n.Contains("_999_");
+        }
+
+        private static string StripTrailingParenId(string displayName)
+        {
+            if (string.IsNullOrEmpty(displayName)) return string.Empty;
+            int close = displayName.LastIndexOf(')');
+            if (close != displayName.Length - 1) return displayName.Trim();
+            int open = displayName.LastIndexOf(" (", close, StringComparison.Ordinal);
+            return open > 0 ? displayName.Substring(0, open).Trim() : displayName.Trim();
+        }
+
+        private static string InsertTagBeforeTrailingParen(string displayName, string tag)
+        {
+            if (string.IsNullOrEmpty(displayName) || string.IsNullOrEmpty(tag)) return displayName;
+            string bracketed = $" [{tag}]";
+            if (displayName.IndexOf(bracketed, StringComparison.OrdinalIgnoreCase) >= 0)
+                return displayName;
+
+            int close = displayName.LastIndexOf(')');
+            if (close == displayName.Length - 1)
+            {
+                int open = displayName.LastIndexOf(" (", close, StringComparison.Ordinal);
+                if (open > 0)
+                    return displayName.Substring(0, open) + bracketed + displayName.Substring(open);
+            }
+            return displayName + bracketed;
+        }
+
+        private static string AddStatusBadgeToPartDisplay(IndexedPart p, string badge)
+        {
+            if (p == null || string.IsNullOrEmpty(p.displayName)) return p?.displayName ?? string.Empty;
+            if (p.displayName.IndexOf("[DUMMY]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                p.displayName.IndexOf("[UNUSED]", StringComparison.OrdinalIgnoreCase) >= 0)
+                return p.displayName;
+
+            string prefix = !string.IsNullOrEmpty(p.actressName) ? p.actressName + " — " : null;
+            if (prefix != null && p.displayName.StartsWith(prefix, StringComparison.Ordinal))
+                return prefix + badge + " " + p.displayName.Substring(prefix.Length);
+            return badge + " " + p.displayName;
+        }
+
+        private static void ResolveDuplicatePartIds(List<IndexedPart> parts)
+        {
+            if (parts == null || parts.Count < 2) return;
+            var byId = new Dictionary<string, List<IndexedPart>>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < parts.Count; i++)
+            {
+                var p = parts[i];
+                if (p == null || string.IsNullOrEmpty(p.partId)) continue;
+                if (!byId.TryGetValue(p.partId, out var list))
+                {
+                    list = new List<IndexedPart>(2);
+                    byId[p.partId] = list;
+                }
+                list.Add(p);
+            }
+
+            foreach (var kv in byId)
+            {
+                var list = kv.Value;
+                if (list.Count < 2) continue;
+
+                // Prefer subfolder prefabs (e.g. hd/avatar/parts/spa_001_01/spa1_001_01.prefab) over legacy root prefabs (hd/avatar/parts/spa1_001_01.prefab)
+                bool hasSubfolder = false;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    string ap = (list[i].assetPath ?? string.Empty).Replace('\\', '/');
+                    int idx = ap.IndexOf("/avatar/parts/", StringComparison.OrdinalIgnoreCase);
+                    if (idx >= 0 && ap.IndexOf('/', idx + "/avatar/parts/".Length) >= 0)
+                    {
+                        hasSubfolder = true;
+                        break;
+                    }
+                }
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var p = list[i];
+                    string ap = (p.assetPath ?? string.Empty).Replace('\\', '/');
+                    int idx = ap.IndexOf("/avatar/parts/", StringComparison.OrdinalIgnoreCase);
+                    bool isSub = idx >= 0 && ap.IndexOf('/', idx + "/avatar/parts/".Length) >= 0;
+
+                    if (hasSubfolder && !isSub)
+                    {
+                        p.isUnusedInGame = true;
+                        if (string.IsNullOrEmpty(p.unusedReason))
+                            p.unusedReason = "Legacy duplicate prefab";
+                        p.displayName = AddStatusBadgeToPartDisplay(p, "[UNUSED]");
+                        p.displayName = InsertTagBeforeTrailingParen(p.displayName, "Legacy");
+                    }
+                    else if (!hasSubfolder && i > 0)
+                    {
+                        p.displayName = InsertTagBeforeTrailingParen(p.displayName, $"Dup #{i + 1}");
+                    }
+                }
+            }
+        }
+
+        private static void DisambiguateDuplicatePartLabels(List<IndexedPart> parts)
+        {
+            if (parts == null || parts.Count < 2) return;
+
+            var groups = new Dictionary<string, List<IndexedPart>>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < parts.Count; i++)
+            {
+                var p = parts[i];
+                if (p == null || p.isOptionalPart) continue;
+                string baseLabel = StripTrailingParenId(p.displayName);
+                string gKey = $"{(int)p.category}|{p.actressId ?? string.Empty}|{baseLabel}";
+                if (!groups.TryGetValue(gKey, out var list))
+                {
+                    list = new List<IndexedPart>(2);
+                    groups[gKey] = list;
+                }
+                list.Add(p);
+            }
+
+            foreach (var kv in groups)
+            {
+                var list = kv.Value;
+                if (list.Count < 2) continue;
+
+                // 1. For Bodies, try distinguishing by paired Hair or Face variant if unique across the group
+                if (list[0].category == PartCategory.Body)
+                {
+                    var hairTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    bool allHairDistinct = true;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        string h = list[i].defaultHairId ?? string.Empty;
+                        if (string.IsNullOrEmpty(h) || !hairTags.Add(h))
+                        {
+                            allHairDistinct = false;
+                            break;
+                        }
+                    }
+                    if (allHairDistinct)
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            string[] hs = list[i].defaultHairId.Split('_');
+                            string hNum = hs.Length >= 3 ? hs[2] : list[i].defaultHairId;
+                            list[i].displayName = InsertTagBeforeTrailingParen(list[i].displayName, $"Hair #{hNum}");
+                        }
+                        continue;
+                    }
+                }
+
+                // 2. Try distinguishing by the differing numeric segment in partId (e.g. Cos #15 vs Cos #33, Var #01 vs Var #02, Model #180 vs #196)
+                string[] candidateTags = BuildDistinctPartIdTags(list);
+                if (candidateTags != null)
+                {
+                    for (int i = 0; i < list.Count; i++)
+                        list[i].displayName = InsertTagBeforeTrailingParen(list[i].displayName, candidateTags[i]);
+                    continue;
+                }
+
+                // 3. Guaranteed fallback: #1, #2, ...
+                for (int i = 0; i < list.Count; i++)
+                    list[i].displayName = InsertTagBeforeTrailingParen(list[i].displayName, $"#{i + 1}");
+            }
+        }
+
+        private static string[] BuildDistinctPartIdTags(List<IndexedPart> list)
+        {
+            int n = list.Count;
+            string[][] split = new string[n][];
+            int minSegs = int.MaxValue;
+            for (int i = 0; i < n; i++)
+            {
+                split[i] = (list[i].partId ?? string.Empty).Split('_');
+                if (split[i].Length < minSegs) minSegs = split[i].Length;
+            }
+            if (minSegs < 2) return null;
+
+            // Find the most informative segment index that is unique across all items in the group
+            for (int segIdx = minSegs - 1; segIdx >= 1; segIdx--)
+            {
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                bool allUnique = true;
+                for (int i = 0; i < n; i++)
+                {
+                    if (!seen.Add(split[i][segIdx]))
+                    {
+                        allUnique = false;
+                        break;
+                    }
+                }
+                if (!allUnique) continue;
+
+                string prefix;
+                PartCategory cat = list[0].category;
+                if (cat == PartCategory.Body)
+                    prefix = segIdx == 2 ? "Cos #" : "Var #";
+                else if (cat == PartCategory.Accessory)
+                    prefix = segIdx >= 2 ? "Var #" : "ID #";
+                else
+                    prefix = segIdx == 1 ? "Model #" : "Var #";
+
+                string[] res = new string[n];
+                for (int i = 0; i < n; i++)
+                    res[i] = prefix + split[i][segIdx];
+                return res;
+            }
+
+            return null;
+        }
+
+        private static void DisambiguateDuplicateStageLabels(List<IndexedStage> stages)
+        {
+            if (stages == null || stages.Count < 2) return;
+            var groups = new Dictionary<string, List<IndexedStage>>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < stages.Count; i++)
+            {
+                var st = stages[i];
+                if (st == null) continue;
+                string baseLabel = StripTrailingParenId(st.displayName);
+                if (!groups.TryGetValue(baseLabel, out var list))
+                {
+                    list = new List<IndexedStage>(2);
+                    groups[baseLabel] = list;
+                }
+                list.Add(st);
+            }
+
+            foreach (var kv in groups)
+            {
+                var list = kv.Value;
+                if (list.Count < 2) continue;
+                for (int i = 0; i < list.Count; i++)
+                    list[i].displayName = InsertTagBeforeTrailingParen(list[i].displayName, $"#{i + 1}");
+            }
+        }
+
+        private static void DisambiguateDuplicateClipBundleLabels(List<IndexedClipBundle> clips)
+        {
+            if (clips == null || clips.Count < 2) return;
+            var groups = new Dictionary<string, List<IndexedClipBundle>>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < clips.Count; i++)
+            {
+                var cb = clips[i];
+                if (cb == null) continue;
+                string baseLabel = StripTrailingParenId(cb.displayName);
+                if (!groups.TryGetValue(baseLabel, out var list))
+                {
+                    list = new List<IndexedClipBundle>(2);
+                    groups[baseLabel] = list;
+                }
+                list.Add(cb);
+            }
+
+            foreach (var kv in groups)
+            {
+                var list = kv.Value;
+                if (list.Count < 2) continue;
+                for (int i = 0; i < list.Count; i++)
+                    list[i].displayName = InsertTagBeforeTrailingParen(list[i].displayName, $"#{i + 1}");
+            }
+        }
+
+        private static void DisambiguateDuplicateBgmLabels(List<IndexedBgmTrack> tracks, MasterNameBank bank)
+        {
+            if (tracks == null || tracks.Count < 2) return;
+            var groups = new Dictionary<string, List<IndexedBgmTrack>>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < tracks.Count; i++)
+            {
+                var tr = tracks[i];
+                if (tr == null) continue;
+                string baseLabel = StripTrailingParenId(tr.displayName);
+                if (!groups.TryGetValue(baseLabel, out var list))
+                {
+                    list = new List<IndexedBgmTrack>(2);
+                    groups[baseLabel] = list;
+                }
+                list.Add(tr);
+            }
+
+            foreach (var kv in groups)
+            {
+                var list = kv.Value;
+                if (list.Count < 2) continue;
+
+                // Try informative hint from music.id or music.albumName first
+                var usedTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string[] hints = new string[list.Count];
+                bool allDistinct = true;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var tr = list[i];
+                    string id = (tr.bgmId ?? string.Empty).ToLowerInvariant();
+                    string album = (bank != null && bank.BgmMetaByFile.TryGetValue(tr.fileName, out var m)) ? (m.album ?? string.Empty) : string.Empty;
+                    string hint = string.Empty;
+                    if (id.Contains("_sp_")) hint = "SP Ver";
+                    else if (id.Contains("short")) hint = "Short Ver";
+                    else if (id.Contains("battle")) hint = "Battle Ver";
+                    else if (album.Contains("サウンドトラック")) hint = "OST";
+                    else if (album.Contains("より")) hint = "Collab Ver";
+                    else if (!string.IsNullOrEmpty(album)) hint = album.Length > 18 ? album.Substring(0, 18) + "…" : album;
+
+                    if (string.IsNullOrEmpty(hint) || !usedTags.Add(hint))
+                    {
+                        allDistinct = false;
+                        break;
+                    }
+                    hints[i] = hint;
+                }
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    string tag = allDistinct ? hints[i] : $"Ver #{i + 1}";
+                    list[i].displayName = InsertTagBeforeTrailingParen(list[i].displayName, tag);
+                }
             }
         }
 
@@ -2346,11 +3218,16 @@ namespace AgaViewer.Core
                     PartsByCategory[p.category] = list;
                 }
                 list.Add(p);
-                if (!PartById.ContainsKey(p.partId))
+                if (!PartById.TryGetValue(p.partId, out var existing) ||
+                    ((existing.isUnusedInGame || existing.isUnimplemented) && !p.isUnusedInGame && !p.isUnimplemented))
+                {
                     PartById[p.partId] = p;
-                if (p.category == PartCategory.Face && !string.IsNullOrEmpty(p.actressId) && !_firstFaceByActress.ContainsKey(p.actressId))
+                }
+                if (p.category == PartCategory.Face && !string.IsNullOrEmpty(p.actressId) &&
+                    (!_firstFaceByActress.TryGetValue(p.actressId, out var ef) || ((ef.isUnusedInGame || ef.isUnimplemented) && !p.isUnusedInGame && !p.isUnimplemented)))
                     _firstFaceByActress[p.actressId] = p;
-                else if (p.category == PartCategory.Hair && !string.IsNullOrEmpty(p.actressId) && !_firstHairByActress.ContainsKey(p.actressId))
+                else if (p.category == PartCategory.Hair && !string.IsNullOrEmpty(p.actressId) &&
+                    (!_firstHairByActress.TryGetValue(p.actressId, out var eh) || ((eh.isUnusedInGame || eh.isUnimplemented) && !p.isUnusedInGame && !p.isUnimplemented)))
                     _firstHairByActress[p.actressId] = p;
             }
 

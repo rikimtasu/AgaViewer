@@ -87,9 +87,21 @@ namespace AgaViewer.Core
                 return true;
             }
 
-            // Known COLOPL/AGA placeholder body/model IDs
+            // Known COLOPL/AGA placeholder body/model IDs (including *_999_* mannequin textures/materials/meshes)
             if (n.StartsWith("chr0_000", StringComparison.Ordinal) ||
                 n.StartsWith("chr1_000", StringComparison.Ordinal) ||
+                n.StartsWith("chr1_999", StringComparison.Ordinal) ||
+                n.StartsWith("fce1_999", StringComparison.Ordinal) ||
+                n.StartsWith("hir1_999", StringComparison.Ordinal) ||
+                n.StartsWith("arm1_999", StringComparison.Ordinal) ||
+                n.StartsWith("leg1_999", StringComparison.Ordinal) ||
+                n.StartsWith("shw1_999", StringComparison.Ordinal) ||
+                n.StartsWith("fiw1_999", StringComparison.Ordinal) ||
+                n.StartsWith("spa1_999", StringComparison.Ordinal) ||
+                n.StartsWith("spa2_999", StringComparison.Ordinal) ||
+                n.StartsWith("acs1_999", StringComparison.Ordinal) ||
+                n.Contains("_999_01") ||
+                n.Contains("skilltest") ||
                 n.Contains("dummymodel") || n.Contains("dummy_model"))
                 return true;
 

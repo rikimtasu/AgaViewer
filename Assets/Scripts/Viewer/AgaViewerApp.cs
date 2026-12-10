@@ -51,8 +51,12 @@ namespace AgaViewer.Viewer
                 {
                     var body = Assembler?.CurrentBody;
                     if (body == null) return $"#{Id}";
-                    string nm = !string.IsNullOrEmpty(body.actressName) ? body.actressName : body.partId;
-                    if (nm.Length > 7) nm = nm.Substring(0, 7);
+                    // Truncating a partId (chr1_052_18_001 -> chr1_05) made it unidentifiable; only trim long actress names.
+                    string nm;
+                    if (!string.IsNullOrEmpty(body.actressName))
+                        nm = body.actressName.Length > 10 ? body.actressName.Substring(0, 10) + "…" : body.actressName;
+                    else
+                        nm = body.partId ?? "?";
                     return $"#{Id} {nm}";
                 }
             }
@@ -91,6 +95,7 @@ namespace AgaViewer.Viewer
             public string AssetPath;
             public ClipLabelInfo Info;
             public string SearchKey;
+            public bool IsUnused;
         }
 
         private sealed class CachedClipPack
@@ -99,6 +104,7 @@ namespace AgaViewer.Viewer
             public string PackHeader;
             public string GroupName;
             public bool IsSingle;
+            public bool IsUnused;
             public List<CachedClipEntry> Clips = new List<CachedClipEntry>();
             public List<CachedClipEntry> VisibleClips = new List<CachedClipEntry>();
         }
@@ -110,6 +116,7 @@ namespace AgaViewer.Viewer
             public string GroupKey;
             public string Label;
             public bool IsExpanded;
+            public bool HasUnused;
             public IndexedPart Part;
         }
 
@@ -119,6 +126,7 @@ namespace AgaViewer.Viewer
             public int PackIndex;
             public string HeaderLabel;
             public bool IsExpanded;
+            public bool IsUnused;
             public CachedClipEntry Entry;
         }
 
@@ -128,6 +136,7 @@ namespace AgaViewer.Viewer
             public string GroupKey;
             public string Label;
             public bool IsExpanded;
+            public bool HasUnused;
             public IndexedStage Stage;
         }
 
@@ -319,7 +328,27 @@ namespace AgaViewer.Viewer
             ActressName = 1
         }
 
+        private enum UsageFilterMode
+        {
+            All = 0,
+            InGameOnly = 1,
+            UnusedOnly = 2
+        }
+
+        private static readonly Color UnusedContentColor = new Color(1.00f, 0.80f, 0.34f, 1f);
+        private static readonly Color DummyContentColor  = new Color(0.96f, 0.48f, 0.46f, 1f);
+        private static readonly Color UnusedHeaderColor  = new Color(0.96f, 0.88f, 0.62f, 1f);
+
         private PartSortMode _partSortMode = PartSortMode.Default;
+        private UsageFilterMode _partUsageFilter = UsageFilterMode.All;
+        private int _totalCategoryUnused;
+        private int _totalCategoryDummy;
+        private bool _stageOnlyUnused;
+        private int _totalUnusedStages;
+        private bool _clipOnlyUnused;
+        private int _totalUnusedClipPacks;
+        private bool _bgmOnlyUnused;
+        private int _totalUnusedBgm;
         private bool _partSortDescending = false;
         private string _partIpFilter = string.Empty;
         private string _partSubFilter = string.Empty;
@@ -393,6 +422,7 @@ namespace AgaViewer.Viewer
 
         private readonly List<CachedClipPack> _allClipPacks = new List<CachedClipPack>();
         private readonly List<CachedClipPack> _filteredClipPacks = new List<CachedClipPack>();
+        private readonly Dictionary<string, CachedClipPack> _clipPackByBundle = new Dictionary<string, CachedClipPack>(StringComparer.OrdinalIgnoreCase);
         private readonly List<VirtualClipRow> _virtualClipRows = new List<VirtualClipRow>();
         private bool _clipsDirty = true;
 
@@ -1294,6 +1324,12 @@ namespace AgaViewer.Viewer
 
             foreach (var b in bodies)
             {
+                if (!b.isOptionalPart && !b.isUnimplemented && !b.isUnusedInGame &&
+                    !string.IsNullOrEmpty(b.actressId) && !usedActresses.Contains(b.actressId))
+                    return b;
+            }
+            foreach (var b in bodies)
+            {
                 if (!b.isOptionalPart && !string.IsNullOrEmpty(b.actressId) && !usedActresses.Contains(b.actressId))
                     return b;
             }
@@ -1375,6 +1411,7 @@ namespace AgaViewer.Viewer
         private void BuildClipLabelCache()
         {
             _allClipPacks.Clear();
+            _clipPackByBundle.Clear();
             if (_catalog == null) return;
 
             foreach (var cb in _catalog.ClipBundles)
@@ -1391,24 +1428,44 @@ namespace AgaViewer.Viewer
                     BundleFile = cb.bundleFile,
                     GroupName = cb.groupName,
                     PackHeader = packHeader,
-                    IsSingle = cb.clipPaths.Length == 1
+                    IsSingle = cb.clipPaths.Length == 1,
+                    IsUnused = cb.isUnusedInGame
                 };
 
                 for (int i = 0; i < cb.clipPaths.Length; i++)
                 {
                     string cp = cb.clipPaths[i];
                     ClipLabelInfo info = AnimationLabeler.Describe(cp);
+                    string searchExtra = cb.isUnusedInGame ? " [UNUSED] unused" : string.Empty;
                     pack.Clips.Add(new CachedClipEntry
                     {
                         BundleFile = cb.bundleFile,
                         AssetPath = cp,
                         Info = info,
-                        SearchKey = info.DisplayLabel + " " + packHeader + " " + cb.groupName
+                        IsUnused = cb.isUnusedInGame,
+                        SearchKey = info.DisplayLabel + " " + packHeader + " " + cb.groupName + searchExtra
                     });
                 }
 
                 _allClipPacks.Add(pack);
+                if (!string.IsNullOrEmpty(cb.bundleFile) && !_clipPackByBundle.ContainsKey(cb.bundleFile))
+                    _clipPackByBundle.Add(cb.bundleFile, pack);
             }
+        }
+
+        /// <summary>
+        /// Catalog-resolved pack name (weapon type / actress / pack id) for the bundle the current clip was loaded from.
+        /// </summary>
+        private string DescribeCurrentClipPack(AvatarAnimationPlayer player)
+        {
+            if (player == null || string.IsNullOrEmpty(player.CurrentClipBundleFile)) return string.Empty;
+            if (!_clipPackByBundle.TryGetValue(player.CurrentClipBundleFile, out var pack) || pack == null) return string.Empty;
+            string header = pack.PackHeader ?? string.Empty;
+            bool headerHasUnused = header.IndexOf("[UNUSED]", StringComparison.OrdinalIgnoreCase) >= 0;
+            string unused = pack.IsUnused && !headerHasUnused ? " [UNUSED]" : string.Empty;
+            // Single-clip packs: header is just the clip label again, so only surface the unused status.
+            if (pack.IsSingle || string.IsNullOrEmpty(header)) return unused;
+            return $"  — {header}{unused}";
         }
 
         private static bool IsEyeglassesAccessory(IndexedPart p)
@@ -1475,6 +1532,13 @@ namespace AgaViewer.Viewer
         {
             if (p == null) return false;
 
+            // Usage filter (All / In-Game Only / Unused & Dummy Only)
+            bool isNotUsedInGame = p.isUnimplemented || p.isUnusedInGame;
+            if (_partUsageFilter == UsageFilterMode.InGameOnly && isNotUsedInGame)
+                return false;
+            if (_partUsageFilter == UsageFilterMode.UnusedOnly && !isNotUsedInGame)
+                return false;
+
             // IP / Franchise filter
             if (!string.IsNullOrEmpty(_partIpFilter))
             {
@@ -1526,6 +1590,8 @@ namespace AgaViewer.Viewer
             _virtualPartRows.Clear();
             _availablePartIps.Clear();
             _totalCategoryParts = 0;
+            _totalCategoryUnused = 0;
+            _totalCategoryDummy = 0;
             _visibleActressGroupCount = 0;
 
             if (_catalog == null || !_catalog.PartsByCategory.TryGetValue(_selectedCategory, out var list))
@@ -1545,6 +1611,8 @@ namespace AgaViewer.Viewer
                 var p = list[i];
                 if (p.isOptionalPart) continue;
                 _totalCategoryParts++;
+                if (p.isUnimplemented) _totalCategoryDummy++;
+                else if (p.isUnusedInGame) _totalCategoryUnused++;
 
                 string ipNameForList = AgaCatalog.GetActressIpGroup(p.actressId, out int ipOrdForList);
                 if (!ipSet.ContainsKey(ipNameForList))
@@ -1567,7 +1635,9 @@ namespace AgaViewer.Viewer
                     (!string.IsNullOrEmpty(p.actressReading) && p.actressReading.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0) ||
                     (!string.IsNullOrEmpty(p.actressRoma) && p.actressRoma.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0) ||
                     (!string.IsNullOrEmpty(p.releaseDate) && p.releaseDate.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                    (!string.IsNullOrEmpty(p.subTag) && p.subTag.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0))
+                    (!string.IsNullOrEmpty(p.subTag) && p.subTag.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrEmpty(p.unusedReason) && p.unusedReason.IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    ((p.isUnusedInGame || p.isUnimplemented) && "unused".IndexOf(_partSearch, StringComparison.OrdinalIgnoreCase) >= 0))
                 {
                     _filteredParts.Add(p);
                 }
@@ -1600,7 +1670,7 @@ namespace AgaViewer.Viewer
             }
 
             // Group parts in 2 levels: IP / Franchise -> Actress -> Parts (with Eyeglasses pinned at top under Acc)
-            var groups = new Dictionary<string, (string title, string sortName, string ipGroup, int ipOrder, List<IndexedPart> items)>(StringComparer.OrdinalIgnoreCase);
+            var groups = new Dictionary<string, (string title, string sortName, string ipGroup, int ipOrder, List<IndexedPart> items, int unusedCount)>(StringComparer.OrdinalIgnoreCase);
             var orderedKeys = new List<string>();
             for (int i = 0; i < _filteredParts.Count; i++)
             {
@@ -1618,11 +1688,16 @@ namespace AgaViewer.Viewer
                     ipOrd = isGlasses ? -1 : (gk == "_shared" ? 99 : 0);
                     if (!isGlasses && gk != "_shared")
                         ipName = AgaCatalog.GetActressIpGroup(p.actressId, out ipOrd);
-                    bucket = (title, sortName, ipName, ipOrd, new List<IndexedPart>());
+                    bucket = (title, sortName, ipName, ipOrd, new List<IndexedPart>(), 0);
                     groups[gk] = bucket;
                     orderedKeys.Add(gk);
                 }
                 bucket.items.Add(p);
+                if (p.isUnusedInGame || p.isUnimplemented)
+                {
+                    bucket.unusedCount++;
+                    groups[gk] = bucket;
+                }
             }
 
             // Sort items within each actress group
@@ -1633,7 +1708,7 @@ namespace AgaViewer.Viewer
             }
 
             // Organize actress groups under their IP buckets
-            var ipBuckets = new Dictionary<string, (int order, List<string> actressKeys, int partCount)>(StringComparer.OrdinalIgnoreCase);
+            var ipBuckets = new Dictionary<string, (int order, List<string> actressKeys, int partCount, int unusedCount)>(StringComparer.OrdinalIgnoreCase);
             var ipOrderList = new List<string>();
             for (int g = 0; g < orderedKeys.Count; g++)
             {
@@ -1641,12 +1716,13 @@ namespace AgaViewer.Viewer
                 var b = groups[gk];
                 if (!ipBuckets.TryGetValue(b.ipGroup, out var ipb))
                 {
-                    ipb = (b.ipOrder, new List<string>(), 0);
+                    ipb = (b.ipOrder, new List<string>(), 0, 0);
                     ipBuckets[b.ipGroup] = ipb;
                     ipOrderList.Add(b.ipGroup);
                 }
                 ipb.actressKeys.Add(gk);
                 ipb.partCount += b.items.Count;
+                ipb.unusedCount += b.unusedCount;
                 ipBuckets[b.ipGroup] = ipb;
             }
 
@@ -1661,8 +1737,10 @@ namespace AgaViewer.Viewer
                 : null;
 
             _visibleActressGroupCount = orderedKeys.Count;
-            bool hasFilter = !string.IsNullOrEmpty(_partIpFilter) || !string.IsNullOrEmpty(_partSubFilter);
-            bool autoExpandAll = hasSearch || activeActressKey != null || orderedKeys.Count == 1 || (hasFilter && orderedKeys.Count <= 3);
+            bool hasFilter = !string.IsNullOrEmpty(_partIpFilter) || !string.IsNullOrEmpty(_partSubFilter) || _partUsageFilter != UsageFilterMode.All;
+            bool autoExpandAll = hasSearch || activeActressKey != null || orderedKeys.Count == 1 ||
+                                 (_partUsageFilter == UsageFilterMode.UnusedOnly && orderedKeys.Count <= 12) ||
+                                 (hasFilter && orderedKeys.Count <= 3);
 
             for (int ipIdx = 0; ipIdx < ipOrderList.Count; ipIdx++)
             {
@@ -1691,13 +1769,15 @@ namespace AgaViewer.Viewer
 
                 if (!skipIpHeader)
                 {
+                    string ipUnusedTag = ipb.unusedCount > 0 ? $" · {ipb.unusedCount} unused" : string.Empty;
                     _virtualPartRows.Add(new VirtualPartRow
                     {
                         IsIpHeader = true,
                         IsHeader = true,
                         GroupKey = ipName,
                         IsExpanded = ipExpanded,
-                        Label = $"{(ipExpanded ? "▼ " : "▶ ")}[{ipName}]  ({ipb.actressKeys.Count} · {ipb.partCount})"
+                        HasUnused = ipb.unusedCount > 0,
+                        Label = $"{(ipExpanded ? "▼ " : "▶ ")}[{ipName}]  ({ipb.actressKeys.Count} · {ipb.partCount}{ipUnusedTag})"
                     });
                 }
 
@@ -1709,6 +1789,7 @@ namespace AgaViewer.Viewer
                     var bucket = groups[gk];
                     bool expanded = autoExpandAll || _expandedActressGroups.Contains(gk);
                     string indent = skipIpHeader ? "" : "  ";
+                    string actUnusedTag = bucket.unusedCount > 0 ? $" · {bucket.unusedCount} unused" : string.Empty;
 
                     _virtualPartRows.Add(new VirtualPartRow
                     {
@@ -1716,7 +1797,8 @@ namespace AgaViewer.Viewer
                         IsHeader = true,
                         GroupKey = gk,
                         IsExpanded = expanded,
-                        Label = $"{indent}{(expanded ? "▼ " : "▶ ")}{bucket.title} ({bucket.items.Count})"
+                        HasUnused = bucket.unusedCount > 0,
+                        Label = $"{indent}{(expanded ? "▼ " : "▶ ")}{bucket.title} ({bucket.items.Count}{actUnusedTag})"
                     });
 
                     if (expanded)
@@ -1744,6 +1826,7 @@ namespace AgaViewer.Viewer
         {
             _filteredClipPacks.Clear();
             _virtualClipRows.Clear();
+            _totalUnusedClipPacks = 0;
             bool hasSearch = !string.IsNullOrEmpty(_clipSearch);
 
             string activeActressName = null;
@@ -1757,6 +1840,8 @@ namespace AgaViewer.Viewer
             for (int i = 0; i < _allClipPacks.Count; i++)
             {
                 var pack = _allClipPacks[i];
+                if (pack.IsUnused) _totalUnusedClipPacks++;
+                if (_clipOnlyUnused && !pack.IsUnused) continue;
                 pack.VisibleClips.Clear();
 
                 for (int c = 0; c < pack.Clips.Count; c++)
@@ -1797,6 +1882,7 @@ namespace AgaViewer.Viewer
                     {
                         IsPackHeader = false,
                         PackIndex = i,
+                        IsUnused = pack.IsUnused,
                         Entry = pack.VisibleClips[0]
                     });
                 }
@@ -1808,6 +1894,7 @@ namespace AgaViewer.Viewer
                         IsPackHeader = true,
                         PackIndex = i,
                         IsExpanded = expanded,
+                        IsUnused = pack.IsUnused,
                         HeaderLabel = (expanded ? "▼ " : "▶ ") + pack.PackHeader + $" [{pack.VisibleClips.Count}]"
                     });
                     if (expanded)
@@ -1818,6 +1905,7 @@ namespace AgaViewer.Viewer
                             {
                                 IsPackHeader = false,
                                 PackIndex = i,
+                                IsUnused = pack.IsUnused,
                                 Entry = pack.VisibleClips[c]
                             });
                         }
@@ -1878,15 +1966,19 @@ namespace AgaViewer.Viewer
         private void RebuildFilteredBgmList()
         {
             _filteredBgmIndices.Clear();
+            _totalUnusedBgm = 0;
             if (_catalog != null && _catalog.BgmTracks != null)
             {
                 bool hasSearch = !string.IsNullOrEmpty(_bgmSearch);
                 for (int i = 0; i < _catalog.BgmTracks.Count; i++)
                 {
                     var tr = _catalog.BgmTracks[i];
+                    if (tr.isUnusedInGame) _totalUnusedBgm++;
+                    if (_bgmOnlyUnused && !tr.isUnusedInGame) continue;
                     if (!hasSearch ||
                         tr.displayName.IndexOf(_bgmSearch, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        tr.fileName.IndexOf(_bgmSearch, StringComparison.OrdinalIgnoreCase) >= 0)
+                        tr.fileName.IndexOf(_bgmSearch, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        (tr.isUnusedInGame && "unused".IndexOf(_bgmSearch, StringComparison.OrdinalIgnoreCase) >= 0))
                     {
                         _filteredBgmIndices.Add(i);
                     }
@@ -1899,6 +1991,7 @@ namespace AgaViewer.Viewer
         {
             _filteredStages.Clear();
             _virtualStageRows.Clear();
+            _totalUnusedStages = 0;
             if (_catalog == null || _catalog.Stages == null)
             {
                 _stagesDirty = false;
@@ -1919,6 +2012,10 @@ namespace AgaViewer.Viewer
                 if (!MatchesStageTab(stg, _stageFilterMode))
                     continue;
 
+                if (stg.isUnusedInGame) _totalUnusedStages++;
+                if (_stageOnlyUnused && !stg.isUnusedInGame)
+                    continue;
+
                 if (_onlyActiveActressStages && (!string.IsNullOrEmpty(activeActressName) || !string.IsNullOrEmpty(activeActressId)))
                 {
                     bool hitName = !string.IsNullOrEmpty(activeActressName) &&
@@ -1932,6 +2029,7 @@ namespace AgaViewer.Viewer
                 if (hasSearch &&
                     stg.displayName.IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) < 0 &&
                     stg.stageId.IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    !(stg.isUnusedInGame && "unused".IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) >= 0) &&
                     !(TryGetNamedSceneLabel(stg.stageId, out string sceneAlias) &&
                       sceneAlias.IndexOf(_stageSearch, StringComparison.OrdinalIgnoreCase) >= 0))
                     continue;
@@ -1948,6 +2046,7 @@ namespace AgaViewer.Viewer
                     _virtualStageRows.Add(new VirtualStageRow
                     {
                         IsHeader = false,
+                        HasUnused = s.isUnusedInGame,
                         Label = FormatCleanStageItemLabel(s, grouped: false),
                         Stage = s
                     });
@@ -1956,7 +2055,7 @@ namespace AgaViewer.Viewer
                 return;
             }
 
-            var groups = new Dictionary<string, (string title, List<IndexedStage> items)>(StringComparer.OrdinalIgnoreCase);
+            var groups = new Dictionary<string, (string title, List<IndexedStage> items, int unusedCount)>(StringComparer.OrdinalIgnoreCase);
             var orderedKeys = new List<string>();
             for (int i = 0; i < _filteredStages.Count; i++)
             {
@@ -1964,14 +2063,19 @@ namespace AgaViewer.Viewer
                 GetStageGroupInfo(s, out string gKey, out string gTitle);
                 if (!groups.TryGetValue(gKey, out var bucket))
                 {
-                    bucket = (gTitle, new List<IndexedStage>());
+                    bucket = (gTitle, new List<IndexedStage>(), 0);
                     groups[gKey] = bucket;
                     orderedKeys.Add(gKey);
                 }
                 bucket.items.Add(s);
+                if (s.isUnusedInGame)
+                {
+                    bucket.unusedCount++;
+                    groups[gKey] = bucket;
+                }
             }
 
-            bool autoExpand = hasSearch || _onlyActiveActressStages || orderedKeys.Count <= 3;
+            bool autoExpand = hasSearch || _onlyActiveActressStages || _stageOnlyUnused || orderedKeys.Count <= 3;
             for (int g = 0; g < orderedKeys.Count; g++)
             {
                 string gk = orderedKeys[g];
@@ -1983,6 +2087,7 @@ namespace AgaViewer.Viewer
                     {
                         IsHeader = false,
                         GroupKey = gk,
+                        HasUnused = only.isUnusedInGame,
                         Label = FormatCleanStageItemLabel(only, grouped: false),
                         Stage = only
                     });
@@ -1990,12 +2095,14 @@ namespace AgaViewer.Viewer
                 }
 
                 bool expanded = autoExpand || _expandedStageGroups.Contains(gk);
+                string stgUnusedTag = bucket.unusedCount > 0 ? $" · {bucket.unusedCount} unused" : string.Empty;
                 _virtualStageRows.Add(new VirtualStageRow
                 {
                     IsHeader = true,
                     GroupKey = gk,
                     IsExpanded = expanded,
-                    Label = $"{(expanded ? "▼ " : "▶ ")}{bucket.title} ({bucket.items.Count})"
+                    HasUnused = bucket.unusedCount > 0,
+                    Label = $"{(expanded ? "▼ " : "▶ ")}{bucket.title} ({bucket.items.Count}{stgUnusedTag})"
                 });
                 if (expanded)
                 {
@@ -2006,6 +2113,7 @@ namespace AgaViewer.Viewer
                         {
                             IsHeader = false,
                             GroupKey = gk,
+                            HasUnused = item.isUnusedInGame,
                             Label = "   • " + FormatCleanStageItemLabel(item, grouped: true),
                             Stage = item
                         });
@@ -2146,18 +2254,20 @@ namespace AgaViewer.Viewer
         private static string StripStageTag(string displayName)
         {
             if (string.IsNullOrEmpty(displayName)) return string.Empty;
-            if (displayName.StartsWith("["))
+            string s = displayName.Trim();
+            while (s.StartsWith("[", StringComparison.Ordinal))
             {
-                int close = displayName.IndexOf(']');
-                if (close > 0 && close + 1 < displayName.Length)
-                    return displayName.Substring(close + 1).Trim();
+                int close = s.IndexOf(']');
+                if (close <= 0 || close + 1 >= s.Length) break;
+                s = s.Substring(close + 1).Trim();
             }
-            return displayName;
+            return s;
         }
 
         private static string FormatCleanStageItemLabel(IndexedStage s, bool grouped)
         {
             string clean = StripStageTag(s.displayName);
+            string unusedPrefix = s.isUnusedInGame ? "[UNUSED] " : string.Empty;
             string[] segs = (s.stageId ?? string.Empty).Split('_');
 
             string lower = (s.stageId ?? string.Empty).ToLowerInvariant();
@@ -2165,8 +2275,8 @@ namespace AgaViewer.Viewer
             {
                 string varPart = segs.Length >= 3 ? $" #{segs[2]}" : string.Empty;
                 return grouped
-                    ? $"Prop {segs[1]}{varPart} ({s.stageId})"
-                    : $"Home Prop {segs[1]}{varPart} ({s.stageId})";
+                    ? $"{unusedPrefix}Prop {segs[1]}{varPart} ({s.stageId})"
+                    : $"{unusedPrefix}Home Prop {segs[1]}{varPart} ({s.stageId})";
             }
             if (s.category == StageCategory.HomeRoom && segs.Length >= 3)
             {
@@ -2181,20 +2291,20 @@ namespace AgaViewer.Viewer
                 else
                     roomPrefix = isMirrorRoom ? $"Mirror Room #{segs[1]}" : $"Room #{segs[1]}";
                 return grouped
-                    ? $"{timeLabel} ({s.stageId})"
-                    : $"{roomPrefix} — {timeLabel} ({s.stageId})";
+                    ? $"{unusedPrefix}{timeLabel} ({s.stageId})"
+                    : $"{unusedPrefix}{roomPrefix} — {timeLabel} ({s.stageId})";
             }
             if (grouped && s.category == StageCategory.BattleStage && segs.Length >= 3)
             {
                 string areaNum = segs[2].TrimStart('0');
                 if (string.IsNullOrEmpty(areaNum)) areaNum = "0";
-                return $"Area {areaNum} ({s.stageId})";
+                return $"{unusedPrefix}Area {areaNum} ({s.stageId})";
             }
             if (grouped && (s.stageId ?? string.Empty).StartsWith("cut_gacha_chr_", StringComparison.OrdinalIgnoreCase) && segs.Length >= 5)
             {
-                return $"Scout Cut-in #{segs[4]} ({s.stageId})";
+                return $"{unusedPrefix}Scout Cut-in #{segs[4]} ({s.stageId})";
             }
-            return clean;
+            return unusedPrefix + clean;
         }
 
         private IndexedStage FindStageByCode(string code)
@@ -2540,6 +2650,12 @@ namespace AgaViewer.Viewer
                 photoBloom = _photoFx != null ? _photoFx.Bloom : 0f,
                 photoBokeh = _photoFx != null ? _photoFx.BackgroundBokeh : 0f,
                 photoTint = _photoFx != null ? _photoFx.Tint : Color.white,
+                photoExposure = _photoFx != null ? _photoFx.Exposure : 0f,
+                photoTemperature = _photoFx != null ? _photoFx.Temperature : 0f,
+                photoChromatic = _photoFx != null ? _photoFx.ChromaticAberration : 0f,
+                photoGrain = _photoFx != null ? _photoFx.FilmGrain : 0f,
+                photoSharpness = _photoFx != null ? _photoFx.Sharpness : 0f,
+                photoLetterbox = _photoFx != null ? _photoFx.Letterbox : 0f,
 
                 physicsEnabled = PhysBone.Body.GlobalPhysicsEnabled,
                 specialGfxEnabled = _specialGfxEnabled,
@@ -2665,17 +2781,27 @@ namespace AgaViewer.Viewer
             if (_photoFx != null)
             {
                 _fxPresetIdx = Mathf.Clamp(state.fxPresetIdx, 0, FxPresets.Length - 1);
-                _photoFx.Brightness = state.photoBrightness;
-                _photoFx.Contrast = state.photoContrast;
-                _photoFx.Saturation = state.photoSaturation;
-                _photoFx.Vignette = state.photoVignette;
-                _photoFx.Bloom = state.photoBloom;
+                // Guard against zeroed/corrupt values (0 brightness/contrast = black or grey screen on launch)
+                _photoFx.Brightness = SafeRange(state.photoBrightness, 1f, 0.05f, 3f);
+                _photoFx.Contrast = SafeRange(state.photoContrast, 1f, 0.05f, 3f);
+                _photoFx.Saturation = SafeRange(state.photoSaturation, 1f, 0f, 3f, allowZero: true);
+                _photoFx.Vignette = SafeRange(state.photoVignette, 0f, 0f, 1f, allowZero: true);
+                _photoFx.Bloom = SafeRange(state.photoBloom, 0f, 0f, 4f, allowZero: true);
+                _photoFx.Exposure = SafeRange(state.photoExposure, 0f, -2.5f, 2.5f, allowZero: true);
+                _photoFx.Temperature = SafeRange(state.photoTemperature, 0f, -1f, 1f, allowZero: true);
+                _photoFx.ChromaticAberration = SafeRange(state.photoChromatic, 0f, 0f, 1f, allowZero: true);
+                _photoFx.FilmGrain = SafeRange(state.photoGrain, 0f, 0f, 1f, allowZero: true);
+                _photoFx.Sharpness = SafeRange(state.photoSharpness, 0f, 0f, 2f, allowZero: true);
+                _photoFx.Letterbox = SafeRange(state.photoLetterbox, 0f, 0f, 0.5f, allowZero: true);
+                _photoFx.FocusDistance = _dofManualFocusDist;
                 _photoFx.BackgroundBokeh = Mathf.Clamp01(state.photoBokeh);
                 _photoFx.FocusRange = state.dofFocusRange > 0.1f ? Mathf.Clamp(state.dofFocusRange, 0.2f, 8f) : 1.1f;
                 _photoFx.DofFalloff = state.dofFalloff > 0.2f ? Mathf.Clamp(state.dofFalloff, 0.4f, 12f) : 4.5f;
                 _photoFx.NearBlur = Mathf.Clamp01(state.dofNearBlur);
                 _photoFx.BokehHighlight = state.dofHighlight > 0.01f ? Mathf.Clamp(state.dofHighlight, 0f, 2.5f) : 0.65f;
-                _photoFx.Tint = state.photoTint;
+                Color t = state.photoTint;
+                // A zero-alpha / black tint means a missing or corrupt field: fall back to neutral.
+                _photoFx.Tint = (t.r + t.g + t.b) < 0.01f ? Color.white : t;
             }
 
             PhysBone.Body.GlobalPhysicsEnabled = state.physicsEnabled;
@@ -2857,6 +2983,8 @@ namespace AgaViewer.Viewer
                 _clipsDirty = true;
             if (_autoPlayDefaultHomePose)
                 yield return PlayDefaultHomePoseInternal(slot);
+            if (body != null && (body.isUnimplemented || body.isUnusedInGame) && !string.IsNullOrEmpty(body.unusedReason))
+                _statusText = $"{(body.isUnimplemented ? "[DUMMY]" : "[UNUSED]")} {body.partId}: {body.unusedReason}";
             _isBusy = false;
             MarkSceneDirty();
         }
@@ -2866,6 +2994,7 @@ namespace AgaViewer.Viewer
             var slot = ActiveSlot;
             if (_isBusy || slot == null) yield break;
             _isBusy = true;
+            bool removedAcc = false;
             if (part != null && part.category == PartCategory.Accessory)
             {
                 var curInSlot = slot.Assembler.GetAccessorySlot(_activeAccessorySlot);
@@ -2873,6 +3002,7 @@ namespace AgaViewer.Viewer
                 {
                     slot.Assembler.RemoveAccessorySlot(_activeAccessorySlot);
                     _statusText = $"Removed Acc #{_activeAccessorySlot + 1}";
+                    removedAcc = true;
                 }
                 else
                 {
@@ -2883,6 +3013,8 @@ namespace AgaViewer.Viewer
             {
                 yield return slot.Assembler.AttachPartAsync(part, msg => _statusText = msg);
             }
+            if (!removedAcc && part != null && (part.isUnimplemented || part.isUnusedInGame) && !string.IsNullOrEmpty(part.unusedReason))
+                _statusText = $"{(part.isUnimplemented ? "[DUMMY]" : "[UNUSED]")} {part.partId}: {part.unusedReason}";
             _isBusy = false;
             MarkSceneDirty();
         }
@@ -3383,6 +3515,13 @@ namespace AgaViewer.Viewer
             Shader.SetGlobalFloat(PropAgaSelfShadowEnabled, _shadowSelfEnabled ? 1f : 0f);
         }
 
+        private static float SafeRange(float v, float fallback, float min, float max, bool allowZero = false)
+        {
+            if (float.IsNaN(v) || float.IsInfinity(v)) return fallback;
+            if (!allowZero && Mathf.Abs(v) < 0.0001f) return fallback;
+            return Mathf.Clamp(v, min, max);
+        }
+
         private void ApplyPhotoFxPreset(int idx)
         {
             _fxPresetIdx = Mathf.Clamp(idx, 0, FxPresets.Length - 1);
@@ -3395,6 +3534,13 @@ namespace AgaViewer.Viewer
             _photoFx.Bloom = p.Bloom;
             _photoFx.BackgroundBokeh = p.Bokeh;
             _photoFx.Tint = p.Tint;
+            // Presets define the full colour grade: clear grade extras left over from manual tweaks so
+            // e.g. "Neutral" is actually neutral. Letterbox (framing) and DoF tuning are kept.
+            _photoFx.Exposure = 0f;
+            _photoFx.Temperature = 0f;
+            _photoFx.ChromaticAberration = 0f;
+            _photoFx.FilmGrain = 0f;
+            _photoFx.Sharpness = 0f;
         }
 
         private void ApplyDofPreset(string label, float blur, float range, float falloff, float nearBlur, float highlight)
@@ -3688,6 +3834,13 @@ namespace AgaViewer.Viewer
                 return;
             }
 
+            bool actressMoveModeForPass = _actressMoveMode;
+            bool bgmPickerOpenForPass = _bgmPickerOpen;
+            bool stagePickerOpenForPass = _stagePickerOpen;
+            bool debugLogOpenForPass = _debugLogOpen;
+            bool downloaderOpenForPass = _downloaderOpen;
+            DrawerTab activeTabForPass = _activeTab;
+
             // Multi-Actress Switcher Bar & Compact BGM Strip
             DrawActressSwitcherBar();
             DrawCompactBgmStrip();
@@ -3704,7 +3857,7 @@ namespace AgaViewer.Viewer
 
             GUILayout.Space(6);
 
-            switch (_activeTab)
+            switch (activeTabForPass)
             {
                 case DrawerTab.Parts: DrawPartsTab(); break;
                 case DrawerTab.Animations: DrawAnimationsTab(); break;
@@ -3718,7 +3871,7 @@ namespace AgaViewer.Viewer
             if (_orbitCam != null && _orbitCam.MouseLookMode)
                 DrawMouseLookBanner();
 
-            if (_actressMoveMode && ActiveSlot != null)
+            if (actressMoveModeForPass && ActiveSlot != null)
             {
                 float barX = _drawerRect.xMax + 14f;
                 float barW = Mathf.Clamp(Screen.width - barX - 14f, 520f, 780f);
@@ -3726,10 +3879,10 @@ namespace AgaViewer.Viewer
                 DrawActressMoveBar();
             }
 
-            if (_bgmPickerOpen && _bgmPlayer != null && _catalog != null && _catalog.BgmTracks != null && _catalog.BgmTracks.Count > 0)
+            if (bgmPickerOpenForPass && _bgmPlayer != null && _catalog != null && _catalog.BgmTracks != null && _catalog.BgmTracks.Count > 0)
             {
                 float popX = _drawerRect.xMax + 14f;
-                float popY = _actressMoveMode ? 88f : 10f;
+                float popY = actressMoveModeForPass ? 88f : 10f;
                 float popW = Mathf.Clamp(Screen.width - popX - 14f, 340f, 440f);
                 float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
                 float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 260f, 520f);
@@ -3737,10 +3890,10 @@ namespace AgaViewer.Viewer
                 DrawBgmPickerPanel();
             }
 
-            if (_stagePickerOpen && _catalog != null && _catalog.Stages != null && _catalog.Stages.Count > 0)
+            if (stagePickerOpenForPass && _catalog != null && _catalog.Stages != null && _catalog.Stages.Count > 0)
             {
                 float popX = _drawerRect.xMax + 14f;
-                float popY = _actressMoveMode ? 88f : 10f;
+                float popY = actressMoveModeForPass ? 88f : 10f;
                 float popW = Mathf.Clamp(Screen.width - popX - 14f, 380f, 520f);
                 float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
                 float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 300f, 620f);
@@ -3748,10 +3901,10 @@ namespace AgaViewer.Viewer
                 DrawStagePickerPanel();
             }
 
-            if (_debugLogOpen)
+            if (debugLogOpenForPass)
             {
                 float popX = _drawerRect.xMax + 14f;
-                float popY = _actressMoveMode ? 88f : 10f;
+                float popY = actressMoveModeForPass ? 88f : 10f;
                 float popW = Mathf.Clamp(Screen.width - popX - 14f, 420f, 680f);
                 float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
                 float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 280f, 560f);
@@ -3759,10 +3912,10 @@ namespace AgaViewer.Viewer
                 DrawDebugLogPanel();
             }
 
-            if (_downloaderOpen)
+            if (downloaderOpenForPass)
             {
                 float popX = _drawerRect.xMax + 14f;
-                float popY = _actressMoveMode ? 88f : 10f;
+                float popY = actressMoveModeForPass ? 88f : 10f;
                 float popW = Mathf.Clamp(Screen.width - popX - 14f, 440f, 680f);
                 float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
                 float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 340f, 640f);
@@ -3841,6 +3994,9 @@ namespace AgaViewer.Viewer
 
         private void DrawBgmPickerPanel()
         {
+            if (_bgmListDirty && Event.current.type == EventType.Layout)
+                RebuildFilteredBgmList();
+
             GUILayout.BeginArea(_bgmPickerRect, _panelStyle);
 
             GUILayout.BeginHorizontal();
@@ -3861,6 +4017,7 @@ namespace AgaViewer.Viewer
             // Search box
             GUILayout.BeginHorizontal();
             GUILayout.Label("Search:", _smallLabelStyle, GUILayout.Width(54));
+            bool hadBgmSearch = !string.IsNullOrEmpty(_bgmSearch);
             string nextSearch = GUILayout.TextField(_bgmSearch, _textFieldStyle, GUILayout.ExpandWidth(true), GUILayout.MinWidth(80));
             if (nextSearch != _bgmSearch)
             {
@@ -3868,16 +4025,25 @@ namespace AgaViewer.Viewer
                 _bgmPopupScroll = Vector2.zero;
                 _bgmListDirty = true;
             }
-            if (!string.IsNullOrEmpty(_bgmSearch) && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(21)))
+            if (hadBgmSearch && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(21)))
             {
                 _bgmSearch = string.Empty;
                 _bgmPopupScroll = Vector2.zero;
                 _bgmListDirty = true;
             }
+            if (_totalUnusedBgm > 0 || _bgmOnlyUnused)
+            {
+                Color prevBgmBtn = GUI.contentColor;
+                if (!_bgmOnlyUnused) GUI.contentColor = UnusedContentColor;
+                if (GUILayout.Button($"Unused ({_totalUnusedBgm})", _bgmOnlyUnused ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(86), GUILayout.Height(21)))
+                {
+                    _bgmOnlyUnused = !_bgmOnlyUnused;
+                    _bgmPopupScroll = Vector2.zero;
+                    _bgmListDirty = true;
+                }
+                GUI.contentColor = prevBgmBtn;
+            }
             GUILayout.EndHorizontal();
-
-            if (_bgmListDirty && Event.current.type == EventType.Layout)
-                RebuildFilteredBgmList();
 
             string statusLine = _bgmPlayer.IsLoading
                 ? "Decoding via vgmstream..."
@@ -3919,7 +4085,12 @@ namespace AgaViewer.Viewer
                     var st = isCurr ? _btnActiveStyle : _btnStyle;
                     st.alignment = TextAnchor.MiddleLeft;
                     string prefix = (isCurr && _bgmPlayer.IsPlaying) ? "♪ " : "   ";
-                    if (GUILayout.Button(prefix + tr.displayName, st, GUILayout.Height(rowH)))
+                    Color prevBgmCol = GUI.contentColor;
+                    if (tr.isUnusedInGame && !isCurr)
+                        GUI.contentColor = UnusedContentColor;
+                    bool clickedBgm = GUILayout.Button(prefix + tr.displayName, st, GUILayout.Height(rowH));
+                    GUI.contentColor = prevBgmCol;
+                    if (clickedBgm)
                         _bgmPlayer.PlayIndex(trackIdx);
                 }
                 if (last < total - 1)
@@ -3932,6 +4103,9 @@ namespace AgaViewer.Viewer
 
         private void DrawStagePickerPanel()
         {
+            if (_stagesDirty && Event.current.type == EventType.Layout)
+                RebuildFilteredStages();
+
             GUILayout.BeginArea(_stagePickerRect, _panelStyle);
 
             GUILayout.BeginHorizontal();
@@ -3969,6 +4143,14 @@ namespace AgaViewer.Viewer
 
         private void DrawStageCategoryAndFilterControls()
         {
+            if (_stagesDirty && Event.current.type == EventType.Layout)
+                RebuildFilteredStages();
+
+            int stageFilterModeForPass = _stageFilterMode;
+            bool groupStagesForPass = _groupStages;
+            bool hadStageSearch = !string.IsNullOrEmpty(_stageSearch);
+            bool quickDropdownForPass = _quickSceneDropdownOpen;
+
             // Quick-Pick popular 3D scenes (including Mirror Dressing Room!)
             GUILayout.BeginHorizontal();
             GUILayout.Label("Quick:", _smallLabelStyle, GUILayout.Width(42));
@@ -4004,7 +4186,7 @@ namespace AgaViewer.Viewer
                 _stagePopupScroll = Vector2.zero;
                 _stagesDirty = true;
             }
-            if (_stageFilterMode == 6 || _stageFilterMode == 0)
+            if (stageFilterModeForPass == 6 || stageFilterModeForPass == 0)
             {
                 bool nextOnlyAct = GUILayout.Toggle(_onlyActiveActressStages, " Active Actress");
                 if (nextOnlyAct != _onlyActiveActressStages)
@@ -4015,7 +4197,7 @@ namespace AgaViewer.Viewer
                     _stagesDirty = true;
                 }
             }
-            if (_groupStages && GUILayout.Button("Expand", _resetBtnStyle, GUILayout.Width(58), GUILayout.Height(20)))
+            if (groupStagesForPass && GUILayout.Button("Expand", _resetBtnStyle, GUILayout.Width(58), GUILayout.Height(20)))
             {
                 foreach (var s in _filteredStages)
                 {
@@ -4024,12 +4206,25 @@ namespace AgaViewer.Viewer
                 }
                 _stagesDirty = true;
             }
-            if (_groupStages && GUILayout.Button("Collapse", _resetBtnStyle, GUILayout.Width(64), GUILayout.Height(20)))
+            if (groupStagesForPass && GUILayout.Button("Collapse", _resetBtnStyle, GUILayout.Width(64), GUILayout.Height(20)))
             {
                 _expandedStageGroups.Clear();
                 _stageListScroll = Vector2.zero;
                 _stagePopupScroll = Vector2.zero;
                 _stagesDirty = true;
+            }
+            if (_totalUnusedStages > 0 || _stageOnlyUnused)
+            {
+                Color prevStgBtn = GUI.contentColor;
+                if (!_stageOnlyUnused) GUI.contentColor = UnusedContentColor;
+                if (GUILayout.Button($"Unused ({_totalUnusedStages})", _stageOnlyUnused ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(82), GUILayout.Height(20)))
+                {
+                    _stageOnlyUnused = !_stageOnlyUnused;
+                    _stageListScroll = Vector2.zero;
+                    _stagePopupScroll = Vector2.zero;
+                    _stagesDirty = true;
+                }
+                GUI.contentColor = prevStgBtn;
             }
             GUILayout.EndHorizontal();
 
@@ -4044,7 +4239,7 @@ namespace AgaViewer.Viewer
                 _quickSceneScroll = Vector2.zero;
                 _stagesDirty = true;
             }
-            if (!string.IsNullOrEmpty(_stageSearch) && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(24), GUILayout.Height(21)))
+            if (hadStageSearch && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(24), GUILayout.Height(21)))
             {
                 _stageSearch = string.Empty;
                 _stageListScroll = Vector2.zero;
@@ -4057,7 +4252,7 @@ namespace AgaViewer.Viewer
                 _quickSceneDropdownOpen = !_quickSceneDropdownOpen;
             GUILayout.EndHorizontal();
 
-            if (_quickSceneDropdownOpen)
+            if (quickDropdownForPass)
             {
                 string filter = (_stageSearch ?? string.Empty).Trim();
                 string activeId = _stageLoader?.CurrentStage?.stageId ?? string.Empty;
@@ -4139,9 +4334,6 @@ namespace AgaViewer.Viewer
                 GUILayout.EndScrollView();
                 GUILayout.EndVertical();
             }
-
-            if (_stagesDirty && Event.current.type == EventType.Layout)
-                RebuildFilteredStages();
         }
 
         private void DrawStageFilterBtn(string label, int mode)
@@ -4194,7 +4386,12 @@ namespace AgaViewer.Viewer
                     {
                         var hst = row.IsExpanded ? _btnActiveStyle : _btnStyle;
                         hst.alignment = TextAnchor.MiddleLeft;
-                        if (GUILayout.Button(row.Label, hst, GUILayout.Height(stgRowH)))
+                        Color prevHCol = GUI.contentColor;
+                        if (row.HasUnused && !row.IsExpanded)
+                            GUI.contentColor = UnusedHeaderColor;
+                        bool clickedH = GUILayout.Button(row.Label, hst, GUILayout.Height(stgRowH));
+                        GUI.contentColor = prevHCol;
+                        if (clickedH)
                         {
                             if (!_expandedStageGroups.Remove(row.GroupKey))
                                 _expandedStageGroups.Add(row.GroupKey);
@@ -4208,7 +4405,12 @@ namespace AgaViewer.Viewer
                                        || string.Equals(activeSkyId, stg.stageId, StringComparison.OrdinalIgnoreCase);
                         var st = isSelected ? _btnActiveStyle : _btnStyle;
                         st.alignment = TextAnchor.MiddleLeft;
-                        if (GUILayout.Button(row.Label, st, GUILayout.Height(stgRowH)))
+                        Color prevSCol = GUI.contentColor;
+                        if (stg.isUnusedInGame && !isSelected)
+                            GUI.contentColor = UnusedContentColor;
+                        bool clickedS = GUILayout.Button(row.Label, st, GUILayout.Height(stgRowH));
+                        GUI.contentColor = prevSCol;
+                        if (clickedS)
                             StartCoroutine(LoadStageTask(stg));
                     }
                 }
@@ -4747,6 +4949,17 @@ namespace AgaViewer.Viewer
         {
             if (_assembler == null) return;
 
+            if (_partsDirty && Event.current.type == EventType.Layout)
+                RebuildFilteredParts();
+
+            bool gearGfxOpenForPass = _gearGfxOpen;
+            bool gearPaintOpenForPass = _gearPaintOpen;
+            PartCategory selectedCatForPass = _selectedCategory;
+            bool hadPartSearch = !string.IsNullOrEmpty(_partSearch);
+            bool accAdjustOpenForPass = _accAdjustOpen;
+            PartSortMode partSortModeForPass = _partSortMode;
+            bool groupPartsForPass = _groupPartsByActress;
+
             GUILayout.BeginHorizontal();
             bool isHome = _assembler.DisplayMode == AvatarDisplayMode.Home;
             if (GUILayout.Button("Home Mode", isHome ? _btnActiveStyle : _btnStyle, GUILayout.Height(23)))
@@ -4836,9 +5049,9 @@ namespace AgaViewer.Viewer
                     _gearPaintOpen = !_gearPaintOpen;
                 GUILayout.EndHorizontal();
 
-                if (_gearGfxOpen)
+                if (gearGfxOpenForPass)
                     DrawGearGfxPanel();
-                if (_gearPaintOpen)
+                if (gearPaintOpenForPass)
                     DrawGearPaintPanel();
             }
 
@@ -4874,23 +5087,23 @@ namespace AgaViewer.Viewer
                 _partSearch = nextSearch;
                 _partsDirty = true;
             }
-            if (!string.IsNullOrEmpty(_partSearch) && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22)))
+            if (hadPartSearch && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22)))
             {
                 _partSearch = string.Empty;
                 _partsDirty = true;
             }
-            if (_selectedCategory != PartCategory.Body && GUILayout.Button("Clear", _resetBtnStyle, GUILayout.Width(44)))
+            if (selectedCatForPass != PartCategory.Body && GUILayout.Button("Clear", _resetBtnStyle, GUILayout.Width(44)))
             {
-                if (_selectedCategory == PartCategory.Accessory)
+                if (selectedCatForPass == PartCategory.Accessory)
                     _assembler.RemoveAccessorySlot(_activeAccessorySlot);
                 else
-                    _assembler.RemoveCategory(_selectedCategory);
+                    _assembler.RemoveCategory(selectedCatForPass);
                 MarkSceneDirty();
             }
             GUILayout.EndHorizontal();
 
             // Multi-Slot Accessory Selector (4 slots matching original Alice Gear Aegis Dressing Room)
-            if (_selectedCategory == PartCategory.Accessory)
+            if (selectedCatForPass == PartCategory.Accessory)
             {
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Acc Slot:", _smallLabelStyle, GUILayout.Width(58));
@@ -4948,7 +5161,7 @@ namespace AgaViewer.Viewer
                         }
                         GUILayout.EndHorizontal();
 
-                        if (_accAdjustOpen)
+                        if (accAdjustOpenForPass)
                         {
                             GUILayout.BeginVertical(GUI.skin.box);
                             bool accChg = false;
@@ -4974,15 +5187,12 @@ namespace AgaViewer.Viewer
                 }
             }
 
-            if (_partsDirty && Event.current.type == EventType.Layout)
-                RebuildFilteredParts();
-
-            // Sort By bar (Default / Actress Name)
+            // Sort By bar (Default / Actress Name) + Usage filter (All / In-Game / Unused)
             GUILayout.BeginHorizontal();
             GUILayout.Label("Sort:", _smallLabelStyle, GUILayout.Width(36));
             DrawPartSortButton("Default", PartSortMode.Default, defaultDesc: false);
             DrawPartSortButton("Actress", PartSortMode.ActressName, defaultDesc: false);
-            if (_partSortMode != PartSortMode.Default)
+            if (partSortModeForPass != PartSortMode.Default)
             {
                 string dirLabel = _partSortDescending ? "▼ Z-A" : "▲ A-Z";
                 if (GUILayout.Button(dirLabel, _resetBtnActiveStyle, GUILayout.Width(54), GUILayout.Height(21)))
@@ -4993,6 +5203,39 @@ namespace AgaViewer.Viewer
                 }
             }
             GUILayout.EndHorizontal();
+
+            int totalNotInGame = _totalCategoryUnused + _totalCategoryDummy;
+            if (totalNotInGame > 0 || _partUsageFilter != UsageFilterMode.All)
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Usage:", _smallLabelStyle, GUILayout.Width(42));
+                if (GUILayout.Button("All", _partUsageFilter == UsageFilterMode.All ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                {
+                    _partUsageFilter = UsageFilterMode.All;
+                    _partsScroll = Vector2.zero;
+                    _partsDirty = true;
+                }
+                if (GUILayout.Button("In-Game", _partUsageFilter == UsageFilterMode.InGameOnly ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                {
+                    _partUsageFilter = UsageFilterMode.InGameOnly;
+                    _partsScroll = Vector2.zero;
+                    _partsDirty = true;
+                }
+                Color prevUsageCol = GUI.contentColor;
+                if (_partUsageFilter != UsageFilterMode.UnusedOnly)
+                    GUI.contentColor = UnusedContentColor;
+                string unusedBtnText = _totalCategoryDummy > 0 && _totalCategoryUnused > 0
+                    ? $"Unused ({_totalCategoryUnused}+{_totalCategoryDummy}d)"
+                    : $"Unused ({totalNotInGame})";
+                if (GUILayout.Button(unusedBtnText, _partUsageFilter == UsageFilterMode.UnusedOnly ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                {
+                    _partUsageFilter = _partUsageFilter == UsageFilterMode.UnusedOnly ? UsageFilterMode.All : UsageFilterMode.UnusedOnly;
+                    _partsScroll = Vector2.zero;
+                    _partsDirty = true;
+                }
+                GUI.contentColor = prevUsageCol;
+                GUILayout.EndHorizontal();
+            }
 
             // Model Filter bar (Contextual sub-filters + IP / Franchise picker)
             DrawPartFilterBar();
@@ -5013,13 +5256,13 @@ namespace AgaViewer.Viewer
                 _partsScroll = Vector2.zero;
                 _partsDirty = true;
             }
-            if (_groupPartsByActress && GUILayout.Button("Expand", _resetBtnStyle, GUILayout.Width(52)))
+            if (groupPartsForPass && GUILayout.Button("Expand", _resetBtnStyle, GUILayout.Width(52)))
             {
                 foreach (var p in _filteredParts)
                     _expandedActressGroups.Add(GetPartGroupKey(p));
                 _partsDirty = true;
             }
-            if (_groupPartsByActress && GUILayout.Button("Collapse", _resetBtnStyle, GUILayout.Width(58)))
+            if (groupPartsForPass && GUILayout.Button("Collapse", _resetBtnStyle, GUILayout.Width(58)))
             {
                 _expandedActressGroups.Clear();
                 _partsScroll = Vector2.zero;
@@ -5027,9 +5270,17 @@ namespace AgaViewer.Viewer
             }
             GUILayout.EndHorizontal();
 
+            string unusedSummary = string.Empty;
+            if (_totalCategoryDummy > 0 && _totalCategoryUnused > 0)
+                unusedSummary = $" ({_totalCategoryUnused} unused · {_totalCategoryDummy} dummy)";
+            else if (_totalCategoryUnused > 0)
+                unusedSummary = $" ({_totalCategoryUnused} unused)";
+            else if (_totalCategoryDummy > 0)
+                unusedSummary = $" ({_totalCategoryDummy} dummy)";
+
             string partSummary = _groupPartsByActress
-                ? $"Showing {_filteredParts.Count} / {_totalCategoryParts} across {_visibleActressGroupCount} actresses — {ActiveSlot?.ShortLabel}"
-                : $"Showing {_filteredParts.Count} / {_totalCategoryParts} cached — {ActiveSlot?.ShortLabel}";
+                ? $"Showing {_filteredParts.Count} / {_totalCategoryParts}{unusedSummary} across {_visibleActressGroupCount} actresses — {ActiveSlot?.ShortLabel}"
+                : $"Showing {_filteredParts.Count} / {_totalCategoryParts}{unusedSummary} cached — {ActiveSlot?.ShortLabel}";
             GUILayout.Label(partSummary, _smallLabelStyle);
 
             // Virtualized scroll list: renders only the ~25 visible rows even with 1,000+ bodies!
@@ -5067,7 +5318,12 @@ namespace AgaViewer.Viewer
                     {
                         var hst = row.IsExpanded ? _btnActiveStyle : _btnStyle;
                         hst.alignment = TextAnchor.MiddleLeft;
-                        if (GUILayout.Button(row.Label, hst, GUILayout.Height(rowHeight)))
+                        Color prevHCol = GUI.contentColor;
+                        if (row.HasUnused && !row.IsExpanded)
+                            GUI.contentColor = UnusedHeaderColor;
+                        bool clickedH = GUILayout.Button(row.Label, hst, GUILayout.Height(rowHeight));
+                        GUI.contentColor = prevHCol;
+                        if (clickedH)
                         {
                             if (row.IsIpHeader)
                             {
@@ -5095,8 +5351,13 @@ namespace AgaViewer.Viewer
                         var st = isSelected ? _btnActiveStyle : _btnStyle;
                         st.alignment = TextAnchor.MiddleLeft;
                         Color prevContentCol = GUI.contentColor;
-                        if (p.isUnimplemented && !isSelected)
-                            GUI.contentColor = new Color(0.68f, 0.68f, 0.72f, 1f);
+                        if (!isSelected)
+                        {
+                            if (p.isUnimplemented)
+                                GUI.contentColor = DummyContentColor;
+                            else if (p.isUnusedInGame)
+                                GUI.contentColor = UnusedContentColor;
+                        }
                         bool clicked = GUILayout.Button(rowText, st, GUILayout.Height(rowHeight));
                         GUI.contentColor = prevContentCol;
                         if (clicked)
@@ -5196,12 +5457,13 @@ namespace AgaViewer.Viewer
             if (GUILayout.Button(ipBtnLabel, (hasIp || _partIpPickerOpen) ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20), GUILayout.MinWidth(48)))
                 _partIpPickerOpen = !_partIpPickerOpen;
 
-            bool anyFilterOrSort = hasIp || !string.IsNullOrEmpty(_partSubFilter) || _partSortMode != PartSortMode.Default || _onlyActiveActressParts;
+            bool anyFilterOrSort = hasIp || !string.IsNullOrEmpty(_partSubFilter) || _partSortMode != PartSortMode.Default || _onlyActiveActressParts || _partUsageFilter != UsageFilterMode.All;
             if (anyFilterOrSort && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22), GUILayout.Height(20)))
             {
                 _partIpFilter = string.Empty;
                 _partSubFilter = string.Empty;
                 _partSortMode = PartSortMode.Default;
+                _partUsageFilter = UsageFilterMode.All;
                 _partSortDescending = true;
                 _onlyActiveActressParts = false;
                 _partIpPickerOpen = false;
@@ -5256,6 +5518,13 @@ namespace AgaViewer.Viewer
         {
             if (_animPlayer == null) return;
 
+            if (_clipsDirty && Event.current.type == EventType.Layout)
+                RebuildFilteredClips();
+
+            int clipFilterModeForPass = _clipFilterMode;
+            bool specialGfxForPass = _specialGfxEnabled;
+            bool hadClipSearch = !string.IsNullOrEmpty(_clipSearch);
+
             // Main Animation Category Tabs (rearranged with Home first for easy browsing)
             GUILayout.BeginHorizontal();
             SetClipFilterButton("Home", 1);
@@ -5267,7 +5536,7 @@ namespace AgaViewer.Viewer
             GUILayout.EndHorizontal();
 
             // Contextual Sub-Tabs inside the active animation category
-            DrawAnimSubFilterBar();
+            DrawAnimSubFilterBar(clipFilterModeForPass);
 
             // One-click Home Pose / Battle Intro / Battle Win shortcuts (Free Camera default; optional Demo Cam toggle)
             GUILayout.BeginHorizontal();
@@ -5321,7 +5590,7 @@ namespace AgaViewer.Viewer
             }
             GUILayout.EndHorizontal();
 
-            if (_specialGfxEnabled)
+            if (specialGfxForPass)
             {
                 if (DrawSliderWithReset("FX Scale", ref _specialGfxScale, 0.1f, 2.5f, 1.0f))
                 {
@@ -5348,7 +5617,7 @@ namespace AgaViewer.Viewer
                 _clipSearch = nextSearch;
                 _clipsDirty = true;
             }
-            if (!string.IsNullOrEmpty(_clipSearch) && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22)))
+            if (hadClipSearch && GUILayout.Button("↺", _resetBtnStyle, GUILayout.Width(22)))
             {
                 _clipSearch = string.Empty;
                 _clipsDirty = true;
@@ -5359,14 +5628,26 @@ namespace AgaViewer.Viewer
                 ActiveSlot?.EffectPlayer?.StopEffects();
                 _demoCam?.StopDemoCamera();
             }
+            if (_totalUnusedClipPacks > 0 || _clipOnlyUnused)
+            {
+                Color prevClipBtn = GUI.contentColor;
+                if (!_clipOnlyUnused) GUI.contentColor = UnusedContentColor;
+                if (GUILayout.Button($"Unused ({_totalUnusedClipPacks})", _clipOnlyUnused ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Width(80)))
+                {
+                    _clipOnlyUnused = !_clipOnlyUnused;
+                    _clipsScroll = Vector2.zero;
+                    _clipsDirty = true;
+                }
+                GUI.contentColor = prevClipBtn;
+            }
             GUILayout.EndHorizontal();
 
-            if (_clipsDirty && Event.current.type == EventType.Layout)
-                RebuildFilteredClips();
-
-            string fxTag = _specialGfxEnabled && !string.IsNullOrEmpty(ActiveSlot?.EffectPlayer?.ActiveEffectId)
-                ? $" | FX: {ActiveSlot.EffectPlayer.ActiveEffectId}"
-                : string.Empty;
+            var fxPlayer = ActiveSlot?.EffectPlayer;
+            string fxTag = string.Empty;
+            if (_specialGfxEnabled && fxPlayer != null && !string.IsNullOrEmpty(fxPlayer.ActiveEffectLabel))
+                fxTag += $" | FX: {fxPlayer.ActiveEffectLabel}";
+            if (fxPlayer != null && !string.IsNullOrEmpty(fxPlayer.ActiveGearSocketFxLabel))
+                fxTag += $" | Gear FX: {fxPlayer.ActiveGearSocketFxLabel}";
             GUILayout.Label($"Showing {_filteredClipPacks.Count} packs/clips — {ActiveSlot?.ShortLabel}{fxTag}", _smallLabelStyle);
 
             // Virtualized clip scroll list: constant O(1) IMGUI cost even with thousands of clips!
@@ -5403,7 +5684,12 @@ namespace AgaViewer.Viewer
                     {
                         var st = row.IsExpanded ? _btnActiveStyle : _btnStyle;
                         st.alignment = TextAnchor.MiddleLeft;
-                        if (GUILayout.Button(row.HeaderLabel, st, GUILayout.Height(clipRowH)))
+                        Color prevCCol = GUI.contentColor;
+                        if (row.IsUnused && !row.IsExpanded)
+                            GUI.contentColor = UnusedContentColor;
+                        bool clickedPack = GUILayout.Button(row.HeaderLabel, st, GUILayout.Height(clipRowH));
+                        GUI.contentColor = prevCCol;
+                        if (clickedPack)
                         {
                             _expandedClipPackIdx = row.IsExpanded ? -1 : row.PackIndex;
                             _clipsDirty = true;
@@ -5417,7 +5703,12 @@ namespace AgaViewer.Viewer
                         cst.alignment = TextAnchor.MiddleLeft;
                         bool isNested = row.PackIndex >= 0 && row.PackIndex < _filteredClipPacks.Count && !_filteredClipPacks[row.PackIndex].IsSingle;
                         string btnText = isNested ? "   • " + entry.Info.DisplayLabel : entry.Info.DisplayLabel;
-                        if (GUILayout.Button(btnText, cst, GUILayout.Height(clipRowH)))
+                        Color prevECol = GUI.contentColor;
+                        if ((row.IsUnused || entry.IsUnused) && !active)
+                            GUI.contentColor = UnusedContentColor;
+                        bool clickedClip = GUILayout.Button(btnText, cst, GUILayout.Height(clipRowH));
+                        GUI.contentColor = prevECol;
+                        if (clickedClip)
                             StartCoroutine(PlayClipTask(entry.BundleFile, entry.AssetPath));
                     }
                 }
@@ -5435,10 +5726,10 @@ namespace AgaViewer.Viewer
                 _slots[i].EffectPlayer?.SetEffectsEnabled(enabled);
         }
 
-        private void DrawAnimSubFilterBar()
+        private void DrawAnimSubFilterBar(int clipFilterMode)
         {
             GUILayout.BeginHorizontal();
-            switch (_clipFilterMode)
+            switch (clipFilterMode)
             {
                 case 1: // Home
                     SetClipSubFilterButton("All", 0);
@@ -5470,7 +5761,7 @@ namespace AgaViewer.Viewer
                     break;
             }
 
-            if (_clipFilterMode == 3 || _clipFilterMode == 4 || _clipFilterMode == 5 || _clipFilterMode == 0)
+            if (clipFilterMode == 3 || clipFilterMode == 4 || clipFilterMode == 5 || clipFilterMode == 0)
             {
                 bool nextOnlyAct = GUILayout.Toggle(_onlyActiveActressClips, " Active Only", GUILayout.Width(86));
                 if (nextOnlyAct != _onlyActiveActressClips)
@@ -5690,6 +5981,7 @@ namespace AgaViewer.Viewer
             bool hasStage = _stageLoader != null && _stageLoader.HasStage;
             bool hasSky = _stageLoader != null && _stageLoader.HasSkyBg;
             bool hasFloor = _floorObj != null && _floorObj.activeSelf;
+            int sceneSubTabForPass = _sceneSubTab;
 
             // Compact 3-way sub-tab bar so Stage, Shading, and Lighting never require endless scrolling
             GUILayout.BeginHorizontal();
@@ -5700,8 +5992,11 @@ namespace AgaViewer.Viewer
 
             _sceneScroll = GUILayout.BeginScrollView(_sceneScroll);
 
-            if (_sceneSubTab == 0)
+            if (sceneSubTabForPass == 0)
             {
+                if (_stagesDirty && Event.current.type == EventType.Layout)
+                    RebuildFilteredStages();
+
                 // 1. 3D Stage Background Browser
                 GUILayout.BeginHorizontal();
                 GUILayout.Label($"3D Scenes ({_filteredStages.Count}/{_catalog?.Stages.Count ?? 0})", _headerStyle);
@@ -5918,7 +6213,7 @@ namespace AgaViewer.Viewer
                     GUILayout.EndHorizontal();
                 }
             }
-            else if (_sceneSubTab == 1)
+            else if (sceneSubTabForPass == 1)
             {
                 // SHADING SUB-TAB: Only show controls relevant to the active Shading Style
                 GUILayout.Label("Shading Style Preset", _headerStyle);
@@ -7566,7 +7861,8 @@ namespace AgaViewer.Viewer
                 ActiveSlot?.EffectPlayer?.ReplayActiveEffects();
             }
 
-            GUILayout.Label($"[{ActiveSlot?.ShortLabel}] {player.ActiveStageLabel}  ({player.CurrentTime:F2}s / {player.Duration:F2}s)", _smallLabelStyle);
+            string currentLabel = $"[{ActiveSlot?.ShortLabel}] {player.ActiveStageLabel}{DescribeCurrentClipPack(player)}";
+            GUILayout.Label(new GUIContent($"{currentLabel}  ({player.CurrentTime:F2}s / {player.Duration:F2}s)", currentLabel), _smallLabelStyle);
             if (GUILayout.Button(_specialGfxEnabled ? "FX: On" : "FX: Off", _specialGfxEnabled ? _btnActiveStyle : _resetBtnStyle, GUILayout.Width(60), GUILayout.Height(24)))
                 SetSpecialGfxEnabled(!_specialGfxEnabled);
             if (_specialGfxEnabled && GUILayout.Button("FX ↻", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(24)))

@@ -89,23 +89,24 @@ namespace AgaViewer.Core
             bool isIntro = false;
             bool isWin = false;
 
+            string poseNumTag = numStr.Length >= 4 ? numStr : num.ToString("D2");
             switch (letter)
             {
                 case "n":
                     cat = AnimCategory.HomePose;
-                    groupLabel = specific ?? $"Home Pose #{num} (Entry)";
+                    groupLabel = specific ?? (numStr.Length >= 4 ? $"Home Pose (Ex #{poseNumTag}) (Entry)" : $"Home Pose #{poseNumTag} (Entry)");
                     break;
                 case "o":
                     cat = AnimCategory.HomePose;
-                    groupLabel = specific ?? $"Home Pose #{num} (Loop)";
+                    groupLabel = specific ?? (numStr.Length >= 4 ? $"Home Pose (Ex #{poseNumTag}) (Loop)" : $"Home Pose #{poseNumTag} (Loop)");
                     break;
                 case "p":
                     cat = AnimCategory.HomePose;
-                    groupLabel = specific ?? $"Home Reaction #{num} (Entry)";
+                    groupLabel = specific ?? (numStr.Length >= 4 ? $"Home Reaction (Ex #{poseNumTag}) (Entry)" : $"Home Reaction #{poseNumTag} (Entry)");
                     break;
                 case "q":
                     cat = AnimCategory.HomePose;
-                    groupLabel = specific ?? $"Home Reaction #{num} (Loop)";
+                    groupLabel = specific ?? (numStr.Length >= 4 ? $"Home Reaction (Ex #{poseNumTag}) (Loop)" : $"Home Reaction #{poseNumTag} (Loop)");
                     break;
                 case "i":
                     cat = AnimCategory.Hangar;

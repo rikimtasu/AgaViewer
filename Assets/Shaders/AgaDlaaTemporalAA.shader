@@ -52,7 +52,7 @@ Shader "AgaViewer/DlaaTemporalAA"
 
             float2 ReprojectUV(float2 uv)
             {
-                float rawDepth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv);
+                float rawDepth = tex2D(_CameraDepthTexture, uv).r;
                 #if defined(UNITY_REVERSED_Z)
                     float zNdc = rawDepth;
                     if (rawDepth <= 0.00001) return uv;
@@ -214,7 +214,7 @@ Shader "AgaViewer/DlaaTemporalAA"
 
             float4 fragDepth(v2f_img i) : SV_Target
             {
-                float d = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, i.uv);
+                float d = tex2D(_CameraDepthTexture, i.uv).r;
                 return float4(d, d, d, 1.0);
             }
             ENDCG
@@ -253,7 +253,7 @@ Shader "AgaViewer/DlaaTemporalAA"
                 else
                 {
                     // Fallback to exact depth-based camera reprojection (handles custom shaders without a MotionVectors pass)
-                    float rawDepth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv);
+                    float rawDepth = tex2D(_CameraDepthTexture, uv).r;
                     #if defined(UNITY_REVERSED_Z)
                         float zNdc = rawDepth;
                         if (rawDepth <= 0.00001) return float4(0.0, 0.0, 0.0, 0.0);

@@ -80,6 +80,7 @@ namespace AgaViewer.Viewer
             Vignette = 0.0f;
             Bloom = 0.0f;
             BackgroundBokeh = 0.0f;
+            FocusDistance = 2.6f;
             FocusRange = 1.1f;
             DofFalloff = 4.5f;
             NearBlur = 0.0f;
@@ -99,15 +100,19 @@ namespace AgaViewer.Viewer
             _cam = GetComponent<Camera>();
         }
 
-        private void OnPreRender()
+        // OnPreCull (not OnPreRender) so the depth prepass is scheduled for THIS frame, not the next one.
+        private void OnPreCull()
         {
             if (_cam == null) return;
             bool needDepth = BackgroundBokeh > 0.001f || FocusPeaking;
             if (needDepth)
             {
+                // Only claim ownership if we actually added the flag; never strip depth another feature requested.
                 if ((_cam.depthTextureMode & DepthTextureMode.Depth) == 0)
+                {
                     _cam.depthTextureMode |= DepthTextureMode.Depth;
-                _depthRequestedBySelf = true;
+                    _depthRequestedBySelf = true;
+                }
             }
             else if (_depthRequestedBySelf)
             {

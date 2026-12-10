@@ -355,15 +355,19 @@ namespace AgaViewer.Viewer
         private static void FlagPartUnimplemented(IndexedPart part)
         {
             part.isUnimplemented = true;
+            if (string.IsNullOrEmpty(part.unusedReason))
+                part.unusedReason = "Dummy placeholder model";
             if (string.IsNullOrEmpty(part.displayName) ||
+                part.displayName.IndexOf("[DUMMY]", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 part.displayName.IndexOf("[Unimplemented]", StringComparison.OrdinalIgnoreCase) >= 0)
                 return;
 
+            string cleaned = part.displayName.Replace("[UNUSED] ", string.Empty);
             string prefix = !string.IsNullOrEmpty(part.actressName) ? part.actressName + " — " : null;
-            if (prefix != null && part.displayName.StartsWith(prefix, StringComparison.Ordinal))
-                part.displayName = prefix + "[Unimplemented] " + part.displayName.Substring(prefix.Length);
+            if (prefix != null && cleaned.StartsWith(prefix, StringComparison.Ordinal))
+                part.displayName = prefix + "[DUMMY] " + cleaned.Substring(prefix.Length);
             else
-                part.displayName = "[Unimplemented] " + part.displayName;
+                part.displayName = "[DUMMY] " + cleaned;
         }
 
         public void RefreshPhysics()

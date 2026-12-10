@@ -63,7 +63,7 @@ Shader "AgaViewer/PhotoPostFx"
         if (_MainTex_TexelSize.y < 0.0)
             duv.y = 1.0 - duv.y;
         #endif
-        float rawDepth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, duv);
+        float rawDepth = tex2D(_CameraDepthTexture, duv).r;
         float eyeDepth = LinearEyeDepth(rawDepth);
 
         float halfRange = max(_FocusRange * 0.5, 0.15);

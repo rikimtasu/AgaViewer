@@ -79,12 +79,20 @@ namespace AgaViewer.Viewer
             get
             {
                 if (PrimaryClip == null) return "(None)";
-                string nice = AnimationLabeler.Describe(PrimaryClip.name).DisplayLabel;
+
+                // Describe the clip that is ACTUALLY driving the rig right now (loop clip once chained), not always the entry clip.
+                bool looping = _inSecondaryLoop && LoopClip != null;
+                AnimationClip playing = looping ? LoopClip : PrimaryClip;
+                string label = AnimationLabeler.Describe(playing.name).DisplayLabel;
+
                 if (LoopClip != null)
-                    return _inSecondaryLoop ? $"{nice} → Looping ({LoopClip.name})" : $"{nice} → Auto-Loop ({LoopClip.name})";
-                if (_hasArmLayer || _hasLegLayer)
-                    return $"{nice} [+Gear Sync]";
-                return nice;
+                    label += looping ? $"  [Loop stage, entry: {PrimaryClip.name}]" : $"  [Entry stage, then loops: {LoopClip.name}]";
+
+                // Gear layers are reported independently of looping (previously hidden whenever a loop clip existed).
+                if (_hasArmLayer && _hasLegLayer) label += $"  [+TopGear {ArmClip.name} | +BtmGear {LegClip.name}]";
+                else if (_hasArmLayer) label += $"  [+TopGear {ArmClip.name}]";
+                else if (_hasLegLayer) label += $"  [+BtmGear {LegClip.name}]";
+                return label;
             }
         }
 

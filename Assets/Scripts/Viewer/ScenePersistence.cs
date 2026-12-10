@@ -53,7 +53,7 @@ namespace AgaViewer.Viewer
     [Serializable]
     public sealed class SavedSceneState
     {
-        public int version = 1;
+        public int version = 2;
         public string assetDir;
         public int activeSlotIdx;
         public List<SavedActressSlot> slots = new List<SavedActressSlot>();
@@ -119,6 +119,13 @@ namespace AgaViewer.Viewer
         public float photoBloom;
         public float photoBokeh;
         public Color photoTint = Color.white;
+        // v2: previously these were never persisted and silently reset on every launch
+        public float photoExposure;
+        public float photoTemperature;
+        public float photoChromatic;
+        public float photoGrain;
+        public float photoSharpness;
+        public float photoLetterbox;
 
         public bool physicsEnabled = true;
         public bool specialGfxEnabled = true;
