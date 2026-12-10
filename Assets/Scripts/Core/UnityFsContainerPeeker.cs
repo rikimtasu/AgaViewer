@@ -307,12 +307,14 @@ namespace AgaViewer.Core
                     int sblen = ReadInt32(hdr, hp, littleEndian); hp += 4;
                     int nodeSz = sfVer >= 19 ? 32 : 24;
                     hp += ncnt * nodeSz + sblen;
-                }
-                if (sfVer >= 21)
-                {
-                    if (hp + 4 > hdr.Length) return null;
-                    int depCnt = ReadInt32(hdr, hp, littleEndian); hp += 4;
-                    hp += depCnt * 4;
+                    // Type dependencies (format 21+) are only serialized together with a type tree.
+                    if (sfVer >= 21)
+                    {
+                        if (hp + 4 > hdr.Length) return null;
+                        int depCnt = ReadInt32(hdr, hp, littleEndian); hp += 4;
+                        if (depCnt < 0 || depCnt > 65536) return null;
+                        hp += depCnt * 4;
+                    }
                 }
             }
 

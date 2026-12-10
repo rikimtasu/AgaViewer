@@ -244,7 +244,14 @@ namespace AgaViewer.Core
                 {
                     if (chunks[i] is ExtValue ext)
                     {
-                        int written = DecompressLz4Block(ext.Data, scratch);
+                        // Grow the scratch buffer if a chunk decompresses to more than it can hold.
+                        int written;
+                        while ((written = DecompressLz4Block(ext.Data, scratch)) < 0)
+                        {
+                            if (scratch.Length >= 64 * 1024 * 1024)
+                                throw new InvalidDataException("String-pool chunk exceeds 64 MB when decompressed.");
+                            scratch = new byte[scratch.Length * 2];
+                        }
                         outMs.Write(scratch, 0, written);
                     }
                     else if (chunks[i] is byte[] rawChunk)
@@ -258,9 +265,11 @@ namespace AgaViewer.Core
 
         private static int DecompressLz4Block(byte[] src, byte[] dst)
         {
+            // Returns bytes written, or -1 if dst is too small (caller grows it). Throws on corrupt/truncated input.
             int sp = 0;
             int dp = 0;
             int srcLen = src.Length;
+            int dstLen = dst.Length;
 
             while (sp < srcLen)
             {
@@ -271,13 +280,16 @@ namespace AgaViewer.Core
                     int b;
                     do
                     {
+                        if (sp >= srcLen) throw new InvalidDataException("Truncated LZ4 literal length.");
                         b = src[sp++];
                         litLen += b;
-                    } while (b == 255 && sp < srcLen);
+                    } while (b == 255);
                 }
 
                 if (litLen > 0)
                 {
+                    if (sp + litLen > srcLen) throw new InvalidDataException("Truncated LZ4 literals.");
+                    if (dp + litLen > dstLen) return -1;
                     Buffer.BlockCopy(src, sp, dst, dp, litLen);
                     sp += litLen;
                     dp += litLen;
@@ -286,10 +298,12 @@ namespace AgaViewer.Core
                 if (sp >= srcLen)
                     break;
 
+                if (sp + 2 > srcLen) throw new InvalidDataException("Truncated LZ4 match offset.");
                 int offset = src[sp] | (src[sp + 1] << 8);
                 sp += 2;
                 if (offset <= 0)
                     break;
+                if (offset > dp) throw new InvalidDataException("Invalid LZ4 match offset.");
 
                 int matchLen = (token & 0x0F) + 4;
                 if ((token & 0x0F) == 15)
@@ -297,11 +311,13 @@ namespace AgaViewer.Core
                     int b;
                     do
                     {
+                        if (sp >= srcLen) throw new InvalidDataException("Truncated LZ4 match length.");
                         b = src[sp++];
                         matchLen += b;
-                    } while (b == 255 && sp < srcLen);
+                    } while (b == 255);
                 }
 
+                if (dp + matchLen > dstLen) return -1;
                 int matchPos = dp - offset;
                 for (int m = 0; m < matchLen; m++)
                 {

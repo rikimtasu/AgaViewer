@@ -101,7 +101,7 @@ namespace AgaViewer.Core
             if (encrypted != null && encrypted.Length > 2)
             {
                 int start = (encrypted.Length >= 3 && encrypted[0] == 0xEF && encrypted[1] == 0xBB && encrypted[2] == 0xBF) ? 3 : 0;
-                if (encrypted[start] == '{')
+                if (start < encrypted.Length && encrypted[start] == '{')
                     return Encoding.UTF8.GetString(encrypted, start, encrypted.Length - start);
                 // Plain GZip without AES wrapper
                 if (encrypted[0] == 0x1F && encrypted[1] == 0x8B)
