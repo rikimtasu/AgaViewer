@@ -348,7 +348,8 @@ namespace AgaViewer.Core
                    Has("FeedbackBlur") || Has("ForceScreenOverlay") || Has("LoadingEffect/") ||
                    Starts("FullScreenBlur/") || Starts("ColorCorrection/") || Starts("Hidden/Kino/") ||
                    Has("MonitorFadeFx") || Has("GradWipeFx") ||
-                   Is("Common/CrtFx") || Is("Pyd/Copy") || Is("Pyd/Nothing") || Is("Alice/UniversalFade");
+                   Is("Common/CrtFx") || Is("Pyd/Copy") || Is("Pyd/Nothing");
+            // Not Alice/UniversalFade: the bg1_* stages are textured backdrop planes drawn with it.
         }
 
         public static Shader FindCompatShader(string shaderName)
