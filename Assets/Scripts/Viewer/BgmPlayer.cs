@@ -38,6 +38,7 @@ namespace AgaViewer.Viewer
         private bool _hasLoopPoints;
         private int _loadGeneration;
         private string _assetDir;
+        private int _clipTrackIndex = -1;
 
         public IReadOnlyList<IndexedBgmTrack> Tracks { get; private set; } = Array.Empty<IndexedBgmTrack>();
         public int CurrentIndex { get; private set; } = -1;
@@ -142,7 +143,7 @@ namespace AgaViewer.Viewer
         {
             if (Tracks == null || index < 0 || index >= Tracks.Count) return;
             CurrentIndex = index;
-            StartCoroutine(LoadAndPlayRoutine(Tracks[index], ++_loadGeneration));
+            StartCoroutine(LoadAndPlayRoutine(Tracks[index], index, ++_loadGeneration));
         }
 
         public void NextTrack()
@@ -185,10 +186,11 @@ namespace AgaViewer.Viewer
                 _activeClip = null;
             }
             _hasLoopPoints = false;
+            _clipTrackIndex = -1;
             StatusMessage = "BGM stopped";
         }
 
-        private IEnumerator LoadAndPlayRoutine(IndexedBgmTrack track, int gen)
+        private IEnumerator LoadAndPlayRoutine(IndexedBgmTrack track, int index, int gen)
         {
             EnsureAudioSource();
             IsLoading = true;
@@ -225,6 +227,9 @@ namespace AgaViewer.Viewer
             {
                 StatusMessage = $"BGM decode error: {res?.Error ?? "empty"}";
                 Debug.LogWarning($"[AgaViewer] {StatusMessage}");
+                // Keep the selection on the track that is actually still playing
+                if (_activeClip != null && _clipTrackIndex >= 0)
+                    CurrentIndex = _clipTrackIndex;
                 yield break;
             }
 
@@ -233,13 +238,39 @@ namespace AgaViewer.Viewer
             if (_activeClip != null)
                 Destroy(_activeClip);
 
-            int sampleFrames = res.Samples.Length / Mathf.Max(1, res.Channels);
-            _activeClip = AudioClip.Create(track.bgmId, sampleFrames, res.Channels, res.SampleRate, false);
-            _activeClip.SetData(res.Samples, 0);
+            int channels = Mathf.Max(1, res.Channels);
+            int sampleFrames = res.Samples.Length / channels;
+            int loopStart = Mathf.Clamp(res.LoopStartSample, 0, Math.Max(0, sampleFrames - 1));
+            int loopEnd = Mathf.Clamp(res.LoopEndSample, 0, sampleFrames);
+            bool hasLoop = loopEnd > loopStart + res.SampleRate / 2;
 
-            _loopStartSample = Mathf.Clamp(res.LoopStartSample, 0, Math.Max(0, sampleFrames - 1));
-            _loopEndSample = Mathf.Clamp(res.LoopEndSample, 0, sampleFrames);
-            _hasLoopPoints = _loopEndSample > _loopStartSample + res.SampleRate / 2;
+            float[] clipData = res.Samples;
+            int clipFrames = sampleFrames;
+            if (hasLoop)
+            {
+                // Clip = [0, loopEnd) followed by a copy of [loopStart, loopStart + pad).
+                // The audio just past loopEnd is identical to the audio at loopStart, so the per-frame
+                // jump in Update() is seamless however late in the frame it lands, and the clip can no
+                // longer wrap back to the intro when loopEnd == end of stream.
+                int padFrames = Math.Min(Math.Max(1, res.SampleRate * 2), loopEnd - loopStart);
+                clipFrames = loopEnd + padFrames;
+                clipData = new float[clipFrames * channels];
+                Array.Copy(res.Samples, 0, clipData, 0, loopEnd * channels);
+                Array.Copy(res.Samples, loopStart * channels, clipData, loopEnd * channels, padFrames * channels);
+            }
+            else if (res.Samples.Length != sampleFrames * channels)
+            {
+                clipData = new float[sampleFrames * channels];
+                Array.Copy(res.Samples, clipData, clipData.Length);
+            }
+
+            _activeClip = AudioClip.Create(track.bgmId, clipFrames, channels, res.SampleRate, false);
+            _activeClip.SetData(clipData, 0);
+
+            _loopStartSample = loopStart;
+            _loopEndSample = loopEnd;
+            _hasLoopPoints = hasLoop;
+            _clipTrackIndex = index;
 
             _source.clip = _activeClip;
             _source.loop = true;
@@ -252,7 +283,8 @@ namespace AgaViewer.Viewer
 
         private void Update()
         {
-            // Seamless sample-accurate CRIWARE HCA looping (loopEnd -> loopStart)
+            // CRIWARE loop (loopEnd -> loopStart). The clip carries a copy of the loop-start audio past
+            // loopEnd, so jumping back by the measured overshoot is seamless at any frame timing.
             if (_hasLoopPoints && _source != null && _source.isPlaying && _activeClip != null)
             {
                 int pos = _source.timeSamples;
@@ -314,8 +346,10 @@ namespace AgaViewer.Viewer
                 };
                 using (var p = Process.Start(metaPsi))
                 {
+                    p.ErrorDataReceived += (s, e) => { };
+                    p.BeginErrorReadLine(); // drain stderr so a full pipe can never block vgmstream
                     string metaText = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(10000);
+                    if (!p.WaitForExit(10000)) TryKill(p);
                     var mStart = LoopStartRegex.Match(metaText);
                     var mEnd = LoopEndRegex.Match(metaText);
                     if (mStart.Success) int.TryParse(mStart.Groups[1].Value, out loopStart);
@@ -336,8 +370,10 @@ namespace AgaViewer.Viewer
                 using (var p = Process.Start(decPsi))
                 using (var ms = new MemoryStream(16 * 1024 * 1024))
                 {
+                    p.ErrorDataReceived += (s, e) => { };
+                    p.BeginErrorReadLine(); // drain stderr so a full pipe can never block vgmstream
                     p.StandardOutput.BaseStream.CopyTo(ms);
-                    p.WaitForExit(30000);
+                    if (!p.WaitForExit(30000)) TryKill(p);
                     wavBytes = ms.ToArray();
                 }
 
@@ -364,6 +400,16 @@ namespace AgaViewer.Viewer
                     try { File.Delete(tempAwb); } catch { }
                 }
             }
+        }
+
+        private static void TryKill(Process p)
+        {
+            try
+            {
+                if (!p.HasExited)
+                    p.Kill();
+            }
+            catch { }
         }
 
         private static int FindMagic(byte[] data, byte b0, byte b1, byte b2, byte b3)
