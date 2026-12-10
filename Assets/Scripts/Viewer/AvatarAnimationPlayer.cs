@@ -813,7 +813,7 @@ namespace AgaViewer.Viewer
             }
 
             // Add subtle natural eye blink on calm / idle / victory / stance poses
-            if (allowBlink && _bsEyesPati >= 0 && _autoTargets[_bsEyesJoy] < 50f)
+            if (allowBlink && _bsEyesPati >= 0 && (_bsEyesJoy < 0 || _autoTargets[_bsEyesJoy] < 50f))
             {
                 _blinkTimer += Time.deltaTime;
                 if (_blinkTimer >= _nextBlinkInterval)

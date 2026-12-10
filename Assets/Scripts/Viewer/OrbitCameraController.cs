@@ -205,6 +205,29 @@ namespace AgaViewer.Viewer
             transform.rotation = rot;
         }
 
+        /// <summary>
+        /// The user grabbed the camera while a cutscene / demo cam / camera path was driving it. Continue from the
+        /// view the external camera left (including its roll) instead of snapping back to the orbit pose from before
+        /// the takeover, which LateUpdate would otherwise re-apply in the same frame.
+        /// </summary>
+        private void TakeControlFromExternal()
+        {
+            if (!ExternalControl) return;
+            SyncFromTransform(transform.position, transform.rotation, ExtractRoll(transform.rotation));
+            ExternalControl = false;
+            UserTookControlThisFrame = true;
+        }
+
+        /// <summary>Roll (deg) of a camera rotation relative to an upright look along the same forward axis.</summary>
+        private static float ExtractRoll(Quaternion rot)
+        {
+            Vector3 fwd = rot * Vector3.forward;
+            if (fwd.sqrMagnitude < 1e-6f || Mathf.Abs(Vector3.Dot(fwd.normalized, Vector3.up)) > 0.999f)
+                return 0f;
+            Vector3 uprightUp = Quaternion.LookRotation(fwd, Vector3.up) * Vector3.up;
+            return Vector3.SignedAngle(uprightUp, rot * Vector3.up, fwd);
+        }
+
         public void SetMouseLookMode(bool enable)
         {
             if (MouseLookMode == enable) return;
@@ -288,7 +311,7 @@ namespace AgaViewer.Viewer
 
                 if (Mathf.Abs(mx) > 0.0001f || Mathf.Abs(my) > 0.0001f)
                 {
-                    if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                    TakeControlFromExternal();
                 }
 
                 if (FreeCamMode)
@@ -299,7 +322,7 @@ namespace AgaViewer.Viewer
                     float scroll = Input.mouseScrollDelta.y;
                     if (Mathf.Abs(scroll) > 0.001f)
                     {
-                        if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                        TakeControlFromExternal();
                         _freePos += transform.forward * (scroll * FreeCamSpeed * 0.22f);
                     }
 
@@ -341,7 +364,7 @@ namespace AgaViewer.Viewer
                     float scroll = Input.mouseScrollDelta.y;
                     if (Mathf.Abs(scroll) > 0.001f)
                     {
-                        if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                        TakeControlFromExternal();
                         Distance = Mathf.Clamp(Distance * Mathf.Pow(0.88f, scroll * ZoomSensitivity), MinDistance, MaxDistance);
                     }
 
@@ -359,7 +382,7 @@ namespace AgaViewer.Viewer
             {
                 _draggingOrbit = true;
                 _lastMousePos = mousePos;
-                if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                TakeControlFromExternal();
             }
             if (Input.GetMouseButtonUp(0))
                 _draggingOrbit = false;
@@ -368,7 +391,7 @@ namespace AgaViewer.Viewer
             {
                 _draggingPan = true;
                 _lastMousePos = mousePos;
-                if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                TakeControlFromExternal();
             }
             if (Input.GetMouseButtonUp(1) || Input.GetMouseButtonUp(2))
                 _draggingPan = false;
@@ -389,7 +412,7 @@ namespace AgaViewer.Viewer
                     float scroll = Input.mouseScrollDelta.y;
                     if (Mathf.Abs(scroll) > 0.001f)
                     {
-                        if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                        TakeControlFromExternal();
                         _freePos += transform.forward * (scroll * FreeCamSpeed * 0.22f);
                     }
                 }
@@ -435,7 +458,7 @@ namespace AgaViewer.Viewer
                     float scroll = Input.mouseScrollDelta.y;
                     if (Mathf.Abs(scroll) > 0.001f)
                     {
-                        if (ExternalControl) { ExternalControl = false; UserTookControlThisFrame = true; }
+                        TakeControlFromExternal();
                         Distance = Mathf.Clamp(Distance * Mathf.Pow(0.88f, scroll * ZoomSensitivity), MinDistance, MaxDistance);
                     }
 

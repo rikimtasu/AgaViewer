@@ -218,9 +218,13 @@ namespace AgaViewer.Viewer
 
         public void StopDemoCamera()
         {
+            // Only hand the camera back (and re-aim it at the actress) when a demo camera was actually driving it.
+            // Load Body / Home Pose / Stop and every cutscene start call this; when idle it used to turn the user's
+            // camera toward the actress, reset roll, and clear ExternalControl owned by a playing camera path.
+            bool wasActive = ActiveMode != DemoCameraMode.None;
             ActiveMode = DemoCameraMode.None;
             ActiveCameraLabel = string.Empty;
-            if (_orbit != null)
+            if (_orbit != null && wasActive)
             {
                 _orbit.ExternalControl = false;
                 if (_cam != null)
