@@ -774,6 +774,23 @@ namespace AgaViewer.Viewer
                         break;
                     }
 
+                    // bg1_* backdrop stages are flat textured planes drawn with Alice/UniversalFade (unsupported here).
+                    // Draw them with the unlit map ports instead of the outlined character toon fallback. Their _Color is
+                    // (0,0,0,0), which would make the transparent port discard every pixel, so reset it to white.
+                    if (currName == "Alice/UniversalFade" && mat.HasProperty("_MainTex") && mat.mainTexture != null)
+                    {
+                        int rq = mat.renderQueue;
+                        bool overlay = rq >= 2500;
+                        Shader bgSh = Shader.Find(overlay ? "AgaViewer/Alice_Map_Transparent" : "AgaViewer/Alice_Map_01");
+                        if (bgSh != null)
+                        {
+                            mat.shader = bgSh;
+                            mat.renderQueue = rq;
+                            if (mat.HasProperty("_Color")) mat.SetColor("_Color", Color.white);
+                        }
+                        continue;
+                    }
+
                     // Properly preserve & repair native AGA VFX / Particles / Additive Planes / Holograms / Distortion on 3D stages!
                     bool isStageFxShader = isFxRenderer ||
                         currLower.Contains("fx_standard") ||
