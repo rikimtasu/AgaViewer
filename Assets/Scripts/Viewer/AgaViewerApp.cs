@@ -8024,22 +8024,46 @@ namespace AgaViewer.Viewer
             bool ok = false;
             string msg = string.Empty;
 
-            if (asGlb)
-            {
-                yield return ActressModelExporter.ExportActressGlbAsync(
+            IEnumerator work = asGlb
+                ? ActressModelExporter.ExportActressGlbAsync(
+                    characterRoot,
+                    outputPath,
+                    st => _statusText = st,
+                    (success, result) => { ok = success; msg = result; })
+                : ActressModelExporter.ExportActressObjAsync(
                     characterRoot,
                     outputPath,
                     st => _statusText = st,
                     (success, result) => { ok = success; msg = result; });
-            }
-            else
+
+            // Step nested enumerators manually so any exception is caught and _isBusy is always cleared.
+            var stack = new System.Collections.Generic.Stack<IEnumerator>();
+            stack.Push(work);
+            while (stack.Count > 0)
             {
-                yield return ActressModelExporter.ExportActressObjAsync(
-                    characterRoot,
-                    outputPath,
-                    st => _statusText = st,
-                    (success, result) => { ok = success; msg = result; });
+                IEnumerator top = stack.Peek();
+                bool moved;
+                object current = null;
+                try
+                {
+                    moved = top.MoveNext();
+                    if (moved) current = top.Current;
+                }
+                catch (System.Exception ex)
+                {
+                    Debug.LogException(ex);
+                    ok = false;
+                    msg = $"Export failed: {ex.Message}";
+                    break;
+                }
+
+                if (!moved) { stack.Pop(); continue; }
+                if (current is IEnumerator nested) { stack.Push(nested); continue; }
+                yield return current;
             }
+
+            if (!ok && string.IsNullOrEmpty(msg))
+                msg = "Export did not complete (actress may have been unloaded).";
 
             _statusText = ok
                 ? $"Exported 3D model: {Path.GetFileName(msg)}"

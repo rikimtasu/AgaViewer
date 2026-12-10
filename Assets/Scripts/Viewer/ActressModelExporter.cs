@@ -58,6 +58,12 @@ namespace AgaViewer.Viewer
             var items = new List<RenderExportItem>();
             yield return CollectRenderItemsAsync(characterRoot, includeSkinWeights: true, items, onStatus);
 
+            if (characterRoot == null)
+            {
+                onComplete?.Invoke(false, "Export cancelled: the actress was unloaded during export.");
+                yield break;
+            }
+
             if (items.Count == 0)
             {
                 onComplete?.Invoke(false, "No visible meshes found on the active actress.");
@@ -66,6 +72,12 @@ namespace AgaViewer.Viewer
 
             onStatus?.Invoke($"Writing rigged .glb ({items.Count} meshes + skeleton + PNG textures)...");
             yield return null;
+
+            if (characterRoot == null)
+            {
+                onComplete?.Invoke(false, "Export cancelled: the actress was unloaded during export.");
+                yield break;
+            }
 
             string err = null;
             try
@@ -103,6 +115,12 @@ namespace AgaViewer.Viewer
             var items = new List<RenderExportItem>();
             yield return CollectRenderItemsAsync(characterRoot, includeSkinWeights: true, items, onStatus);
 
+            if (characterRoot == null)
+            {
+                onComplete?.Invoke(false, "Export cancelled: the actress was unloaded during export.");
+                yield break;
+            }
+
             if (items.Count == 0)
             {
                 onComplete?.Invoke(false, "No visible meshes found on the active actress.");
@@ -111,6 +129,12 @@ namespace AgaViewer.Viewer
 
             onStatus?.Invoke($"Writing posed .obj + .mtl + PNG textures ({items.Count} meshes)...");
             yield return null;
+
+            if (characterRoot == null)
+            {
+                onComplete?.Invoke(false, "Export cancelled: the actress was unloaded during export.");
+                yield break;
+            }
 
             string err = null;
             try
@@ -164,6 +188,13 @@ namespace AgaViewer.Viewer
 
                 ExtractedMeshData extracted = null;
                 yield return ExtractMeshFromGpuAsync(mesh, smr, includeSkinWeights, d => extracted = d);
+
+                // The actress may have been unloaded or swapped while we waited on the GPU.
+                if (root == null)
+                    yield break;
+                if (rend == null || mesh == null)
+                    continue;
+
                 if (extracted == null || extracted.Positions == null || extracted.Positions.Length == 0)
                     continue;
 
@@ -314,6 +345,13 @@ namespace AgaViewer.Viewer
                 }
             }
 
+            // Mesh or renderer destroyed while waiting on GPU readback: report nothing instead of throwing later.
+            if (mesh == null || (!ReferenceEquals(smr, null) && smr == null))
+            {
+                onDone?.Invoke(null);
+                yield break;
+            }
+
             if (gpuFailed || idxBytes == null)
             {
                 // Fallback for readable meshes or SkinnedMeshRenderer.BakeMesh
@@ -426,6 +464,11 @@ namespace AgaViewer.Viewer
                     finally { UnityEngine.Object.Destroy(baked); }
                 }
             }
+            else if (smr != null && mesh.blendShapeCount > 0)
+            {
+                // Boned mesh with active blendshapes: add deltas to bind-pose data so skinning still applies on top.
+                ApplyBlendShapeDeltas(mesh, smr, positions, normals);
+            }
 
             onDone?.Invoke(new ExtractedMeshData
             {
@@ -436,6 +479,79 @@ namespace AgaViewer.Viewer
                 SubMeshIndices = subIndices,
                 HasSkinWeights = weights != null
             });
+        }
+
+        // Adds the renderer's active blendshape deltas to bind-pose positions/normals (in place, all-or-nothing).
+        private static void ApplyBlendShapeDeltas(Mesh mesh, SkinnedMeshRenderer smr, Vector3[] positions, Vector3[] normals)
+        {
+            int vCount = positions.Length;
+            if (mesh.vertexCount != vCount || normals == null || normals.Length != vCount) return;
+
+            Vector3[] outPos = null, outNrm = null;
+            Vector3[] dA = null, nA = null, dB = null, nB = null;
+            try
+            {
+                for (int s = 0; s < mesh.blendShapeCount; s++)
+                {
+                    float w = smr.GetBlendShapeWeight(s);
+                    if (Mathf.Abs(w) <= 0.01f) continue;
+                    int frames = mesh.GetBlendShapeFrameCount(s);
+                    if (frames <= 0) continue;
+
+                    if (outPos == null)
+                    {
+                        outPos = (Vector3[])positions.Clone();
+                        outNrm = (Vector3[])normals.Clone();
+                        dA = new Vector3[vCount]; nA = new Vector3[vCount];
+                        dB = new Vector3[vCount]; nB = new Vector3[vCount];
+                    }
+
+                    int fa, fb;
+                    float ka, kb;
+                    float w0 = mesh.GetBlendShapeFrameWeight(s, 0);
+                    if (frames == 1 || w <= w0)
+                    {
+                        fa = 0; fb = -1;
+                        ka = Mathf.Abs(w0) > 1e-6f ? w / w0 : 0f;
+                        kb = 0f;
+                    }
+                    else
+                    {
+                        int k = 0;
+                        while (k < frames - 2 && w > mesh.GetBlendShapeFrameWeight(s, k + 1)) k++;
+                        float wk = mesh.GetBlendShapeFrameWeight(s, k);
+                        float wk1 = mesh.GetBlendShapeFrameWeight(s, k + 1);
+                        float t = Mathf.Abs(wk1 - wk) > 1e-6f ? (w - wk) / (wk1 - wk) : 1f;
+                        fa = k; fb = k + 1;
+                        ka = 1f - t; kb = t;
+                    }
+
+                    mesh.GetBlendShapeFrameVertices(s, fa, dA, nA, null);
+                    if (fb >= 0) mesh.GetBlendShapeFrameVertices(s, fb, dB, nB, null);
+
+                    for (int v = 0; v < vCount; v++)
+                    {
+                        Vector3 dp = dA[v] * ka;
+                        Vector3 dn = nA[v] * ka;
+                        if (fb >= 0) { dp += dB[v] * kb; dn += nB[v] * kb; }
+                        outPos[v] += dp;
+                        outNrm[v] += dn;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AgaViewer] Blendshape bake skipped for '{mesh.name}': {ex.Message}");
+                return;
+            }
+
+            if (outPos == null) return;
+            for (int v = 0; v < vCount; v++)
+            {
+                positions[v] = outPos[v];
+                Vector3 n = outNrm[v];
+                normals[v] = n.sqrMagnitude > 1e-6f ? n.normalized : Vector3.up;
+            }
         }
 
         private static ExtractedMeshData TryExtractFallback(Mesh mesh, SkinnedMeshRenderer smr)
@@ -656,13 +772,13 @@ namespace AgaViewer.Viewer
                     for (int i = 0; i < min.Length; i++)
                     {
                         if (i > 0) sb.Append(',');
-                        sb.Append(Fmt(min[i]));
+                        sb.Append(FmtExact(min[i]));
                     }
                     sb.Append("],\"max\":[");
                     for (int i = 0; i < max.Length; i++)
                     {
                         if (i > 0) sb.Append(',');
-                        sb.Append(Fmt(max[i]));
+                        sb.Append(FmtExact(max[i]));
                     }
                     sb.Append(']');
                 }
@@ -1255,6 +1371,13 @@ namespace AgaViewer.Viewer
         {
             if (float.IsNaN(v) || float.IsInfinity(v)) v = 0f;
             return v.ToString("0.######", CultureInfo.InvariantCulture);
+        }
+
+        // Full round-trip precision: accessor min/max must exactly enclose the stored float data.
+        private static string FmtExact(float v)
+        {
+            if (float.IsNaN(v) || float.IsInfinity(v)) v = 0f;
+            return v.ToString("G9", CultureInfo.InvariantCulture);
         }
 
         private static string JsonStr(string s)
