@@ -8050,10 +8050,13 @@ namespace AgaViewer.Viewer
         private IEnumerator CaptureCleanScreenshotRoutine()
         {
             GetTargetScreenshotSize(out int targetW, out int targetH);
-            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
             string dir = Path.Combine(Application.dataPath, "..", "Screenshots");
             Directory.CreateDirectory(dir);
             string file = Path.Combine(dir, $"aga_photo_{stamp}_{targetW}x{targetH}.png");
+            // Never overwrite an earlier photo taken in the same instant.
+            for (int k = 2; File.Exists(file); k++)
+                file = Path.Combine(dir, $"aga_photo_{stamp}_{targetW}x{targetH}_{k}.png");
 
             yield return new WaitForEndOfFrame();
 

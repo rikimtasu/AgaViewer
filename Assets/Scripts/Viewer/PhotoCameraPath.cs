@@ -115,6 +115,10 @@ namespace AgaViewer.Viewer
             if (Nodes.Count < 2 || _cam == null) return;
             NormalizedTime = Mathf.Clamp01(normT);
             EvaluateAt(NormalizedTime);
+            // While paused the orbit controller owns the camera and re-applies its own Yaw/Pitch/Target every
+            // LateUpdate, which snapped the scrubbed pose straight back. Hand the scrubbed pose to it (like JumpToNode).
+            if (!IsPlaying && _orbit != null)
+                _orbit.SyncFromTransform(_cam.transform.position, _cam.transform.rotation, _orbit.Roll);
         }
 
         private void LateUpdate()
