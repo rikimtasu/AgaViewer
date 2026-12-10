@@ -106,10 +106,14 @@ namespace AgaViewer.Core
 
         public bool IsRunning { get; private set; }
         public string StatusMessage { get; private set; } = "Idle";
-        public int CompletedCount { get; private set; }
-        public int FailedCount { get; private set; }
+        // Updated concurrently by parallel download tasks: always use Interlocked on the backing fields.
+        private int _completedCount;
+        private int _failedCount;
+        private long _bytesDownloaded;
+        public int CompletedCount { get => Volatile.Read(ref _completedCount); private set => Volatile.Write(ref _completedCount, value); }
+        public int FailedCount { get => Volatile.Read(ref _failedCount); private set => Volatile.Write(ref _failedCount, value); }
         public int TotalCount { get; private set; }
-        public long BytesDownloaded { get; private set; }
+        public long BytesDownloaded { get => Interlocked.Read(ref _bytesDownloaded); private set => Interlocked.Exchange(ref _bytesDownloaded, value); }
         public long TotalBytes { get; private set; }
         public float Progress => TotalCount > 0 ? Mathf.Clamp01((float)(CompletedCount + FailedCount) / TotalCount) : 0f;
 
@@ -750,7 +754,7 @@ namespace AgaViewer.Core
                     {
                         if (ct.IsCancellationRequested) break;
                         int r = rev;
-                        await sem.WaitAsync(ct);
+                        try { await sem.WaitAsync(ct); } catch (OperationCanceledException) { break; }
                         tasks.Add(Task.Run(async () =>
                         {
                             try
@@ -766,7 +770,7 @@ namespace AgaViewer.Core
                                 CompletedCount = Math.Min(TotalCount, totalScanned);
                                 sem.Release();
                             }
-                        }, ct));
+                        }));
                     }
 
                     try { await Task.WhenAll(tasks); }
@@ -945,7 +949,7 @@ namespace AgaViewer.Core
             var commonRes = await FetchAndVerifyManifestAsync(commonName, commonDst);
             if (!commonRes.ok)
             {
-                FailedCount++;
+                Interlocked.Increment(ref _failedCount);
                 return (false, $"Failed to update {commonName}: {commonRes.err}");
             }
             CompletedCount = 1;
@@ -1079,7 +1083,7 @@ namespace AgaViewer.Core
                         {
                             if (ct.IsCancellationRequested) break;
                             var entry = missingPartsEntries[i];
-                            await sem.WaitAsync(ct);
+                            try { await sem.WaitAsync(ct); } catch (OperationCanceledException) { break; }
                             tasks.Add(Task.Run(async () =>
                             {
                                 try
@@ -1123,7 +1127,7 @@ namespace AgaViewer.Core
                                         StatusMessage = $"Scanning {actressName}: {done}/{missingPartsEntries.Count} headers ({matched.Count} found)...";
                                     sem.Release();
                                 }
-                            }, ct));
+                            }));
                         }
                         await Task.WhenAll(tasks);
                     }
@@ -1261,7 +1265,7 @@ namespace AgaViewer.Core
                             {
                                 if (ct.IsCancellationRequested) break;
                                 var entry = pool[i];
-                                await sem.WaitAsync(ct);
+                                try { await sem.WaitAsync(ct); } catch (OperationCanceledException) { break; }
                                 tasks.Add(Task.Run(async () =>
                                 {
                                     try
@@ -1305,7 +1309,7 @@ namespace AgaViewer.Core
                                             StatusMessage = $"Scanning {label} ({code}): {done}/{pool.Count} stages ({found.Count} found)...";
                                         sem.Release();
                                     }
-                                }, ct));
+                                }));
                             }
                             await Task.WhenAll(tasks);
                         }
@@ -1409,35 +1413,38 @@ namespace AgaViewer.Core
                 {
                     if (ct.IsCancellationRequested) break;
                     var entry = entries[i];
-                    await sem.WaitAsync(ct);
+                    try { await sem.WaitAsync(ct); } catch (OperationCanceledException) { break; }
 
                     tasks.Add(Task.Run(async () =>
                     {
+                        string tmpPath = null;
                         try
                         {
                             if (ct.IsCancellationRequested) return;
                             string dstPath = Path.Combine(targetAssetDir, entry.FileName);
                             if (File.Exists(dstPath) && new FileInfo(dstPath).Length > 0)
                             {
-                                CompletedCount++;
+                                Interlocked.Increment(ref _completedCount);
                                 return;
                             }
 
-                            string tmpPath = dstPath + ".part";
+                            tmpPath = dstPath + ".part";
                             if (isLocal)
                             {
                                 string srcFile = FindInMirrorFolder(mirrorDir, entry);
                                 if (srcFile == null)
                                 {
-                                    FailedCount++;
+                                    Interlocked.Increment(ref _failedCount);
                                     return;
                                 }
                                 File.Copy(srcFile, tmpPath, overwrite: true);
                                 long sz = new FileInfo(tmpPath).Length;
+                                if (sz <= 0)
+                                    throw new IOException($"Mirror file is empty: {entry.FileName}");
                                 if (File.Exists(dstPath)) File.Delete(dstPath);
                                 File.Move(tmpPath, dstPath);
-                                BytesDownloaded += sz;
-                                CompletedCount++;
+                                Interlocked.Add(ref _bytesDownloaded, sz);
+                                Interlocked.Increment(ref _completedCount);
                             }
                             else
                             {
@@ -1446,7 +1453,7 @@ namespace AgaViewer.Core
                                 {
                                     if (!resp.IsSuccessStatusCode)
                                     {
-                                        FailedCount++;
+                                        Interlocked.Increment(ref _failedCount);
                                         return;
                                     }
 
@@ -1455,44 +1462,93 @@ namespace AgaViewer.Core
                                     {
                                         // Prepend exact 32-byte DMM CRC32 header for .unity3d bundles so DMM AGA client accepts them natively
                                         bool isUnity3d = entry.FileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase);
+                                        byte[] buf = new byte[65536];
+                                        long bodyBytes = 0;
                                         if (isUnity3d)
                                         {
-                                            byte[] first = new byte[8];
-                                            int firstRead = await srcStream.ReadAsync(first, 0, first.Length, ct);
-                                            bool alreadyHasCrc = firstRead >= 5 && first[0] == 'C' && first[1] == 'R' && first[2] == 'C' && first[3] == '3' && first[4] == '2';
+                                            // Fill the 8-byte probe completely: a short first read must not hide an existing CRC32 prefix.
+                                            int firstRead = 0;
+                                            while (firstRead < 8)
+                                            {
+                                                int n = await ReadWithStallTimeoutAsync(srcStream, resp, buf, firstRead, 8 - firstRead, ct);
+                                                if (n <= 0) break;
+                                                firstRead += n;
+                                            }
+                                            bool alreadyHasCrc = firstRead >= 5 && buf[0] == 'C' && buf[1] == 'R' && buf[2] == 'C' && buf[3] == '3' && buf[4] == '2';
                                             if (!alreadyHasCrc && firstRead > 0)
                                             {
                                                 byte[] crcHdr = BuildDmmCrcHeader(entry);
                                                 await fs.WriteAsync(crcHdr, 0, crcHdr.Length, ct);
                                             }
                                             if (firstRead > 0)
-                                                await fs.WriteAsync(first, 0, firstRead, ct);
+                                                await fs.WriteAsync(buf, 0, firstRead, ct);
+                                            bodyBytes = firstRead;
                                         }
 
-                                        await srcStream.CopyToAsync(fs, 65536, ct);
-                                        BytesDownloaded += fs.Length;
+                                        // Copy with a per-read stall timeout so a dead connection cannot hold a download slot forever.
+                                        int read;
+                                        while ((read = await ReadWithStallTimeoutAsync(srcStream, resp, buf, 0, buf.Length, ct)) > 0)
+                                        {
+                                            await fs.WriteAsync(buf, 0, read, ct);
+                                            bodyBytes += read;
+                                        }
+
+                                        if (bodyBytes == 0)
+                                            throw new IOException($"Empty response for {entry.FileName}.");
+                                        long? expected = resp.Content.Headers.ContentLength;
+                                        if (expected.HasValue && expected.Value > 0 && bodyBytes < expected.Value)
+                                            throw new IOException($"Truncated download for {entry.FileName} ({bodyBytes}/{expected.Value} bytes).");
+
+                                        Interlocked.Add(ref _bytesDownloaded, fs.Length);
                                     }
                                 }
 
                                 if (File.Exists(dstPath)) File.Delete(dstPath);
                                 File.Move(tmpPath, dstPath);
-                                CompletedCount++;
+                                Interlocked.Increment(ref _completedCount);
                             }
 
                             StatusMessage = $"Downloading {CompletedCount}/{TotalCount} ({BytesDownloaded / (1024f * 1024f):F1} / {TotalBytes / (1024f * 1024f):F1} MB)";
                         }
                         catch
                         {
-                            FailedCount++;
+                            Interlocked.Increment(ref _failedCount);
+                            // Never leave a half-written .part behind on failure or cancel.
+                            if (tmpPath != null)
+                            {
+                                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                            }
                         }
                         finally
                         {
                             sem.Release();
                         }
-                    }, ct));
+                    }));
                 }
 
                 await Task.WhenAll(tasks);
+            }
+        }
+
+        private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(60);
+
+        // Reads with a per-read stall timeout: if no bytes arrive within StallTimeout, the response is aborted.
+        private static async Task<int> ReadWithStallTimeoutAsync(Stream s, HttpResponseMessage resp, byte[] buf, int off, int count, CancellationToken ct)
+        {
+            using (var stallCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                stallCts.CancelAfter(StallTimeout);
+                using (stallCts.Token.Register(() => { try { resp.Dispose(); } catch { } }))
+                {
+                    try
+                    {
+                        return await s.ReadAsync(buf, off, count, stallCts.Token);
+                    }
+                    catch (Exception) when (!ct.IsCancellationRequested && stallCts.IsCancellationRequested)
+                    {
+                        throw new TimeoutException($"No data received for {StallTimeout.TotalSeconds:F0} s.");
+                    }
+                }
             }
         }
 
@@ -1510,7 +1566,8 @@ namespace AgaViewer.Core
                 using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                 {
                     req.Headers.Range = new RangeHeaderValue(0, endByte);
-                    using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct))
+                    // ResponseContentRead: the small Range body is buffered inside SendAsync, so the 30 s client timeout covers it.
+                    using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct))
                     {
                         if (!resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.PartialContent)
                             return null;
