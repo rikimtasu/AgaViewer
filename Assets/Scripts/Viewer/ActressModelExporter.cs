@@ -939,32 +939,76 @@ namespace AgaViewer.Viewer
                 {
                     // Build valid joint list (map each bone index to glTF node index; fallback to root if null)
                     int boneCount = item.Bones.Length;
-                    var jointNodeIndices = new int[boneCount];
+                    // glTF requires skin.joints to be unique. Several Unity bone slots can resolve to the same node
+                    // (shared Transform, or a null bone falling back to the root), so collapse them into one joint.
+                    var boneToJoint = new ushort[boneCount];
+                    var jointNodes = new List<int>(boneCount);
+                    var jointBindposeBone = new List<int>(boneCount);
+                    var nodeToJoint = new Dictionary<int, int>();
                     for (int b = 0; b < boneCount; b++)
                     {
                         var bt = item.Bones[b];
-                        jointNodeIndices[b] = (bt != null && trToNodeIdx.TryGetValue(bt, out int ni)) ? ni : 0;
+                        int jNode = (bt != null && trToNodeIdx.TryGetValue(bt, out int ni)) ? ni : 0;
+                        if (!nodeToJoint.TryGetValue(jNode, out int jSlot))
+                        {
+                            jSlot = jointNodes.Count;
+                            nodeToJoint[jNode] = jSlot;
+                            jointNodes.Add(jNode);
+                            jointBindposeBone.Add(b);
+                        }
+                        else if (bt != null && item.Bones[jointBindposeBone[jSlot]] == null)
+                        {
+                            // Prefer the real bone's bindpose over a null-bone fallback sharing the same node.
+                            jointBindposeBone[jSlot] = b;
+                        }
+                        boneToJoint[b] = (ushort)jSlot;
                     }
+                    int jointCount = jointNodes.Count;
 
                     // JOINTS_0 (UNSIGNED_SHORT VEC4) and WEIGHTS_0 (FLOAT VEC4)
                     byte[] jBytes = new byte[vCount * 8];
                     byte[] wBytes = new byte[vCount * 16];
+                    var infJ = new ushort[4];
+                    var infW = new float[4];
                     for (int v = 0; v < vCount; v++)
                     {
                         var w = md.BoneWeights[v];
-                        ushort j0 = (ushort)Mathf.Clamp(w.boneIndex0, 0, boneCount - 1);
-                        ushort j1 = (ushort)Mathf.Clamp(w.boneIndex1, 0, boneCount - 1);
-                        ushort j2 = (ushort)Mathf.Clamp(w.boneIndex2, 0, boneCount - 1);
-                        ushort j3 = (ushort)Mathf.Clamp(w.boneIndex3, 0, boneCount - 1);
-                        Buffer.BlockCopy(BitConverter.GetBytes(j0), 0, jBytes, v * 8, 2);
-                        Buffer.BlockCopy(BitConverter.GetBytes(j1), 0, jBytes, v * 8 + 2, 2);
-                        Buffer.BlockCopy(BitConverter.GetBytes(j2), 0, jBytes, v * 8 + 4, 2);
-                        Buffer.BlockCopy(BitConverter.GetBytes(j3), 0, jBytes, v * 8 + 6, 2);
-
-                        Buffer.BlockCopy(BitConverter.GetBytes(w.weight0), 0, wBytes, v * 16, 4);
-                        Buffer.BlockCopy(BitConverter.GetBytes(w.weight1), 0, wBytes, v * 16 + 4, 4);
-                        Buffer.BlockCopy(BitConverter.GetBytes(w.weight2), 0, wBytes, v * 16 + 8, 4);
-                        Buffer.BlockCopy(BitConverter.GetBytes(w.weight3), 0, wBytes, v * 16 + 12, 4);
+                        // Merge influences that resolve to the same joint (no duplicate joints per vertex),
+                        // write unused slots as joint 0 / weight 0, and renormalize.
+                        int infN = 0;
+                        for (int infK = 0; infK < 4; infK++)
+                        {
+                            int bIdx; float bW;
+                            switch (infK)
+                            {
+                                case 0: bIdx = w.boneIndex0; bW = w.weight0; break;
+                                case 1: bIdx = w.boneIndex1; bW = w.weight1; break;
+                                case 2: bIdx = w.boneIndex2; bW = w.weight2; break;
+                                default: bIdx = w.boneIndex3; bW = w.weight3; break;
+                            }
+                            if (!(bW > 0f)) continue;
+                            ushort jIdx = boneToJoint[Mathf.Clamp(bIdx, 0, boneCount - 1)];
+                            int infF = -1;
+                            for (int infM = 0; infM < infN; infM++)
+                                if (infJ[infM] == jIdx) { infF = infM; break; }
+                            if (infF >= 0) infW[infF] += bW;
+                            else { infJ[infN] = jIdx; infW[infN] = bW; infN++; }
+                        }
+                        if (infN == 0)
+                        {
+                            infJ[0] = boneToJoint[Mathf.Clamp(w.boneIndex0, 0, boneCount - 1)];
+                            infW[0] = 1f;
+                            infN = 1;
+                        }
+                        float infSum = 0f;
+                        for (int infK = 0; infK < infN; infK++) infSum += infW[infK];
+                        for (int infK = 0; infK < 4; infK++)
+                        {
+                            ushort jOut = infK < infN ? infJ[infK] : (ushort)0;
+                            float wOut = infK < infN ? infW[infK] / infSum : 0f;
+                            Buffer.BlockCopy(BitConverter.GetBytes(jOut), 0, jBytes, v * 8 + infK * 2, 2);
+                            Buffer.BlockCopy(BitConverter.GetBytes(wOut), 0, wBytes, v * 16 + infK * 4, 4);
+                        }
                     }
                     int jBv = AddBufferView(jBytes, 34962);
                     jointsAcc = AddAccessor(jBv, 5123, vCount, "VEC4");
@@ -972,21 +1016,21 @@ namespace AgaViewer.Viewer
                     weightsAcc = AddAccessor(wBv, 5126, vCount, "VEC4");
 
                     // inverseBindMatrices: conjugate M_unity by S = diag(-1,1,1,1) -> S * M * S, column-major!
-                    byte[] ibmBytes = new byte[boneCount * 64];
-                    for (int b = 0; b < boneCount; b++)
+                    byte[] ibmBytes = new byte[jointCount * 64];
+                    for (int b = 0; b < jointCount; b++)
                     {
-                        Matrix4x4 m = ConvertMatrixUnityToGltf(item.Bindposes[b]);
+                        Matrix4x4 m = ConvertMatrixUnityToGltf(item.Bindposes[jointBindposeBone[b]]);
                         WriteMatrixColMajor(ibmBytes, b * 64, m);
                     }
                     int ibmBv = AddBufferView(ibmBytes, 0);
-                    int ibmAcc = AddAccessor(ibmBv, 5126, boneCount, "MAT4");
+                    int ibmAcc = AddAccessor(ibmBv, 5126, jointCount, "MAT4");
 
                     var ssb = new StringBuilder();
                     ssb.Append($"{{\"inverseBindMatrices\":{ibmAcc},\"skeleton\":0,\"joints\":[");
-                    for (int b = 0; b < boneCount; b++)
+                    for (int b = 0; b < jointCount; b++)
                     {
                         if (b > 0) ssb.Append(',');
-                        ssb.Append(jointNodeIndices[b]);
+                        ssb.Append(jointNodes[b]);
                     }
                     ssb.Append("]}");
                     skins.Add(ssb.ToString());
@@ -1187,7 +1231,8 @@ namespace AgaViewer.Viewer
         private static void WriteObjFile(GameObject root, List<RenderExportItem> items, string outputObjPath)
         {
             string dir = Path.GetDirectoryName(outputObjPath) ?? ".";
-            string baseName = Path.GetFileNameWithoutExtension(outputObjPath);
+            // Referenced from inside the .obj/.mtl (mtllib / map_Kd): many importers split on whitespace, so keep these space-free.
+            string baseName = NoSpaces(Path.GetFileNameWithoutExtension(outputObjPath));
             string mtlName = baseName + ".mtl";
             string mtlPath = Path.Combine(dir, mtlName);
 
@@ -1401,6 +1446,15 @@ namespace AgaViewer.Viewer
             }
             string res = sb.ToString().Trim();
             return string.IsNullOrEmpty(res) ? "actress" : res;
+        }
+
+        private static string NoSpaces(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return "actress";
+            var sb = new StringBuilder(s.Length);
+            foreach (char c in s)
+                sb.Append(char.IsWhiteSpace(c) ? '_' : c);
+            return sb.ToString();
         }
 
         private static string SanitizeToken(string s)
