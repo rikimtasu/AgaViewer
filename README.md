@@ -70,3 +70,9 @@ Releases bundle the following components, which remain under their own licenses:
 | Unity runtime | Engine | Unity Terms of Service |
 
 All trademarks are the property of their respective owners.
+
+## License
+
+AgaViewer's own source code is released under the [MIT License](LICENSE).
+
+The MIT License covers **only the viewer's code** in this repository. It does **not** cover Alice Gear Aegis or any of its content, which remain © COLOPL, Inc. and their respective rights holders (see the [Copyright & legal notice](#copyright--legal-notice)), and it does not cover the [third-party components](#third-party-components), which keep their own licenses.
