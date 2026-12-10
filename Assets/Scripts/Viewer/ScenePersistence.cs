@@ -146,9 +146,30 @@ namespace AgaViewer.Viewer
             if (state == null) return false;
             try
             {
-                string dir = Path.GetDirectoryName(SaveFilePath);
+                string path = SaveFilePath;
+                string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(SaveFilePath, JsonUtility.ToJson(state, prettyPrint: true));
+
+                // Write to a temp file first and swap it in, so a crash mid-write never leaves a truncated save.
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, JsonUtility.ToJson(state, prettyPrint: true));
+                if (File.Exists(path))
+                {
+                    try
+                    {
+                        File.Replace(tmp, path, path + ".bak", ignoreMetadataErrors: true);
+                    }
+                    catch (Exception)
+                    {
+                        File.Copy(path, path + ".bak", overwrite: true);
+                        File.Copy(tmp, path, overwrite: true);
+                        File.Delete(tmp);
+                    }
+                }
+                else
+                {
+                    File.Move(tmp, path);
+                }
                 return true;
             }
             catch (Exception ex)
@@ -162,11 +183,14 @@ namespace AgaViewer.Viewer
         {
             try
             {
-                if (!File.Exists(SaveFilePath)) return null;
-                string json = File.ReadAllText(SaveFilePath);
-                if (string.IsNullOrWhiteSpace(json)) return null;
-                var state = JsonUtility.FromJson<SavedSceneState>(json);
-                return (state != null && state.slots != null && state.slots.Count > 0) ? state : null;
+                var state = TryLoadFrom(SaveFilePath);
+                if (state != null) return state;
+
+                // Primary save missing or unreadable (e.g. a write interrupted by an older build): fall back to the previous save.
+                state = TryLoadFrom(SaveFilePath + ".bak");
+                if (state != null)
+                    Debug.LogWarning("[AgaViewer] Saved scene was unreadable; restored the previous autosave instead.");
+                return state;
             }
             catch (Exception ex)
             {
@@ -175,14 +199,34 @@ namespace AgaViewer.Viewer
             }
         }
 
-        public static void Clear()
+        private static SavedSceneState TryLoadFrom(string path)
         {
             try
             {
-                if (File.Exists(SaveFilePath))
-                    File.Delete(SaveFilePath);
+                if (!File.Exists(path)) return null;
+                string json = File.ReadAllText(path);
+                if (string.IsNullOrWhiteSpace(json)) return null;
+                var state = JsonUtility.FromJson<SavedSceneState>(json);
+                return (state != null && state.slots != null && state.slots.Count > 0) ? state : null;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AgaViewer] Could not read saved scene '{Path.GetFileName(path)}': {ex.Message}");
+                return null;
+            }
+        }
+
+        public static void Clear()
+        {
+            foreach (string p in new[] { SaveFilePath, SaveFilePath + ".bak", SaveFilePath + ".tmp" })
+            {
+                try
+                {
+                    if (File.Exists(p))
+                        File.Delete(p);
+                }
+                catch { }
+            }
         }
     }
 }
