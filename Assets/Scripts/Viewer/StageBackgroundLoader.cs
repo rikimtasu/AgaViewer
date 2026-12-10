@@ -777,7 +777,9 @@ namespace AgaViewer.Viewer
                     // bg1_* backdrop stages are flat textured planes drawn with Alice/UniversalFade (unsupported here).
                     // Draw them with the unlit map ports instead of the outlined character toon fallback. Their _Color is
                     // (0,0,0,0), which would make the transparent port discard every pixel, so reset it to white.
-                    if (currName == "Alice/UniversalFade" && mat.HasProperty("_MainTex") && mat.mainTexture != null)
+                    // No HasProperty("_MainTex") test: it returns false while the unsupported native shader is assigned,
+                    // even though the texture is present.
+                    if (currName == "Alice/UniversalFade" && mat.mainTexture != null)
                     {
                         int rq = mat.renderQueue;
                         bool overlay = rq >= 2500;
