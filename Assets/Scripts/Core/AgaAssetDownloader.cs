@@ -31,6 +31,9 @@ namespace AgaViewer.Core
     public sealed class AgaAssetDownloader : IDisposable
     {
         public const string DefaultCdnBaseUrl = "https://i-cf.alice.colopl.jp/common/pc";
+        // Internal (rev/) assets - the rev.<n> manifest and the jp/assets/scene bundles it
+        // lists (incl. the master-table bundle) - live under /rev/<platform>/, not /common/.
+        public const string DefaultCdnInternalBaseUrl = "https://i-cf.alice.colopl.jp/rev/pc";
         public const int KnownBaselineManifestRevision = 34349;
         private const string CdnUrlPrefKey = "AgaDownloaderCdnUrl";
         private static readonly string RemoteMapCachePath = Path.Combine(Application.persistentDataPath, "aga_remote_bundle_map_v1.json");
@@ -44,6 +47,11 @@ namespace AgaViewer.Core
             public long CommonSizeBytes;
             public long CommonExtSizeBytes;
             public bool HasCommonExt;
+            // Latest rev.<n> (internal manifest listing jp/assets/scene bundles) found on the
+            // source; its revision is independent of the common.<rev> numbering. 0 = none found.
+            public int RevRevision;
+            public long RevSizeBytes;
+            public bool HasRevManifest;
             public DateTimeOffset? LastModifiedUtc;
             public string Message = string.Empty;
         }
@@ -384,7 +392,15 @@ namespace AgaViewer.Core
             // Native COLOPL PC CDN format (verified against i-cf.alice.colopl.jp/common/pc):
             //   enc == 1 (.unity3d): {base}/{key}.{hash}.e?h={hash}
             //   enc == 0 (.cpk/etc): {base}/{key}.{crc_or_hash}?h={hash}
+            // jp/assets/scene bundles are internal (rev/) assets: the game client builds their
+            // URL under the rev root instead of the common root (IO.Loader.getBaseUrl +
+            // IO.AssetPathConverterBase.convertManifestAssetBundlePath in Assembly-CSharp.dll:
+            // "{AssetHostName}/{InternalAssetPath=rev/}{Platform}/{key}.{hash}.e"), i.e.
+            // https://i-cf.alice.colopl.jp/rev/pc/jp/assets/scene/<file>.<hash>.e?h=<hash>
+            // (HEAD-verified against rev.34325: sizes match the manifest exactly).
             string baseClean = src.TrimEnd('/');
+            if (string.Equals(entry.Directory, "jp/assets/scene", StringComparison.OrdinalIgnoreCase))
+                baseClean = BuildInternalBaseUrl(src).TrimEnd('/');
             string keyClean = entry.Key.TrimStart('/');
             string h = string.IsNullOrEmpty(entry.Hash) ? "0" : entry.Hash;
 
@@ -412,6 +428,43 @@ namespace AgaViewer.Core
             }
 
             return $"{src.TrimEnd('/')}/{manifestFileName}";
+        }
+
+        /// <summary>
+        /// Derives the internal (rev/) base URL from a common (/common/&lt;platform&gt;) CDN base:
+        /// https://i-cf.alice.colopl.jp/common/pc -&gt; https://i-cf.alice.colopl.jp/rev/pc.
+        /// Template sources and bases without a /common/ segment are returned unchanged.
+        /// </summary>
+        public static string BuildInternalBaseUrl(string sourceTemplate)
+        {
+            string src = (sourceTemplate ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(src)) src = DefaultCdnBaseUrl;
+
+            if (src.Contains("{key}") || src.Contains("{file}") || src.Contains("{dir}") || src.Contains("{hash}") || src.Contains("{rev}") || src.Contains("{crc}"))
+                return src.TrimEnd('/');
+
+            string clean = src.TrimEnd('/');
+            const string commonSeg = "/common/";
+            int idx = clean.IndexOf(commonSeg, StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+                return clean.Substring(0, idx) + "/rev/" + clean.Substring(idx + commonSeg.Length);
+            return clean;
+        }
+
+        /// <summary>
+        /// URL of a rev.&lt;n&gt; manifest: {internalBase}/rev.&lt;n&gt;
+        /// (HEAD-verified: https://i-cf.alice.colopl.jp/rev/pc/rev.34325 returns the exact
+        /// 560-byte manifest the game client keeps locally).
+        /// </summary>
+        public static string BuildRevManifestUrl(string sourceTemplate, string revFileName)
+        {
+            string src = (sourceTemplate ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(src)) src = DefaultCdnBaseUrl;
+
+            if (src.Contains("{file}") || src.Contains("{key}"))
+                return BuildManifestUrl(src, revFileName);
+
+            return $"{BuildInternalBaseUrl(src).TrimEnd('/')}/{revFileName}";
         }
 
         /// <summary>
@@ -643,6 +696,57 @@ namespace AgaViewer.Core
             });
         }
 
+        // The rev.<n> internal manifest has its own revision numbering (independent of
+        // common.<rev>), so probe downward from the common revision in parallel waves and
+        // stop at the first hit, taking the highest hit (e.g. with common.34393 current, the
+        // latest rev manifest at or below it is rev.34392).
+        private async Task<(bool exists, int rev, long size)> ProbeLatestRevManifestAsync(
+            string source, int upperRevision, CancellationToken ct)
+        {
+            if (upperRevision <= 0) upperRevision = KnownBaselineManifestRevision;
+            const int waveSize = 32;
+            const int maxSpan = 512;
+
+            for (int waveHigh = upperRevision; waveHigh >= 1 && upperRevision - waveHigh < maxSpan; waveHigh -= waveSize)
+            {
+                if (ct.IsCancellationRequested) return (false, 0, 0);
+                int waveLow = Math.Max(1, waveHigh - waveSize + 1);
+                var hits = new ConcurrentBag<(int rev, long size)>();
+                var tasks = new List<Task>();
+                for (int r = waveLow; r <= waveHigh; r++)
+                {
+                    int rev = r;
+                    tasks.Add(Task.Run(async () =>
+                    {
+                        try
+                        {
+                            string url = BuildRevManifestUrl(source, "rev." + rev);
+                            using (var req = new HttpRequestMessage(HttpMethod.Head, url))
+                            using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct))
+                            {
+                                if (resp.IsSuccessStatusCode)
+                                    hits.Add((rev, resp.Content?.Headers?.ContentLength ?? 0));
+                            }
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch { }
+                    }, ct));
+                }
+                try { await Task.WhenAll(tasks); }
+                catch (OperationCanceledException) { return (false, 0, 0); }
+
+                int bestRev = 0;
+                long bestSize = 0;
+                foreach (var hit in hits)
+                {
+                    if (hit.rev > bestRev) { bestRev = hit.rev; bestSize = hit.size; }
+                }
+                if (bestRev > 0)
+                    return (true, bestRev, bestSize);
+            }
+            return (false, 0, 0);
+        }
+
         private async Task<ManifestCheckResult> CheckLatestManifestInternalAsync(
             string source,
             string targetAssetDir,
@@ -696,6 +800,16 @@ namespace AgaViewer.Core
                     try { mirrorExtSize = new FileInfo(matchedExt).Length; } catch { }
                 }
 
+                int mirrorRevManifestRev = 0;
+                long mirrorRevManifestSize = 0;
+                string mirrorRevManifest = ManifestReader.FindLatestManifestFile(mirrorDir, "rev");
+                if (!string.IsNullOrEmpty(mirrorRevManifest) &&
+                    int.TryParse(ManifestReader.ExtractRevision(mirrorRevManifest), out int parsedRevManifestRev))
+                {
+                    mirrorRevManifestRev = parsedRevManifestRev;
+                    try { mirrorRevManifestSize = new FileInfo(mirrorRevManifest).Length; } catch { }
+                }
+
                 bool hasUpdate = mirrorRev > localRevision;
                 string datePart = lastMod.HasValue ? $", {lastMod.Value.ToLocalTime():yyyy-MM-dd}" : string.Empty;
                 string msg = hasUpdate
@@ -713,6 +827,9 @@ namespace AgaViewer.Core
                     CommonSizeBytes = commonSize,
                     CommonExtSizeBytes = mirrorExtSize,
                     HasCommonExt = mirrorHasExt,
+                    RevRevision = mirrorRevManifestRev,
+                    RevSizeBytes = mirrorRevManifestSize,
+                    HasRevManifest = mirrorRevManifestRev > 0,
                     LastModifiedUtc = lastMod,
                     Message = msg
                 };
@@ -879,6 +996,8 @@ namespace AgaViewer.Core
                 extSize = extProbe.size;
             }
 
+            var revProbe = await ProbeLatestRevManifestAsync(source, bestRev > 0 ? bestRev : localRevision, ct);
+
             string dateStr = bestLastMod.HasValue ? $", {bestLastMod.Value.ToLocalTime():yyyy-MM-dd}" : string.Empty;
             string sizeStr = bestSize > 0 ? FormatSize(bestSize) : string.Empty;
             string metaStr = !string.IsNullOrEmpty(sizeStr) ? $" ({sizeStr}{dateStr})" : (!string.IsNullOrEmpty(dateStr) ? $" ({dateStr.TrimStart(',', ' ')})" : string.Empty);
@@ -908,6 +1027,9 @@ namespace AgaViewer.Core
                 CommonSizeBytes = bestSize,
                 CommonExtSizeBytes = extSize,
                 HasCommonExt = hasExt,
+                RevRevision = revProbe.rev,
+                RevSizeBytes = revProbe.size,
+                HasRevManifest = revProbe.exists,
                 LastModifiedUtc = bestLastMod,
                 Message = summary
             };
@@ -934,16 +1056,23 @@ namespace AgaViewer.Core
             bool isLocal = IsLocalMirrorFolder(source);
             string mirrorDir = isLocal ? source.Trim().Trim('"') : null;
 
-            // rev.<n> (master-table bundle etc.) lists jp/assets/scene bundles. The game client
-            // maintains it locally; its CDN path is not the plain {base}/rev.<n> layout, so for
-            // CDN sources it cannot be fetched here - but a local mirror folder carries it, and
-            // copying it keeps ScanMissingAssets able to update the master-table bundle.
+            // rev.<n> (master-table bundle etc.) lists jp/assets/scene bundles. It lives under
+            // the internal CDN root ({host}/rev/pc/rev.<n>), not the plain {base}/rev.<n> layout;
+            // its revision numbering is independent of common.<rev>, so probe downward from the
+            // target common revision for the latest published rev manifest. A local mirror
+            // folder simply carries its copy.
             string revName = null;
             if (isLocal)
             {
                 string revFound = ManifestReader.FindLatestManifestFile(mirrorDir, "rev");
                 if (!string.IsNullOrEmpty(revFound))
                     revName = Path.GetFileName(revFound);
+            }
+            else
+            {
+                var cdnRev = await ProbeLatestRevManifestAsync(source, targetRevision, ct);
+                if (cdnRev.exists)
+                    revName = "rev." + cdnRev.rev;
             }
 
             CompletedCount = 0;
@@ -952,7 +1081,7 @@ namespace AgaViewer.Core
             BytesDownloaded = 0;
             TotalBytes = 0;
 
-            async Task<(bool ok, long bytes, string err)> FetchAndVerifyManifestAsync(string fileName, string dstPath)
+            async Task<(bool ok, long bytes, string err)> FetchAndVerifyManifestAsync(string fileName, string dstPath, string urlOverride = null)
             {
                 string tmpPath = dstPath + ".part";
                 try
@@ -975,7 +1104,7 @@ namespace AgaViewer.Core
                     }
                     else
                     {
-                        string url = BuildManifestUrl(source, fileName);
+                        string url = urlOverride ?? BuildManifestUrl(source, fileName);
                         using (var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseContentRead, ct))
                         {
                             if (!resp.IsSuccessStatusCode)
@@ -1026,11 +1155,12 @@ namespace AgaViewer.Core
             string revText = string.Empty;
             if (revName != null)
             {
-                StatusMessage = $"Copying {revName} from mirror...";
+                StatusMessage = isLocal ? $"Copying {revName} from mirror..." : $"Downloading {revName}...";
                 string revDst = Path.Combine(targetAssetDir, revName);
-                var revRes = await FetchAndVerifyManifestAsync(revName, revDst);
+                string revUrl = isLocal ? null : BuildRevManifestUrl(source, revName);
+                var revRes = await FetchAndVerifyManifestAsync(revName, revDst, revUrl);
                 CompletedCount = 3;
-                revText = revRes.ok ? $" + {revName}" : $" ({revName} copy failed)";
+                revText = revRes.ok ? $" + {revName}" : $" ({revName} fetch failed)";
             }
 
             string sizeText = FormatSize(BytesDownloaded);
