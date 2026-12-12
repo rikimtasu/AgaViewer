@@ -265,17 +265,17 @@ namespace AgaViewer.Viewer
                 }
             }
 
-            // 3. Auto-switch DisplayMode cleanly:
+            // 3. Auto-switch DisplayMode cleanly, one way only:
             //    - Battle/Generic clips switch Home -> Battle so _btl skirt/sleeves/gear animate properly
-            //    - Home Humanoid clips switch Battle -> Home when no Top/Bottom Gear is equipped
+            //    - Battle is sticky: Home Humanoid clips (poses, auto-played home pose after a body
+            //      load, stage poses, scene-restore clip replay, ...) must NOT switch Battle -> Home,
+            //      otherwise any part/pose/scene change silently drops the user out of Battle mode.
+            //      Battle persists until the user manually switches to Home (Home Mode button, or a
+            //      scene restore whose saved mode is Home). The Humanoid/Generic animator rig below
+            //      still follows the clip itself, independent of the display outfit set.
             if (!needsHumanoid && assembler.DisplayMode == AvatarDisplayMode.Home)
             {
                 assembler.SetDisplayMode(AvatarDisplayMode.Battle);
-            }
-            else if (needsHumanoid && assembler.DisplayMode == AvatarDisplayMode.Battle &&
-                     assembler.CurrentTopGear == null && assembler.CurrentBottomGear == null)
-            {
-                assembler.SetDisplayMode(AvatarDisplayMode.Home);
             }
 
             // 3b. Auto-pair facial expression rig with the animation clip:

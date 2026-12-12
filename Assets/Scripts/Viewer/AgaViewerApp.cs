@@ -2967,8 +2967,8 @@ namespace AgaViewer.Viewer
                     slot.EffectPlayer?.OnClipPlayed(ss.clipAssetPath);
                 }
 
-                // Clip playback auto-switches DisplayMode (Home<->Battle by clip rig / equipped
-                // gear), which would clobber the saved mode. Re-apply it last so the user's
+                // Clip playback can auto-switch Home -> Battle (battle clip rig), which would
+                // clobber a saved Home mode. Re-apply the saved mode last so the user's
                 // explicit Home/Battle choice is what survives the restore.
                 slot.Assembler.SetDisplayMode((AvatarDisplayMode)Mathf.Clamp(ss.displayMode, 0, 1));
 
