@@ -167,6 +167,12 @@ namespace AgaViewer.Core
         public List<DynamicEffectRule> DynamicEffectRules { get; private set; } = new List<DynamicEffectRule>();
         public List<ActressColorPreset> ActressColors { get; private set; } = new List<ActressColorPreset>();
         private readonly Dictionary<string, Color> _actressColorMap = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
+        // Official romaji names (actress.json "roma" column via actress_message.json), keyed by
+        // actressId and by Japanese name. IndexedParts built from gear/weapon tables sometimes
+        // carry a Japanese name without romaji or an id without either; these maps let the UI
+        // resolve romaji from any other part of the same actress.
+        private readonly Dictionary<string, string> _actressRomaById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _actressRomaByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private List<ActressHomePoseEntry> _actressHomePoseList = new List<ActressHomePoseEntry>();
         private readonly Dictionary<string, string> _actressHomePoseMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedEffect> _effectById = new Dictionary<string, IndexedEffect>(StringComparer.OrdinalIgnoreCase);
@@ -3105,6 +3111,21 @@ namespace AgaViewer.Core
         }
 
         /// <summary>
+        /// Resolves an actress's official romaji name (e.g. "Agatsuma Kaede") by actressId,
+        /// falling back to her Japanese name. Returns false for placeholder/dummy actresses
+        /// that have no romaji entry in the master tables.
+        /// </summary>
+        public bool TryGetActressRoma(string actressId, string actressName, out string roma)
+        {
+            if (!string.IsNullOrEmpty(actressId) && _actressRomaById.TryGetValue(actressId, out roma))
+                return true;
+            if (!string.IsNullOrEmpty(actressName) && _actressRomaByName.TryGetValue(actressName, out roma))
+                return true;
+            roma = null;
+            return false;
+        }
+
+        /// <summary>
         /// Maps an Alice Gear Aegis actressId to her source IP / Collaboration franchise for 2-level IP -> Actress grouping.
         /// </summary>
         public static string GetActressIpGroup(string actressId, out int sortOrder)
@@ -3207,6 +3228,8 @@ namespace AgaViewer.Core
             PartById.Clear();
             _firstFaceByActress.Clear();
             _firstHairByActress.Clear();
+            _actressRomaById.Clear();
+            _actressRomaByName.Clear();
             foreach (PartCategory cat in Enum.GetValues(typeof(PartCategory)))
                 PartsByCategory[cat] = new List<IndexedPart>();
 
@@ -3222,6 +3245,13 @@ namespace AgaViewer.Core
                     ((existing.isUnusedInGame || existing.isUnimplemented) && !p.isUnusedInGame && !p.isUnimplemented))
                 {
                     PartById[p.partId] = p;
+                }
+                if (!string.IsNullOrEmpty(p.actressRoma))
+                {
+                    if (!string.IsNullOrEmpty(p.actressId))
+                        _actressRomaById[p.actressId] = p.actressRoma;
+                    if (!string.IsNullOrEmpty(p.actressName))
+                        _actressRomaByName[p.actressName] = p.actressRoma;
                 }
                 if (p.category == PartCategory.Face && !string.IsNullOrEmpty(p.actressId) &&
                     (!_firstFaceByActress.TryGetValue(p.actressId, out var ef) || ((ef.isUnusedInGame || ef.isUnimplemented) && !p.isUnusedInGame && !p.isUnimplemented)))

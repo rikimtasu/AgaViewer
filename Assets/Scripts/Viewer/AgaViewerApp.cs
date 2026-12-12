@@ -1191,12 +1191,27 @@ namespace AgaViewer.Viewer
             return "_shared";
         }
 
-        private static string GetPartGroupTitle(IndexedPart p)
+        private string GetPartGroupTitle(IndexedPart p)
         {
             if (p == null) return "Shared / Generic";
-            if (!string.IsNullOrEmpty(p.actressName)) return p.actressName;
-            if (!string.IsNullOrEmpty(p.actressId)) return $"Actress #{p.actressId}";
-            return "Shared / Generic";
+
+            // "[052] Agatsuma Kaede (吾妻 楓)": actress number + official romaji name
+            // (actress.json "roma" column via actress_message.json) + Japanese name.
+            // Falls back to whichever pieces a part actually carries.
+            string roma = p.actressRoma;
+            if (string.IsNullOrEmpty(roma) && _catalog != null)
+                _catalog.TryGetActressRoma(p.actressId, p.actressName, out roma);
+
+            string jp = p.actressName;
+            if (!string.IsNullOrEmpty(roma) && string.Equals(roma, jp, StringComparison.Ordinal))
+                jp = null;
+
+            string title = !string.IsNullOrEmpty(roma) ? roma : jp;
+            if (string.IsNullOrEmpty(title))
+                return !string.IsNullOrEmpty(p.actressId) ? $"Actress #{p.actressId}" : "Shared / Generic";
+            if (!string.IsNullOrEmpty(jp) && !string.IsNullOrEmpty(roma))
+                title = $"{roma} ({jp})";
+            return !string.IsNullOrEmpty(p.actressId) ? $"[{p.actressId}] {title}" : title;
         }
 
         private static string TrimActressPrefix(IndexedPart p)
@@ -2663,7 +2678,18 @@ namespace AgaViewer.Viewer
 
                 bgmTrackId = _bgmPlayer?.CurrentTrack?.fileName ?? string.Empty,
                 bgmVolume = _bgmPlayer != null ? _bgmPlayer.Volume : 0.35f,
-                bgmMuted = _bgmPlayer != null && _bgmPlayer.Muted
+                bgmMuted = _bgmPlayer != null && _bgmPlayer.Muted,
+
+                hasRenderQuality = _supersampler != null,
+                renderScale = _supersampler != null ? _supersampler.RenderScale : 1f,
+                msaaLevel = _supersampler != null ? _supersampler.MsaaLevel : 0,
+                dlaaMode = _supersampler != null ? (int)_supersampler.CurrentDlaaMode : 0,
+                dlssPreset = _supersampler != null ? (int)_supersampler.CurrentDlssPreset : (int)DlssRenderPreset.PresetK,
+                dlaaSharpness = _supersampler != null ? _supersampler.DlaaSharpness : 0.35f,
+                mirrorScale = PlanarMirrorRenderer.GlobalMirrorScale,
+                mirrorGlassSheen = PlanarMirrorRenderer.GlobalMirrorGlassSheen,
+                autoPlayDefaultHomePose = _autoPlayDefaultHomePose,
+                autoPairFaceHair = _autoPairFaceHair
             };
 
             for (int i = 0; i < _slots.Count; i++)
@@ -2808,6 +2834,28 @@ namespace AgaViewer.Viewer
             _specialGfxEnabled = state.specialGfxEnabled;
             _specialGfxScale = Mathf.Clamp(state.specialGfxScale > 0.05f ? state.specialGfxScale : 1f, 0.1f, 3f);
 
+            _autoPlayDefaultHomePose = state.autoPlayDefaultHomePose;
+            _autoPairFaceHair = state.autoPairFaceHair;
+
+            // Restore viewer render quality (SSAA / MSAA / DLAA / DLSS preset / mirror).
+            // SetMsaaLevel runs first so SetDlaaMode can restore QualitySettings.antiAliasing from it.
+            if (state.hasRenderQuality)
+            {
+                if (_supersampler != null)
+                {
+                    _supersampler.SetMsaaLevel(state.msaaLevel);
+                    _supersampler.SetRenderScale(state.renderScale > 0.05f ? Mathf.Clamp(state.renderScale, 1f, 4f) : 1f);
+                    if (state.dlssPreset >= 0 && Enum.IsDefined(typeof(DlssRenderPreset), (uint)state.dlssPreset))
+                        _supersampler.SetDlssPreset((DlssRenderPreset)(uint)state.dlssPreset);
+                    _supersampler.DlaaSharpness = Mathf.Clamp01(state.dlaaSharpness);
+                    _supersampler.SetDlaaMode(state.dlaaMode == (int)DlaaMode.NvidiaNative ? DlaaMode.NvidiaNative
+                        : state.dlaaMode == (int)DlaaMode.ShaderTaa ? DlaaMode.ShaderTaa
+                        : DlaaMode.Off);
+                }
+                PlanarMirrorRenderer.GlobalMirrorScale = state.mirrorScale > 0.05f ? Mathf.Clamp(state.mirrorScale, 0.5f, 2f) : 1f;
+                PlanarMirrorRenderer.GlobalMirrorGlassSheen = state.mirrorGlassSheen;
+            }
+
             _bgPreset = Mathf.Clamp(state.bgPreset, 0, BgPresets.Length - 1);
             if (_mainCamera != null)
             {
@@ -2918,6 +2966,11 @@ namespace AgaViewer.Viewer
                     slot.Assembler.ResetPhysics();
                     slot.EffectPlayer?.OnClipPlayed(ss.clipAssetPath);
                 }
+
+                // Clip playback auto-switches DisplayMode (Home<->Battle by clip rig / equipped
+                // gear), which would clobber the saved mode. Re-apply it last so the user's
+                // explicit Home/Battle choice is what survives the restore.
+                slot.Assembler.SetDisplayMode((AvatarDisplayMode)Mathf.Clamp(ss.displayMode, 0, 1));
 
                 slot.ActiveFacePresetIdx = ss.activeFacePresetIdx;
                 if (ss.blendShapes != null && ss.blendShapes.Count > 0 && slot.Assembler.FaceRenderer != null && slot.Assembler.FaceRenderer.sharedMesh != null)
@@ -4963,9 +5016,15 @@ namespace AgaViewer.Viewer
             GUILayout.BeginHorizontal();
             bool isHome = _assembler.DisplayMode == AvatarDisplayMode.Home;
             if (GUILayout.Button("Home Mode", isHome ? _btnActiveStyle : _btnStyle, GUILayout.Height(23)))
+            {
                 _assembler.SetDisplayMode(AvatarDisplayMode.Home);
+                MarkSceneDirty();
+            }
             if (GUILayout.Button("Battle Mode", !isHome ? _btnActiveStyle : _btnStyle, GUILayout.Height(23)))
+            {
                 _assembler.SetDisplayMode(AvatarDisplayMode.Battle);
+                MarkSceneDirty();
+            }
             if (GUILayout.Button("Reset Gear", _resetBtnStyle, GUILayout.Width(72), GUILayout.Height(23)))
             {
                 _assembler.RemoveCategory(PartCategory.TopGear);
@@ -4982,8 +5041,18 @@ namespace AgaViewer.Viewer
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
-            _autoPairFaceHair = GUILayout.Toggle(_autoPairFaceHair, " Auto Face/Hair");
-            _autoPlayDefaultHomePose = GUILayout.Toggle(_autoPlayDefaultHomePose, " Auto Home Pose");
+            bool nextAutoPairFaceHair = GUILayout.Toggle(_autoPairFaceHair, " Auto Face/Hair");
+            if (nextAutoPairFaceHair != _autoPairFaceHair)
+            {
+                _autoPairFaceHair = nextAutoPairFaceHair;
+                MarkSceneDirty();
+            }
+            bool nextAutoHomePose = GUILayout.Toggle(_autoPlayDefaultHomePose, " Auto Home Pose");
+            if (nextAutoHomePose != _autoPlayDefaultHomePose)
+            {
+                _autoPlayDefaultHomePose = nextAutoHomePose;
+                MarkSceneDirty();
+            }
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
@@ -7518,6 +7587,7 @@ namespace AgaViewer.Viewer
                     _gakuShadowSoftness = 0.28f;
                     _gakuShadowOffset = 0.14f;
                     ApplyLighting();
+                    MarkSceneDirty();
                 }
                 GUILayout.EndHorizontal();
 
@@ -7531,6 +7601,7 @@ namespace AgaViewer.Viewer
                     if (GUILayout.Button(scaleNames[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                     {
                         _supersampler.SetRenderScale(scales[i]);
+                        MarkSceneDirty();
                         AgaDebugLog.Info("Render", $"SSAA set to {scaleNames[i]} ({_supersampler.ActiveRenderWidth}x{_supersampler.ActiveRenderHeight}).");
                     }
                 }
@@ -7544,7 +7615,10 @@ namespace AgaViewer.Viewer
                 {
                     bool active = _supersampler.MsaaLevel == msaaOpts[i];
                     if (GUILayout.Button(msaaNames[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                    {
                         _supersampler.SetMsaaLevel(msaaOpts[i]);
+                        MarkSceneDirty();
+                    }
                 }
                 GUILayout.EndHorizontal();
 
@@ -7555,6 +7629,7 @@ namespace AgaViewer.Viewer
                 if (GUILayout.Button("Off", curDlaa == DlaaMode.Off ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                 {
                     _supersampler.SetDlaaMode(DlaaMode.Off);
+                    MarkSceneDirty();
                     AgaDebugLog.Info("Render", "DLAA disabled.");
                 }
                 string nvLabel = _supersampler.IsNvidiaDlaaRunning
@@ -7563,11 +7638,13 @@ namespace AgaViewer.Viewer
                 if (GUILayout.Button(nvLabel, curDlaa == DlaaMode.NvidiaNative ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                 {
                     _supersampler.SetDlaaMode(DlaaMode.NvidiaNative);
+                    MarkSceneDirty();
                     AgaDebugLog.Info("Render", $"DLAA set to NVIDIA Native ({_supersampler.NvidiaDlaaStatus}).");
                 }
                 if (GUILayout.Button("Shader TAA", curDlaa == DlaaMode.ShaderTaa ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
                 {
                     _supersampler.SetDlaaMode(DlaaMode.ShaderTaa);
+                    MarkSceneDirty();
                     AgaDebugLog.Info("Render", "DLAA set to Shader Temporal AA + RCAS.");
                 }
                 GUILayout.EndHorizontal();
@@ -7593,7 +7670,10 @@ namespace AgaViewer.Viewer
                         DlssRenderPreset p = primaryPresets[i];
                         bool active = curPreset == p;
                         if (GUILayout.Button(DlssRenderPresetInfo.GetShortLabel(p), active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(21)))
+                        {
                             _supersampler.SetDlssPreset(p);
+                            MarkSceneDirty();
+                        }
                     }
                     GUILayout.EndHorizontal();
 
@@ -7613,7 +7693,10 @@ namespace AgaViewer.Viewer
                         DlssRenderPreset p = extraPresets[i];
                         bool active = curPreset == p;
                         if (GUILayout.Button(extraLabels[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(20)))
+                        {
                             _supersampler.SetDlssPreset(p);
+                            MarkSceneDirty();
+                        }
                     }
                     GUILayout.EndHorizontal();
 
@@ -7625,7 +7708,10 @@ namespace AgaViewer.Viewer
                 {
                     float sharp = _supersampler.DlaaSharpness;
                     if (DrawSliderWithReset("DLAA Sharpen", ref sharp, 0f, 1f, 0.35f))
+                    {
                         _supersampler.DlaaSharpness = sharp;
+                        MarkSceneDirty();
+                    }
                 }
 
                 // Planar Mirror Resolution & Glass Sheen (shown only when the current scene has an active mirror)
@@ -7639,9 +7725,17 @@ namespace AgaViewer.Viewer
                     {
                         bool active = Mathf.Abs(PlanarMirrorRenderer.GlobalMirrorScale - mScales[i]) < 0.08f;
                         if (GUILayout.Button(mLabels[i], active ? _resetBtnActiveStyle : _resetBtnStyle, GUILayout.Height(22)))
+                        {
                             PlanarMirrorRenderer.GlobalMirrorScale = mScales[i];
+                            MarkSceneDirty();
+                        }
                     }
-                    PlanarMirrorRenderer.GlobalMirrorGlassSheen = GUILayout.Toggle(PlanarMirrorRenderer.GlobalMirrorGlassSheen, " Sheen", GUILayout.Width(64));
+                    bool nextMirrorSheen = GUILayout.Toggle(PlanarMirrorRenderer.GlobalMirrorGlassSheen, " Sheen", GUILayout.Width(64));
+                    if (nextMirrorSheen != PlanarMirrorRenderer.GlobalMirrorGlassSheen)
+                    {
+                        PlanarMirrorRenderer.GlobalMirrorGlassSheen = nextMirrorSheen;
+                        MarkSceneDirty();
+                    }
                     GUILayout.EndHorizontal();
                 }
 

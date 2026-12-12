@@ -53,7 +53,7 @@ namespace AgaViewer.Viewer
     [Serializable]
     public sealed class SavedSceneState
     {
-        public int version = 2;
+        public int version = 3;
         public string assetDir;
         public int activeSlotIdx;
         public List<SavedActressSlot> slots = new List<SavedActressSlot>();
@@ -135,6 +135,21 @@ namespace AgaViewer.Viewer
         public string bgmTrackId;
         public float bgmVolume = 0.35f;
         public bool bgmMuted;
+
+        // v3: viewer render quality + behaviour toggles (previously reset on every launch).
+        // hasRenderQuality distinguishes a real v3 save from a v2 save, where every field
+        // below would otherwise read as 0/false and be indistinguishable from an explicit
+        // "1.0x SSAA / MSAA off / DLAA off" choice.
+        public bool hasRenderQuality;
+        public float renderScale = 1f;      // SSAA multiplier (1.0 - 4.0)
+        public int msaaLevel;               // 0 / 2 / 4 / 8
+        public int dlaaMode;                // DlaaMode: 0 = Off, 1 = NvidiaNative, 2 = ShaderTaa
+        public int dlssPreset = 11;         // DlssRenderPreset (PresetK)
+        public float dlaaSharpness = 0.35f;
+        public float mirrorScale = 1f;      // PlanarMirrorRenderer.GlobalMirrorScale
+        public bool mirrorGlassSheen = true;
+        public bool autoPlayDefaultHomePose;
+        public bool autoPairFaceHair = true;
     }
 
     public static class ScenePersistence
