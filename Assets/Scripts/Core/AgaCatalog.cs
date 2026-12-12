@@ -138,6 +138,13 @@ namespace AgaViewer.Core
         public string assetDir;
         public string manifestFileName;
         public int cachedBundleCount;
+        // Content fingerprint: bundle files keep stable names across revisions while their
+        // content changes, and the master-table bundle can be replaced under the same
+        // manifest name/count. Without these, a stale catalog (old names/unused flags)
+        // survives asset updates. Zero in caches written before this fingerprint existed.
+        public long manifestFileSize;
+        public long tableBundleSize;
+        public long tableBundleWriteTicks;
         public List<IndexedPart> parts = new List<IndexedPart>();
         public List<IndexedClipBundle> clipBundles = new List<IndexedClipBundle>();
         public List<IndexedStage> stages = new List<IndexedStage>();
@@ -264,8 +271,9 @@ namespace AgaViewer.Core
                 yield break;
             }
 
-            // Try fast disk cache first
-            if (TryLoadDiskCache(assetDir, manifestName, cached.Count))
+            // Try fast disk cache first (validated against manifest + master-table file fingerprint)
+            ComputeCacheFingerprint(commonManifest, bundles, out long cacheManifestSize, out long cacheTableSize, out long cacheTableTicks);
+            if (TryLoadDiskCache(assetDir, manifestName, cached.Count, cacheManifestSize, cacheTableSize, cacheTableTicks))
             {
                 RebuildLookups();
                 onProgress?.Invoke($"Loaded cached catalog ({AllParts.Count} parts, {ClipBundles.Count} clip packs, {Stages.Count} stages, {BgmTracks.Count} BGM).", 1f);
@@ -740,7 +748,7 @@ namespace AgaViewer.Core
             DisambiguateDuplicateStageLabels(Stages);
 
             RebuildLookups();
-            SaveDiskCache(assetDir, manifestName, cached.Count);
+            SaveDiskCache(assetDir, manifestName, cached.Count, cacheManifestSize, cacheTableSize, cacheTableTicks);
             string summary = $"Indexed {AllParts.Count} parts, {ClipBundles.Count} clip packs, {Stages.Count} stages, {BgmTracks.Count} BGM, {Effects.Count} FX.";
             Debug.Log($"[AgaViewer] {summary}");
             onProgress?.Invoke(summary, 1f);
@@ -1583,17 +1591,53 @@ namespace AgaViewer.Core
             return theme + variant;
         }
 
+        /// <summary>
+        /// Locates the master-table bundle (assets/*.json.bytes). Normally the well-known
+        /// jp/assets/scene bundle; if that file is absent (renamed by a newer game revision),
+        /// falls back to the newest local rev.&lt;n&gt; manifest's jp/assets/scene entries and
+        /// picks the first bundle whose container holds actress.json.bytes.
+        /// </summary>
+        private static string ResolveMasterTableBundleFile(AssetBundleManager bundles)
+        {
+            string known = AssetBundleManager.MasterTableBundleFileName;
+            if (bundles.Exists(known))
+                return known;
+            try
+            {
+                string revPath = ManifestReader.FindLatestManifestFile(bundles.AssetDir, "rev");
+                if (string.IsNullOrEmpty(revPath)) return known;
+                foreach (var e in ManifestReader.ParseAllEntries(revPath))
+                {
+                    if (!string.Equals(e.Directory, "jp/assets/scene", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!bundles.Exists(e.FileName)) continue;
+                    string[] paths = UnityFsContainerPeeker.TryPeekContainerPaths(bundles.GetFullPath(e.FileName));
+                    if (paths == null) continue;
+                    foreach (string p in paths)
+                    {
+                        if (p.EndsWith("actress.json.bytes", StringComparison.OrdinalIgnoreCase))
+                            return e.FileName;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AgaViewer] Master table bundle fallback failed: {ex.Message}");
+            }
+            return known;
+        }
+
         private IEnumerator LoadMasterNamesAsync(
             AssetBundleManager bundles,
             MasterNameBank bank,
             Action<string, float> onProgress)
         {
-            if (!bundles.Exists(AssetBundleManager.MasterTableBundleFileName))
+            string tableBundleFile = ResolveMasterTableBundleFile(bundles);
+            if (!bundles.Exists(tableBundleFile))
                 yield break;
 
             onProgress?.Invoke("Loading master tables (Actresses, Costumes, Gears, Weapons, Accessories, Skills)...", 0.06f);
             AssetBundle tableBundle = null;
-            yield return bundles.LoadBundleAsync(AssetBundleManager.MasterTableBundleFileName, persistent: false, b => tableBundle = b);
+            yield return bundles.LoadBundleAsync(tableBundleFile, persistent: false, b => tableBundle = b);
             if (tableBundle == null)
                 yield break;
 
@@ -2427,7 +2471,7 @@ namespace AgaViewer.Core
             finally
             {
                 // Unload 50 MB master table bundle immediately after extracting lightweight dictionaries
-                bundles.UnloadBundle(AssetBundleManager.MasterTableBundleFileName, true);
+                bundles.UnloadBundle(tableBundleFile, true);
             }
         }
 
@@ -3182,7 +3226,7 @@ namespace AgaViewer.Core
                     sortOrder = 14; return "Hatsune Miku";
                 case 664: case 665:
                     sortOrder = 15; return "Code Geass";
-                case 682: case 683:
+                case 682: case 683: case 685:
                     sortOrder = 16; return "Magical Girl Lyrical Nanoha";
                 default:
                     sortOrder = 17; return "Other Collaborations";
@@ -3585,7 +3629,9 @@ namespace AgaViewer.Core
                 return exact;
             if (!string.IsNullOrEmpty(body.actressId) && _firstFaceByActress.TryGetValue(body.actressId, out var match))
                 return match;
-            return PartsByCategory.TryGetValue(PartCategory.Face, out var any) && any.Count > 0 ? any[0] : null;
+            // No face of this actress is indexed (bundle not downloaded yet): attach nothing
+            // rather than another actress's face, which reads as a placeholder/wrong face.
+            return null;
         }
 
         public IndexedPart FindBestHairForBody(IndexedPart body)
@@ -3595,7 +3641,7 @@ namespace AgaViewer.Core
                 return exact;
             if (!string.IsNullOrEmpty(body.actressId) && _firstHairByActress.TryGetValue(body.actressId, out var match))
                 return match;
-            return PartsByCategory.TryGetValue(PartCategory.Hair, out var any) && any.Count > 0 ? any[0] : null;
+            return null;
         }
 
         public IndexedPart FindOptionalPart(IndexedPart mainGear)
@@ -3635,7 +3681,37 @@ namespace AgaViewer.Core
             return string.Empty;
         }
 
-        private bool TryLoadDiskCache(string assetDir, string manifestName, int cachedBundleCount)
+        private static void ComputeCacheFingerprint(string commonManifestPath, AssetBundleManager bundles,
+            out long manifestSize, out long tableSize, out long tableTicks)
+        {
+            manifestSize = 0;
+            tableSize = 0;
+            tableTicks = 0;
+            try
+            {
+                if (!string.IsNullOrEmpty(commonManifestPath) && File.Exists(commonManifestPath))
+                    manifestSize = new FileInfo(commonManifestPath).Length;
+            }
+            catch { }
+            try
+            {
+                string tableFile = ResolveMasterTableBundleFile(bundles);
+                if (!string.IsNullOrEmpty(tableFile))
+                {
+                    string tablePath = bundles.GetFullPath(tableFile);
+                    if (!string.IsNullOrEmpty(tablePath) && File.Exists(tablePath))
+                    {
+                        var fi = new FileInfo(tablePath);
+                        tableSize = fi.Length;
+                        tableTicks = fi.LastWriteTimeUtc.Ticks;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private bool TryLoadDiskCache(string assetDir, string manifestName, int cachedBundleCount,
+            long manifestSize, long tableSize, long tableTicks)
         {
             try
             {
@@ -3643,6 +3719,8 @@ namespace AgaViewer.Core
                 string json = File.ReadAllText(IndexCachePath);
                 var data = JsonUtility.FromJson<CatalogCacheFile>(json);
                 if (data == null || data.manifestFileName != manifestName || data.cachedBundleCount != cachedBundleCount)
+                    return false;
+                if (data.manifestFileSize != manifestSize || data.tableBundleSize != tableSize || data.tableBundleWriteTicks != tableTicks)
                     return false;
                 if (!string.IsNullOrEmpty(data.assetDir) && !string.Equals(data.assetDir, assetDir, StringComparison.OrdinalIgnoreCase))
                     return false;
@@ -3668,7 +3746,8 @@ namespace AgaViewer.Core
             }
         }
 
-        private void SaveDiskCache(string assetDir, string manifestName, int cachedBundleCount)
+        private void SaveDiskCache(string assetDir, string manifestName, int cachedBundleCount,
+            long manifestSize, long tableSize, long tableTicks)
         {
             try
             {
@@ -3677,6 +3756,9 @@ namespace AgaViewer.Core
                     assetDir = assetDir,
                     manifestFileName = manifestName,
                     cachedBundleCount = cachedBundleCount,
+                    manifestFileSize = manifestSize,
+                    tableBundleSize = tableSize,
+                    tableBundleWriteTicks = tableTicks,
                     parts = AllParts,
                     clipBundles = ClipBundles,
                     stages = Stages,

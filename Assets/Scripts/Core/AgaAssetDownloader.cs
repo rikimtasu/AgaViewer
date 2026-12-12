@@ -195,6 +195,24 @@ namespace AgaViewer.Core
             return false;
         }
 
+        /// <summary>
+        /// A cached file only counts as up to date when its size matches the manifest entry.
+        /// Bundle filenames are stable across revisions while content (hash + size) changes
+        /// underneath them, so presence alone would keep stale files forever (e.g. a costume
+        /// bundle that shipped as a placeholder model in one revision and the real model in
+        /// the next). On-disk .unity3d files carry a 32-byte CRC32 header on top of the
+        /// manifest (CDN) size; raw CDN/mirror copies have no header, so both are accepted.
+        /// </summary>
+        private static bool IsCachedFileCurrent(long diskSize, ManifestReader.ManifestEntry entry)
+        {
+            if (diskSize <= 0) return false;
+            if (entry.Size <= 0) return true;
+            if (diskSize == entry.Size) return true;
+            if (entry.FileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase) && diskSize == entry.Size + 32)
+                return true;
+            return false;
+        }
+
         public static MissingScanSummary ScanMissingAssets(string assetDir)
         {
             var summary = new MissingScanSummary();
@@ -203,6 +221,10 @@ namespace AgaViewer.Core
 
             string commonPath = ManifestReader.FindLatestManifestFile(assetDir, "common");
             string extPath = ManifestReader.FindLatestManifestFile(assetDir, "common-ext");
+            // The master-table bundle (jp/assets/scene/*) is listed only in rev.<n> manifests,
+            // which the game client maintains locally. Including them keeps the tables (and
+            // therefore actress/costume names) in sync with common.<rev> content.
+            string revPath = ManifestReader.FindLatestManifestFile(assetDir, "rev");
             summary.CommonManifestName = commonPath != null ? Path.GetFileName(commonPath) : string.Empty;
             summary.CommonExtManifestName = extPath != null ? Path.GetFileName(extPath) : string.Empty;
             summary.Revision = ManifestReader.ExtractRevision(commonPath ?? extPath);
@@ -212,6 +234,7 @@ namespace AgaViewer.Core
             var localSizes = new Dictionary<string, long>(32768, StringComparer.OrdinalIgnoreCase);
             List<ManifestReader.ManifestEntry> commonEntries = null;
             List<ManifestReader.ManifestEntry> extEntries = null;
+            List<ManifestReader.ManifestEntry> revEntries = null;
 
             Parallel.Invoke(
                 () =>
@@ -245,11 +268,19 @@ namespace AgaViewer.Core
                     {
                         try { extEntries = ManifestReader.ParseAllEntries(extPath); } catch { }
                     }
+                },
+                () =>
+                {
+                    if (!string.IsNullOrEmpty(revPath))
+                    {
+                        try { revEntries = ManifestReader.ParseAllEntries(revPath); } catch { }
+                    }
                 });
 
-            var allEntries = new List<ManifestReader.ManifestEntry>((commonEntries?.Count ?? 0) + (extEntries?.Count ?? 0));
+            var allEntries = new List<ManifestReader.ManifestEntry>((commonEntries?.Count ?? 0) + (extEntries?.Count ?? 0) + (revEntries?.Count ?? 0));
             if (commonEntries != null) allEntries.AddRange(commonEntries);
             if (extEntries != null) allEntries.AddRange(extEntries);
+            if (revEntries != null) allEntries.AddRange(revEntries);
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < allEntries.Count; i++)
@@ -258,7 +289,7 @@ namespace AgaViewer.Core
                 if (string.IsNullOrEmpty(e.FileName) || !seen.Add(e.FileName))
                     continue;
 
-                bool isCached = localSizes.TryGetValue(e.FileName, out long diskSize);
+                bool isCached = localSizes.TryGetValue(e.FileName, out long diskSize) && IsCachedFileCurrent(diskSize, e);
                 long entrySize = e.Size > 0 ? e.Size : diskSize;
 
                 summary.FullTotalCount++;
@@ -298,6 +329,26 @@ namespace AgaViewer.Core
                     {
                         summary.ByCategory[bucket].Add(e);
                         summary.BytesByCategory[bucket] += entrySize;
+                        summary.ByCategory[MissingAssetCategory.ViewerAll].Add(e);
+                        summary.BytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                    }
+                }
+
+                // rev-manifest scene bundles (incl. the master-table bundle) are viewer-critical:
+                // count them under ViewerAll so a normal sync keeps the tables current.
+                if (string.Equals(e.Directory, "jp/assets/scene", StringComparison.OrdinalIgnoreCase))
+                {
+                    summary.FullViewerCount++;
+                    summary.FullViewerBytes += entrySize;
+                    summary.FullBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                    if (isCached)
+                    {
+                        summary.CachedViewerCount++;
+                        summary.CachedViewerBytes += entrySize;
+                        summary.CachedBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                    }
+                    else
+                    {
                         summary.ByCategory[MissingAssetCategory.ViewerAll].Add(e);
                         summary.BytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
                     }
@@ -880,14 +931,26 @@ namespace AgaViewer.Core
             string commonDst = Path.Combine(targetAssetDir, commonName);
             string extDst = Path.Combine(targetAssetDir, extName);
 
-            CompletedCount = 0;
-            FailedCount = 0;
-            TotalCount = 2;
-            BytesDownloaded = 0;
-            TotalBytes = 0;
-
             bool isLocal = IsLocalMirrorFolder(source);
             string mirrorDir = isLocal ? source.Trim().Trim('"') : null;
+
+            // rev.<n> (master-table bundle etc.) lists jp/assets/scene bundles. The game client
+            // maintains it locally; its CDN path is not the plain {base}/rev.<n> layout, so for
+            // CDN sources it cannot be fetched here - but a local mirror folder carries it, and
+            // copying it keeps ScanMissingAssets able to update the master-table bundle.
+            string revName = null;
+            if (isLocal)
+            {
+                string revFound = ManifestReader.FindLatestManifestFile(mirrorDir, "rev");
+                if (!string.IsNullOrEmpty(revFound))
+                    revName = Path.GetFileName(revFound);
+            }
+
+            CompletedCount = 0;
+            FailedCount = 0;
+            TotalCount = revName != null ? 3 : 2;
+            BytesDownloaded = 0;
+            TotalBytes = 0;
 
             async Task<(bool ok, long bytes, string err)> FetchAndVerifyManifestAsync(string fileName, string dstPath)
             {
@@ -900,7 +963,9 @@ namespace AgaViewer.Core
                         string srcPath = Path.Combine(mirrorDir, fileName);
                         if (!File.Exists(srcPath))
                         {
-                            string found = ManifestReader.FindLatestManifestFile(mirrorDir, fileName.StartsWith("common-ext.", StringComparison.OrdinalIgnoreCase) ? "common-ext" : "common");
+                            string prefix = fileName.StartsWith("common-ext.", StringComparison.OrdinalIgnoreCase) ? "common-ext"
+                                : fileName.StartsWith("rev.", StringComparison.OrdinalIgnoreCase) ? "rev" : "common";
+                            string found = ManifestReader.FindLatestManifestFile(mirrorDir, prefix);
                             if (!string.IsNullOrEmpty(found) && string.Equals(Path.GetFileName(found), fileName, StringComparison.OrdinalIgnoreCase))
                                 srcPath = found;
                         }
@@ -958,10 +1023,20 @@ namespace AgaViewer.Core
             var extRes = await FetchAndVerifyManifestAsync(extName, extDst);
             CompletedCount = 2;
 
+            string revText = string.Empty;
+            if (revName != null)
+            {
+                StatusMessage = $"Copying {revName} from mirror...";
+                string revDst = Path.Combine(targetAssetDir, revName);
+                var revRes = await FetchAndVerifyManifestAsync(revName, revDst);
+                CompletedCount = 3;
+                revText = revRes.ok ? $" + {revName}" : $" ({revName} copy failed)";
+            }
+
             string sizeText = FormatSize(BytesDownloaded);
             string summary = extRes.ok
-                ? $"Updated manifest to rev {targetRevision} ({commonName} + {extName}, {sizeText})."
-                : $"Updated manifest to rev {targetRevision} ({commonName}, {sizeText}; {extName} unavailable).";
+                ? $"Updated manifest to rev {targetRevision} ({commonName} + {extName}{revText}, {sizeText})."
+                : $"Updated manifest to rev {targetRevision} ({commonName}{revText}, {sizeText}; {extName} unavailable).";
             AgaDebugLog.Info("Downloader", summary);
             return (true, summary);
         }
@@ -1422,7 +1497,8 @@ namespace AgaViewer.Core
                         {
                             if (ct.IsCancellationRequested) return;
                             string dstPath = Path.Combine(targetAssetDir, entry.FileName);
-                            if (File.Exists(dstPath) && new FileInfo(dstPath).Length > 0)
+                            var dstInfo = new FileInfo(dstPath);
+                            if (dstInfo.Exists && IsCachedFileCurrent(dstInfo.Length, entry))
                             {
                                 Interlocked.Increment(ref _completedCount);
                                 return;

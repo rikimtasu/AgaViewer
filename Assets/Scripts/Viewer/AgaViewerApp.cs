@@ -6807,11 +6807,11 @@ namespace AgaViewer.Viewer
                 GUILayout.Label(dlStatusMsg, _smallWrapLabelStyle);
             }
 
-            // 3. Batch Missing Assets Download (covers what in-game Full Download skipped)
+            // 3. Batch Missing/Outdated Assets Download (covers what in-game Full Download skipped)
             if (scan != null)
             {
                 GUILayout.Space(6);
-                GUILayout.Label("Download Missing Assets to DMM Cache", _headerStyle);
+                GUILayout.Label("Download Missing / Outdated Assets to DMM Cache", _headerStyle);
 
                 MissingAssetCategory[] cats =
                 {
@@ -6831,7 +6831,7 @@ namespace AgaViewer.Viewer
                     "Gear & Battle VFX (hd/effect)",
                     "3D Stages & Sky Domes",
                     "BGM Audio Tracks (.cpk)",
-                    "Full Missing Game Cache (common + common-ext)"
+                    "Full Game Cache (common + common-ext + rev)"
                 };
 
                 bool canStart = !dlRunning && !string.IsNullOrWhiteSpace(_downloaderSourceInput);
