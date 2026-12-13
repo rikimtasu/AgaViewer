@@ -155,6 +155,7 @@ namespace AgaViewer.Viewer
     public static class ScenePersistence
     {
         private static string SaveFilePath => Path.Combine(Application.persistentDataPath, "aga_autosave_scene.json");
+        private static string _lastSavedJson;
 
         public static bool Save(SavedSceneState state)
         {
@@ -162,12 +163,17 @@ namespace AgaViewer.Viewer
             try
             {
                 string path = SaveFilePath;
+                string json = JsonUtility.ToJson(state, prettyPrint: true);
+                // Skip redundant disk writes when scene state has not changed since last save
+                if (string.Equals(json, _lastSavedJson, StringComparison.Ordinal) && File.Exists(path))
+                    return true;
+
                 string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
                 // Write to a temp file first and swap it in, so a crash mid-write never leaves a truncated save.
                 string tmp = path + ".tmp";
-                File.WriteAllText(tmp, JsonUtility.ToJson(state, prettyPrint: true));
+                File.WriteAllText(tmp, json);
                 if (File.Exists(path))
                 {
                     try
@@ -185,6 +191,7 @@ namespace AgaViewer.Viewer
                 {
                     File.Move(tmp, path);
                 }
+                _lastSavedJson = json;
                 return true;
             }
             catch (Exception ex)
@@ -233,6 +240,7 @@ namespace AgaViewer.Viewer
 
         public static void Clear()
         {
+            _lastSavedJson = null;
             foreach (string p in new[] { SaveFilePath, SaveFilePath + ".bak", SaveFilePath + ".tmp" })
             {
                 try

@@ -1,6 +1,6 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
-using System.Text.RegularExpressions;
 
 namespace AgaViewer.Core
 {
@@ -35,11 +35,78 @@ namespace AgaViewer.Core
     /// </summary>
     public static class AnimationLabeler
     {
-        private static readonly Regex ClipRegex = new Regex(
-            @"^anim_([a-z]+)(\d+)_(.+)$",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly ConcurrentDictionary<string, ClipLabelInfo> DescribeCache =
+            new ConcurrentDictionary<string, ClipLabelInfo>(StringComparer.OrdinalIgnoreCase);
 
         public static ClipLabelInfo Describe(string clipAssetPath)
+        {
+            if (string.IsNullOrEmpty(clipAssetPath))
+                return default;
+
+            if (DescribeCache.TryGetValue(clipAssetPath, out ClipLabelInfo cached))
+                return cached;
+
+            ClipLabelInfo info = DescribeUncached(clipAssetPath);
+            if (DescribeCache.Count < 16384)
+                DescribeCache.TryAdd(clipAssetPath, info);
+            return info;
+        }
+
+        private static bool TryParseAnimPrefix(string raw, out string letter, out string numStr, out int num, out string rest)
+        {
+            letter = null;
+            numStr = null;
+            num = 0;
+            rest = null;
+            if (string.IsNullOrEmpty(raw) || raw.Length < 8 || !raw.StartsWith("anim_", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            int i = 5;
+            int len = raw.Length;
+            int letterStart = i;
+            while (i < len)
+            {
+                char c = raw[i];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) i++;
+                else break;
+            }
+            if (i == letterStart || i >= len) return false;
+
+            int numStart = i;
+            int val = 0;
+            while (i < len)
+            {
+                char c = raw[i];
+                if (c >= '0' && c <= '9') { val = val * 10 + (c - '0'); i++; }
+                else break;
+            }
+            if (i == numStart || i >= len - 1 || raw[i] != '_') return false;
+
+            // Fast lowercase for 1-char letter (99% of clip codes: a,b,c,d,n,o,p,h,s,f...)
+            if ((numStart - letterStart) == 1)
+            {
+                char lc = raw[letterStart];
+                if (lc >= 'A' && lc <= 'Z') lc = (char)(lc + 32);
+                letter = lc switch
+                {
+                    'a' => "a", 'b' => "b", 'c' => "c", 'd' => "d", 'e' => "e",
+                    'f' => "f", 'g' => "g", 'h' => "h", 'i' => "i", 'm' => "m",
+                    'n' => "n", 'o' => "o", 'p' => "p", 's' => "s", 'w' => "w",
+                    _ => lc.ToString()
+                };
+            }
+            else
+            {
+                letter = raw.Substring(letterStart, numStart - letterStart).ToLowerInvariant();
+            }
+
+            numStr = raw.Substring(numStart, i - numStart);
+            num = val;
+            rest = raw.Substring(i + 1);
+            return true;
+        }
+
+        private static ClipLabelInfo DescribeUncached(string clipAssetPath)
         {
             string raw = Path.GetFileNameWithoutExtension(clipAssetPath);
             bool isHom = raw.IndexOf("_hom", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -49,8 +116,8 @@ namespace AgaViewer.Core
 
             string targetTag = isHom ? "Humanoid" : isArm ? "TopGear" : isLeg ? "BtmGear" : "Body";
 
-            Match m = ClipRegex.Match(raw);
-            if (!m.Success)
+            // Zero-regex manual parse matching ^anim_([a-z]+)(\d+)_(.+)$ (case-insensitive)
+            if (!TryParseAnimPrefix(raw, out string letter, out string numStr, out int num, out string rest))
             {
                 if (raw.StartsWith("hom_", StringComparison.OrdinalIgnoreCase))
                 {
@@ -78,9 +145,6 @@ namespace AgaViewer.Core
                 };
             }
 
-            string letter = m.Groups[1].Value.ToLowerInvariant();
-            string numStr = m.Groups[2].Value;
-            int.TryParse(numStr, out int num);
             string code = letter + numStr;
 
             string specific = LookupExactCode(code);
@@ -217,7 +281,7 @@ namespace AgaViewer.Core
                     break;
             }
 
-            string suffix = m.Groups[3].Value
+            string suffix = rest
                 .Replace("_hom_001", "")
                 .Replace("_chr_001", "")
                 .Replace("_arm_001", "")

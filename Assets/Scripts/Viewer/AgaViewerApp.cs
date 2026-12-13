@@ -3027,6 +3027,7 @@ namespace AgaViewer.Viewer
             _demoCam?.StopDemoCamera();
             yield return slot.Assembler.LoadBodyAsync(body, _autoPairFaceHair, msg => _statusText = msg);
             slot.ApplyTransform();
+            slot.Assembler.ResetPhysics();
             if (slot.Assembler.CharacterRoot != null)
                 _orbitCam.CharacterAnchor = slot.Assembler.CharacterRoot.transform;
             EnsureActiveActressExpanded();
@@ -4474,14 +4475,73 @@ namespace AgaViewer.Viewer
             GUILayout.EndScrollView();
         }
 
+        private static readonly System.Text.RegularExpressions.Regex SanitizeUrlRegex =
+            new System.Text.RegularExpressions.Regex(@"(?:https?|file)://[^\s""]+",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+        private static readonly System.Text.RegularExpressions.Regex SanitizeUncRegex =
+            new System.Text.RegularExpressions.Regex(@"\\\\[^\s""]*(?:\s+[^\s""]*[\\/][^\s""]*)*",
+                System.Text.RegularExpressions.RegexOptions.Compiled);
+        private static readonly System.Text.RegularExpressions.Regex SanitizeDriveRegex =
+            new System.Text.RegularExpressions.Regex(@"[A-Za-z]:[\\/][^\s""]*(?:\s+[^\s""]*[\\/][^\s""]*)*",
+                System.Text.RegularExpressions.RegexOptions.Compiled);
+        private static readonly System.Text.RegularExpressions.Regex SanitizeUnixHomeRegex =
+            new System.Text.RegularExpressions.Regex(@"/(?:Users|home)/[^\s""/]+/[^\s""]*",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        private readonly Dictionary<string, string> _sanitizeCache = new Dictionary<string, string>(512, StringComparer.Ordinal);
+
+        private static bool MayContainSensitivePathOrUrl(string text)
+        {
+            int len = text.Length;
+            for (int i = 0; i < len; i++)
+            {
+                char c = text[i];
+                if (c == '\\')
+                {
+                    if (i + 1 < len && text[i + 1] == '\\') return true; // UNC
+                }
+                else if (c == ':')
+                {
+                    if (i + 2 < len && text[i + 1] == '/' && text[i + 2] == '/') return true; // ://
+                    if (i > 0 && i + 1 < len && (text[i + 1] == '\\' || text[i + 1] == '/'))
+                    {
+                        char prev = text[i - 1];
+                        if ((prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z')) return true; // C:\ or C:/
+                    }
+                }
+                else if (c == '/' && i + 5 < len)
+                {
+                    char n1 = text[i + 1];
+                    if (n1 == 'U' || n1 == 'u' || n1 == 'H' || n1 == 'h') return true; // /Users/ or /home/
+                }
+            }
+            return false;
+        }
+
         private string SanitizeSensitiveText(string text)
         {
             if (_showSensitiveInfo || string.IsNullOrEmpty(text))
                 return text ?? string.Empty;
-            string s = System.Text.RegularExpressions.Regex.Replace(
-                text, @"[A-Za-z]:\\Users\\[^\\\/\s""]+", @"<User>", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            s = System.Text.RegularExpressions.Regex.Replace(
-                s, @"https?://[^\s""]+", @"<CDN URL (Hidden)>", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+            if (_sanitizeCache.TryGetValue(text, out string cached))
+                return cached;
+
+            // Zero-allocation fast path: 90%+ of UI/log strings have no URL or local path trigger!
+            if (!MayContainSensitivePathOrUrl(text))
+                return text;
+
+            // URL first (http/file mirrors may embed local paths or usernames), then any
+            // hard/local path: UNC shares, drive-absolute paths on ANY drive/folder (not just
+            // under \Users\<name>), and Unix-style home paths. Game-internal relative asset
+            // paths (hd/..., jp/assets/...) intentionally pass through untouched.
+            string s = SanitizeUrlRegex.Replace(text, @"<URL (Hidden)>");
+            s = SanitizeUncRegex.Replace(s, @"<Path (Hidden)>");
+            s = SanitizeDriveRegex.Replace(s, @"<Path (Hidden)>");
+            s = SanitizeUnixHomeRegex.Replace(s, @"<Path (Hidden)>");
+
+            if (_sanitizeCache.Count >= 512)
+                _sanitizeCache.Clear();
+            _sanitizeCache[text] = s;
             return s;
         }
 
@@ -6795,7 +6855,7 @@ namespace AgaViewer.Viewer
                 GUI.Box(pb, string.Empty);
                 GUI.Box(new Rect(pb.x, pb.y, pb.width * dlProgress, pb.height), string.Empty, _btnActiveStyle);
                 GUILayout.BeginHorizontal();
-                GUILayout.Label(dlStatusMsg, _smallWrapLabelStyle, GUILayout.ExpandWidth(true));
+                GUILayout.Label(SanitizeSensitiveText(dlStatusMsg), _smallWrapLabelStyle, GUILayout.ExpandWidth(true));
                 if (GUILayout.Button("Cancel", _resetBtnStyle, GUILayout.Width(64), GUILayout.Height(21)))
                     _assetDownloader.Cancel();
                 GUILayout.EndHorizontal();
@@ -6804,7 +6864,7 @@ namespace AgaViewer.Viewer
                      dlStatusMsg != "Idle" &&
                      !string.Equals(dlStatusMsg, manifestStatus, StringComparison.Ordinal))
             {
-                GUILayout.Label(dlStatusMsg, _smallWrapLabelStyle);
+                GUILayout.Label(SanitizeSensitiveText(dlStatusMsg), _smallWrapLabelStyle);
             }
 
             // 3. Batch Missing/Outdated Assets Download (covers what in-game Full Download skipped)
@@ -7889,12 +7949,50 @@ namespace AgaViewer.Viewer
             GUILayout.EndHorizontal();
         }
 
+        private int _cachedDebugLogVersion = -1;
+        private bool _cachedDebugLogShowSensitive;
+        private bool _cachedDebugLogErrorsOnly;
+        private string _cachedDebugHeaderText = string.Empty;
+        private readonly List<(string text, Color color)> _cachedDebugLines = new List<(string, Color)>(400);
+
+        private void RefreshDebugLogCacheIfNeeded()
+        {
+            int ver = AgaDebugLog.Version;
+            if (ver == _cachedDebugLogVersion &&
+                _showSensitiveInfo == _cachedDebugLogShowSensitive &&
+                _debugLogErrorsOnly == _cachedDebugLogErrorsOnly)
+                return;
+
+            _cachedDebugLogVersion = ver;
+            _cachedDebugLogShowSensitive = _showSensitiveInfo;
+            _cachedDebugLogErrorsOnly = _debugLogErrorsOnly;
+            _cachedDebugHeaderText = $"Debug Console ({AgaDebugLog.EntryCount} entries | {AgaDebugLog.ErrorCount} err | {AgaDebugLog.WarnCount} warn)";
+
+            _cachedDebugLines.Clear();
+            var snap = AgaDebugLog.GetSnapshot();
+            Color errCol = new Color(1f, 0.45f, 0.45f, 1f);
+            Color warnCol = new Color(1f, 0.85f, 0.40f, 1f);
+            Color infoCol = new Color(0.86f, 0.90f, 0.96f, 1f);
+            for (int i = snap.Length - 1; i >= 0; i--)
+            {
+                var e = snap[i];
+                bool isErr = e.Type == LogType.Error || e.Type == LogType.Exception || e.Type == LogType.Assert;
+                bool isWarn = e.Type == LogType.Warning;
+                if (_debugLogErrorsOnly && !isErr && !isWarn)
+                    continue;
+                Color c = isErr ? errCol : isWarn ? warnCol : infoCol;
+                _cachedDebugLines.Add(($"[{e.Timestamp}] [{e.Category}] {SanitizeSensitiveText(e.Message)}", c));
+            }
+        }
+
         private void DrawDebugLogPanel()
         {
+            RefreshDebugLogCacheIfNeeded();
+
             GUILayout.BeginArea(_debugLogRect, _panelStyle);
 
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"Debug Console ({AgaDebugLog.EntryCount} entries | {AgaDebugLog.ErrorCount} err | {AgaDebugLog.WarnCount} warn)", _headerStyle, GUILayout.ExpandWidth(true));
+            GUILayout.Label(_cachedDebugHeaderText, _headerStyle, GUILayout.ExpandWidth(true));
             if (GUILayout.Button("✕", _resetBtnStyle, GUILayout.Width(26), GUILayout.Height(22)))
                 _debugLogOpen = false;
             GUILayout.EndHorizontal();
@@ -7909,30 +8007,22 @@ namespace AgaViewer.Viewer
                 _debugLogErrorsOnly = true;
             if (GUILayout.Button("Copy", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(21)))
             {
-                GUIUtility.systemCopyBuffer = AgaDebugLog.BuildFullText();
+                GUIUtility.systemCopyBuffer = SanitizeSensitiveText(AgaDebugLog.BuildFullText());
                 _statusText = "Copied debug log to clipboard.";
             }
             if (GUILayout.Button("Clear", _resetBtnStyle, GUILayout.Width(48), GUILayout.Height(21)))
                 AgaDebugLog.Clear();
             GUILayout.EndHorizontal();
 
-            GUILayout.Label($"File: {(_showSensitiveInfo ? AgaDebugLog.LogFilePath : "<Debug Log Path (Hidden)>")}", _smallLabelStyle);
+            GUILayout.Label(_showSensitiveInfo ? ("File: " + AgaDebugLog.LogFilePath) : "File: <Debug Log Path (Hidden)>", _smallLabelStyle);
 
-            var snap = AgaDebugLog.GetSnapshot();
             _debugLogScroll = GUILayout.BeginScrollView(_debugLogScroll);
             Color prevColor = GUI.contentColor;
-            for (int i = snap.Length - 1; i >= 0; i--)
+            for (int i = 0; i < _cachedDebugLines.Count; i++)
             {
-                var e = snap[i];
-                bool isErr = e.Type == LogType.Error || e.Type == LogType.Exception || e.Type == LogType.Assert;
-                bool isWarn = e.Type == LogType.Warning;
-                if (_debugLogErrorsOnly && !isErr && !isWarn)
-                    continue;
-
-                GUI.contentColor = isErr ? new Color(1f, 0.45f, 0.45f, 1f)
-                                 : isWarn ? new Color(1f, 0.85f, 0.40f, 1f)
-                                 : new Color(0.86f, 0.90f, 0.96f, 1f);
-                GUILayout.Label($"[{e.Timestamp}] [{e.Category}] {SanitizeSensitiveText(e.Message)}", _labelStyle);
+                var line = _cachedDebugLines[i];
+                GUI.contentColor = line.color;
+                GUILayout.Label(line.text, _labelStyle);
             }
             GUI.contentColor = prevColor;
             GUILayout.EndScrollView();

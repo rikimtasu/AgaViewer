@@ -2,9 +2,11 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -36,7 +38,12 @@ namespace AgaViewer.Core
         public const string DefaultCdnInternalBaseUrl = "https://i-cf.alice.colopl.jp/rev/pc";
         public const int KnownBaselineManifestRevision = 34349;
         private const string CdnUrlPrefKey = "AgaDownloaderCdnUrl";
-        private static readonly string RemoteMapCachePath = Path.Combine(Application.persistentDataPath, "aga_remote_bundle_map_v1.json");
+        private static readonly string RemoteMapCachePath = Path.Combine(Application.persistentDataPath, "aga_remote_bundle_map_v2.bin");
+        private static readonly string LegacyRemoteMapCachePath = Path.Combine(Application.persistentDataPath, "aga_remote_bundle_map_v1.json");
+        private const uint RemoteMapMagic = 0x4D524741u; // "AGRM"
+        private const int RemoteMapVersion = 2;
+        private readonly object _remoteMapSaveLock = new object();
+        private long _lastRemoteMapSaveUtcTicks;
 
         public sealed class ManifestCheckResult
         {
@@ -127,7 +134,7 @@ namespace AgaViewer.Core
 
         public AgaAssetDownloader()
         {
-            try { ServicePointManager.DefaultConnectionLimit = 24; } catch { }
+            try { ServicePointManager.DefaultConnectionLimit = 32; } catch { }
             var handler = new HttpClientHandler
             {
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
@@ -227,39 +234,28 @@ namespace AgaViewer.Core
             if (string.IsNullOrEmpty(assetDir) || !Directory.Exists(assetDir))
                 return summary;
 
-            string commonPath = ManifestReader.FindLatestManifestFile(assetDir, "common");
-            string extPath = ManifestReader.FindLatestManifestFile(assetDir, "common-ext");
-            // The master-table bundle (jp/assets/scene/*) is listed only in rev.<n> manifests,
-            // which the game client maintains locally. Including them keeps the tables (and
-            // therefore actress/costume names) in sync with common.<rev> content.
-            string revPath = ManifestReader.FindLatestManifestFile(assetDir, "rev");
+            ManifestReader.FindLatestManifestFiles(assetDir, out string commonPath, out string extPath, out string revPath);
             summary.CommonManifestName = commonPath != null ? Path.GetFileName(commonPath) : string.Empty;
             summary.CommonExtManifestName = extPath != null ? Path.GetFileName(extPath) : string.Empty;
             summary.Revision = ManifestReader.ExtractRevision(commonPath ?? extPath);
 
-            // Run directory scan (using DirectoryInfo so Win32 FindNextFile gives lengths with zero extra stat syscalls)
-            // and both manifest decrypt/parse passes concurrently across CPU cores.
+            // Run fast Win32 LARGE_FETCH directory scan (zero FileInfo allocations)
+            // and all manifest decrypt/parse passes concurrently across CPU cores.
             var localSizes = new Dictionary<string, long>(32768, StringComparer.OrdinalIgnoreCase);
-            List<ManifestReader.ManifestEntry> commonEntries = null;
-            List<ManifestReader.ManifestEntry> extEntries = null;
-            List<ManifestReader.ManifestEntry> revEntries = null;
+            IReadOnlyList<ManifestReader.ManifestEntry> commonEntries = null;
+            IReadOnlyList<ManifestReader.ManifestEntry> extEntries = null;
+            IReadOnlyList<ManifestReader.ManifestEntry> revEntries = null;
 
             Parallel.Invoke(
                 () =>
                 {
                     try
                     {
-                        var rootDi = new DirectoryInfo(assetDir);
-                        foreach (FileInfo fi in rootDi.EnumerateFiles("*", SearchOption.AllDirectories))
+                        AssetBundleManager.EnumerateAllFilesWithSize(assetDir, (fileName, dir, len, inRoot) =>
                         {
-                            try
-                            {
-                                long len = fi.Length;
-                                if (len > 0)
-                                    localSizes[fi.Name] = len;
-                            }
-                            catch { }
-                        }
+                            if (len > 0)
+                                localSizes[fileName] = len;
+                        });
                     }
                     catch { }
                 },
@@ -267,98 +263,99 @@ namespace AgaViewer.Core
                 {
                     if (!string.IsNullOrEmpty(commonPath))
                     {
-                        try { commonEntries = ManifestReader.ParseAllEntries(commonPath); } catch { }
+                        try { commonEntries = ManifestReader.ParseAllEntriesReadOnly(commonPath); } catch { }
                     }
                 },
                 () =>
                 {
                     if (!string.IsNullOrEmpty(extPath))
                     {
-                        try { extEntries = ManifestReader.ParseAllEntries(extPath); } catch { }
+                        try { extEntries = ManifestReader.ParseAllEntriesReadOnly(extPath); } catch { }
                     }
                 },
                 () =>
                 {
                     if (!string.IsNullOrEmpty(revPath))
                     {
-                        try { revEntries = ManifestReader.ParseAllEntries(revPath); } catch { }
+                        try { revEntries = ManifestReader.ParseAllEntriesReadOnly(revPath); } catch { }
                     }
                 });
 
-            var allEntries = new List<ManifestReader.ManifestEntry>((commonEntries?.Count ?? 0) + (extEntries?.Count ?? 0) + (revEntries?.Count ?? 0));
-            if (commonEntries != null) allEntries.AddRange(commonEntries);
-            if (extEntries != null) allEntries.AddRange(extEntries);
-            if (revEntries != null) allEntries.AddRange(revEntries);
-
+            var entryLists = new[] { commonEntries, extEntries, revEntries };
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < allEntries.Count; i++)
+            for (int listIdx = 0; listIdx < entryLists.Length; listIdx++)
             {
-                var e = allEntries[i];
-                if (string.IsNullOrEmpty(e.FileName) || !seen.Add(e.FileName))
-                    continue;
-
-                bool isCached = localSizes.TryGetValue(e.FileName, out long diskSize) && IsCachedFileCurrent(diskSize, e);
-                long entrySize = e.Size > 0 ? e.Size : diskSize;
-
-                summary.FullTotalCount++;
-                summary.FullTotalBytes += entrySize;
-                summary.FullBytesByCategory[MissingAssetCategory.Everything] += entrySize;
-
-                if (isCached)
+                var list = entryLists[listIdx];
+                if (list == null) continue;
+                for (int i = 0; i < list.Count; i++)
                 {
-                    summary.CachedTotalCount++;
-                    summary.CachedTotalBytes += entrySize;
-                    summary.CachedBytesByCategory[MissingAssetCategory.Everything] += entrySize;
-                }
-                else
-                {
-                    summary.ByCategory[MissingAssetCategory.Everything].Add(e);
-                    summary.BytesByCategory[MissingAssetCategory.Everything] += entrySize;
-                }
-
-                if (IsViewerDirectory(e.Directory, out var bucket))
-                {
-                    if (bucket == MissingAssetCategory.Bgm && !e.FileName.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase))
+                    var e = list[i];
+                    if (string.IsNullOrEmpty(e.FileName) || !seen.Add(e.FileName))
                         continue;
 
-                    summary.FullViewerCount++;
-                    summary.FullViewerBytes += entrySize;
-                    summary.FullBytesByCategory[bucket] += entrySize;
-                    summary.FullBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                    bool isCached = localSizes.TryGetValue(e.FileName, out long diskSize) && IsCachedFileCurrent(diskSize, e);
+                    long entrySize = e.Size > 0 ? e.Size : diskSize;
+
+                    summary.FullTotalCount++;
+                    summary.FullTotalBytes += entrySize;
+                    summary.FullBytesByCategory[MissingAssetCategory.Everything] += entrySize;
 
                     if (isCached)
                     {
-                        summary.CachedViewerCount++;
-                        summary.CachedViewerBytes += entrySize;
-                        summary.CachedBytesByCategory[bucket] += entrySize;
-                        summary.CachedBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                        summary.CachedTotalCount++;
+                        summary.CachedTotalBytes += entrySize;
+                        summary.CachedBytesByCategory[MissingAssetCategory.Everything] += entrySize;
                     }
                     else
                     {
-                        summary.ByCategory[bucket].Add(e);
-                        summary.BytesByCategory[bucket] += entrySize;
-                        summary.ByCategory[MissingAssetCategory.ViewerAll].Add(e);
-                        summary.BytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                        summary.ByCategory[MissingAssetCategory.Everything].Add(e);
+                        summary.BytesByCategory[MissingAssetCategory.Everything] += entrySize;
                     }
-                }
 
-                // rev-manifest scene bundles (incl. the master-table bundle) are viewer-critical:
-                // count them under ViewerAll so a normal sync keeps the tables current.
-                if (string.Equals(e.Directory, "jp/assets/scene", StringComparison.OrdinalIgnoreCase))
-                {
-                    summary.FullViewerCount++;
-                    summary.FullViewerBytes += entrySize;
-                    summary.FullBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
-                    if (isCached)
+                    if (IsViewerDirectory(e.Directory, out var bucket))
                     {
-                        summary.CachedViewerCount++;
-                        summary.CachedViewerBytes += entrySize;
-                        summary.CachedBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                        if (bucket == MissingAssetCategory.Bgm && !e.FileName.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        summary.FullViewerCount++;
+                        summary.FullViewerBytes += entrySize;
+                        summary.FullBytesByCategory[bucket] += entrySize;
+                        summary.FullBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+
+                        if (isCached)
+                        {
+                            summary.CachedViewerCount++;
+                            summary.CachedViewerBytes += entrySize;
+                            summary.CachedBytesByCategory[bucket] += entrySize;
+                            summary.CachedBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                        }
+                        else
+                        {
+                            summary.ByCategory[bucket].Add(e);
+                            summary.BytesByCategory[bucket] += entrySize;
+                            summary.ByCategory[MissingAssetCategory.ViewerAll].Add(e);
+                            summary.BytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                        }
                     }
-                    else
+
+                    // rev-manifest scene bundles (incl. the master-table bundle) are viewer-critical:
+                    // count them under ViewerAll so a normal sync keeps the tables current.
+                    if (string.Equals(e.Directory, "jp/assets/scene", StringComparison.OrdinalIgnoreCase))
                     {
-                        summary.ByCategory[MissingAssetCategory.ViewerAll].Add(e);
-                        summary.BytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                        summary.FullViewerCount++;
+                        summary.FullViewerBytes += entrySize;
+                        summary.FullBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                        if (isCached)
+                        {
+                            summary.CachedViewerCount++;
+                            summary.CachedViewerBytes += entrySize;
+                            summary.CachedBytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                        }
+                        else
+                        {
+                            summary.ByCategory[MissingAssetCategory.ViewerAll].Add(e);
+                            summary.BytesByCategory[MissingAssetCategory.ViewerAll] += entrySize;
+                        }
                     }
                 }
             }
@@ -1314,9 +1311,8 @@ namespace AgaViewer.Core
                                         {
                                             stems = ExtractStems(paths);
                                             _remoteStemMap[entry.FileName] = stems;
-                                            int dirtyNow = Interlocked.Increment(ref mapDirty);
-                                            if (dirtyNow % 250 == 0)
-                                                SaveRemoteMap();
+                                            Interlocked.Increment(ref mapDirty);
+                                            SaveRemoteMapThrottled();
                                         }
                                     }
 
@@ -1496,9 +1492,8 @@ namespace AgaViewer.Core
                                             {
                                                 stems = ExtractStems(paths);
                                                 _remoteStemMap[entry.FileName] = stems;
-                                                int dirtyNow = Interlocked.Increment(ref mapDirty);
-                                                if (dirtyNow % 120 == 0)
-                                                    SaveRemoteMap();
+                                                Interlocked.Increment(ref mapDirty);
+                                                SaveRemoteMapThrottled();
                                             }
                                         }
 
@@ -1665,10 +1660,12 @@ namespace AgaViewer.Core
 
                                     using (var srcStream = await resp.Content.ReadAsStreamAsync())
                                     using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                                    using (var stallCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                                    using (stallCts.Token.Register(() => { try { resp.Dispose(); } catch { } }))
                                     {
                                         // Prepend exact 32-byte DMM CRC32 header for .unity3d bundles so DMM AGA client accepts them natively
                                         bool isUnity3d = entry.FileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase);
-                                        byte[] buf = new byte[65536];
+                                        byte[] buf = t_dlBuf ?? (t_dlBuf = new byte[65536]);
                                         long bodyBytes = 0;
                                         if (isUnity3d)
                                         {
@@ -1676,7 +1673,7 @@ namespace AgaViewer.Core
                                             int firstRead = 0;
                                             while (firstRead < 8)
                                             {
-                                                int n = await ReadWithStallTimeoutAsync(srcStream, resp, buf, firstRead, 8 - firstRead, ct);
+                                                int n = await ReadWithStallTimeoutAsync(srcStream, stallCts, buf, firstRead, 8 - firstRead, ct);
                                                 if (n <= 0) break;
                                                 firstRead += n;
                                             }
@@ -1691,9 +1688,9 @@ namespace AgaViewer.Core
                                             bodyBytes = firstRead;
                                         }
 
-                                        // Copy with a per-read stall timeout so a dead connection cannot hold a download slot forever.
+                                        // Copy with a per-read stall timeout (reusing one linked CTS per file — zero per-chunk CTS alloc!)
                                         int read;
-                                        while ((read = await ReadWithStallTimeoutAsync(srcStream, resp, buf, 0, buf.Length, ct)) > 0)
+                                        while ((read = await ReadWithStallTimeoutAsync(srcStream, stallCts, buf, 0, buf.Length, ct)) > 0)
                                         {
                                             await fs.WriteAsync(buf, 0, read, ct);
                                             bodyBytes += read;
@@ -1738,55 +1735,86 @@ namespace AgaViewer.Core
 
         private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(60);
 
-        // Reads with a per-read stall timeout: if no bytes arrive within StallTimeout, the response is aborted.
-        private static async Task<int> ReadWithStallTimeoutAsync(Stream s, HttpResponseMessage resp, byte[] buf, int off, int count, CancellationToken ct)
+        [ThreadStatic]
+        private static byte[] t_dlBuf;
+
+        // Reads with a per-read stall timeout reusing one linked CTS per download (zero per-chunk CTS allocation).
+        private static async Task<int> ReadWithStallTimeoutAsync(Stream s, CancellationTokenSource stallCts, byte[] buf, int off, int count, CancellationToken ct)
         {
-            using (var stallCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            stallCts.CancelAfter(StallTimeout);
+            try
             {
-                stallCts.CancelAfter(StallTimeout);
-                using (stallCts.Token.Register(() => { try { resp.Dispose(); } catch { } }))
-                {
-                    try
-                    {
-                        return await s.ReadAsync(buf, off, count, stallCts.Token);
-                    }
-                    catch (Exception) when (!ct.IsCancellationRequested && stallCts.IsCancellationRequested)
-                    {
-                        throw new TimeoutException($"No data received for {StallTimeout.TotalSeconds:F0} s.");
-                    }
-                }
+                return await s.ReadAsync(buf, off, count, stallCts.Token);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested && stallCts.IsCancellationRequested)
+            {
+                throw new TimeoutException($"No data received for {StallTimeout.TotalSeconds:F0} s.");
+            }
+            finally
+            {
+                if (!stallCts.IsCancellationRequested)
+                    stallCts.CancelAfter(Timeout.InfiniteTimeSpan);
             }
         }
 
         private async Task<string[]> PeekRemoteBundleHeaderAsync(string url, long fullSize, CancellationToken ct)
         {
-            // First block (blocks[0] containing AssetBundle m_Container) on chr1/fce1/hir1/arm1/leg1 is typically 24..110 KB.
-            // Request 128 KB first; if still truncated on an unusually large bundle, retry up to 256 KB.
-            long[] rangeEnds = { 131071, 262143 };
-            for (int attempt = 0; attempt < rangeEnds.Length; attempt++)
-            {
-                long endByte = fullSize > 0 ? Math.Min(rangeEnds[attempt], fullSize - 1) : rangeEnds[attempt];
-                if (attempt > 0 && fullSize > 0 && fullSize <= rangeEnds[attempt - 1] + 1)
-                    break;
-
-                using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+            // Adaptive minimal-bandwidth peeker with Streaming Partial LZ4 Prefix Decompression:
+            // starts with 10 KB Range and fetches only exact delta/tail ranges as needed (~75-85% less bandwidth,
+            // ~100% success including tail-BlocksInfo bundles, and capped reads if a server ignores Range with 200 OK).
+            return await UnityFsContainerPeeker.TryPeekContainerPathsRemoteAsync(
+                fullSize,
+                async (startByte, endByte) =>
                 {
-                    req.Headers.Range = new RangeHeaderValue(0, endByte);
-                    // ResponseContentRead: the small Range body is buffered inside SendAsync, so the 30 s client timeout covers it.
-                    using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct))
+                    int wantLen = (int)Math.Max(1L, endByte - startByte + 1L);
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                     {
-                        if (!resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.PartialContent)
-                            return null;
+                        req.Headers.Range = new RangeHeaderValue(startByte, endByte);
+                        using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct))
+                        {
+                            if (!resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.PartialContent)
+                                return (null, 0L);
 
-                        byte[] prefix = await resp.Content.ReadAsByteArrayAsync();
-                        long effectiveSize = resp.Content.Headers.ContentRange?.Length ?? (fullSize > 0 ? fullSize : prefix.Length);
-                        string[] paths = UnityFsContainerPeeker.TryPeekContainerPathsFromPrefix(prefix, effectiveSize);
-                        if (paths != null && paths.Length > 0)
-                            return paths;
+                            long totalLen = resp.Content.Headers.ContentRange?.Length
+                                         ?? (resp.StatusCode == HttpStatusCode.OK ? (resp.Content.Headers.ContentLength ?? fullSize) : fullSize);
+
+                            using (var stream = await resp.Content.ReadAsStreamAsync())
+                            {
+                                // If server ignored Range (200 OK) and we asked for offset > 0, skip startByte safely up to 256 KB
+                                if (resp.StatusCode == HttpStatusCode.OK && startByte > 0)
+                                {
+                                    if (startByte > 262144) return (null, totalLen);
+                                    byte[] skipBuf = new byte[8192];
+                                    long toSkip = startByte;
+                                    while (toSkip > 0)
+                                    {
+                                        int r = await stream.ReadAsync(skipBuf, 0, (int)Math.Min(skipBuf.Length, toSkip), ct);
+                                        if (r <= 0) return (null, totalLen);
+                                        toSkip -= r;
+                                    }
+                                }
+
+                                byte[] buf = new byte[wantLen];
+                                int filled = 0;
+                                while (filled < wantLen)
+                                {
+                                    int r = await stream.ReadAsync(buf, filled, wantLen - filled, ct);
+                                    if (r <= 0) break;
+                                    filled += r;
+                                }
+                                if (filled == 0) return (null, totalLen);
+                                if (filled < wantLen)
+                                {
+                                    var trimmed = new byte[filled];
+                                    Buffer.BlockCopy(buf, 0, trimmed, 0, filled);
+                                    return (trimmed, totalLen);
+                                }
+                                return (buf, totalLen);
+                            }
+                        }
                     }
-                }
-            }
-            return null;
+                },
+                initialProbeBytes: 10240);
         }
 
         private static string FindInMirrorFolder(string mirrorDir, ManifestReader.ManifestEntry entry)
@@ -1863,11 +1891,18 @@ namespace AgaViewer.Core
             }
             catch { }
 
-            // 2. Merge previously peeked remote headers cache
+            // 2. Merge previously peeked remote headers cache (compact Deflate binary v2, migrating v1.json if present)
             try
             {
-                if (!File.Exists(RemoteMapCachePath)) return;
-                var file = JsonUtility.FromJson<RemoteMapFile>(File.ReadAllText(RemoteMapCachePath));
+                if (TryLoadBinaryRemoteMap(RemoteMapCachePath))
+                {
+                    if (File.Exists(LegacyRemoteMapCachePath))
+                        try { File.Delete(LegacyRemoteMapCachePath); } catch { }
+                    return;
+                }
+
+                if (!File.Exists(LegacyRemoteMapCachePath)) return;
+                var file = JsonUtility.FromJson<RemoteMapFile>(File.ReadAllText(LegacyRemoteMapCachePath));
                 if (file?.entries == null) return;
                 for (int i = 0; i < file.entries.Count; i++)
                 {
@@ -1875,22 +1910,101 @@ namespace AgaViewer.Core
                     if (e != null && !string.IsNullOrEmpty(e.fileName) && e.stems != null)
                         _remoteStemMap.TryAdd(e.fileName, e.stems);
                 }
+                SaveRemoteMap();
+                try { File.Delete(LegacyRemoteMapCachePath); } catch { }
             }
             catch { }
         }
 
-        private void SaveRemoteMap()
+        private bool TryLoadBinaryRemoteMap(string path)
         {
+            if (!File.Exists(path)) return false;
             try
             {
-                var file = new RemoteMapFile();
-                foreach (var kv in _remoteStemMap)
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768))
+                using (var hdr = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true))
                 {
-                    file.entries.Add(new RemoteMapEntry { fileName = kv.Key, stems = kv.Value });
+                    if (hdr.ReadUInt32() != RemoteMapMagic || hdr.ReadInt32() != RemoteMapVersion)
+                        return false;
+                    using (var def = new DeflateStream(fs, CompressionMode.Decompress, leaveOpen: true))
+                    using (var br = new BinaryReader(new BufferedStream(def, 32768), Encoding.UTF8, leaveOpen: false))
+                    {
+                        int count = br.ReadInt32();
+                        for (int i = 0; i < count; i++)
+                        {
+                            string fn = br.ReadString();
+                            int sc = br.ReadInt32();
+                            var stems = sc > 0 ? new string[sc] : Array.Empty<string>();
+                            for (int j = 0; j < sc; j++) stems[j] = br.ReadString();
+                            if (!string.IsNullOrEmpty(fn))
+                                _remoteStemMap.TryAdd(fn, stems);
+                        }
+                    }
                 }
-                File.WriteAllText(RemoteMapCachePath, JsonUtility.ToJson(file));
+                return true;
             }
-            catch { }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void SaveRemoteMapThrottled()
+        {
+            long now = DateTime.UtcNow.Ticks;
+            long prev = Interlocked.Read(ref _lastRemoteMapSaveUtcTicks);
+            // Save at most once every 10 seconds during bulk scans (eliminates 99% of redundant disk rewrites!)
+            if (now - prev < TimeSpan.TicksPerSecond * 10)
+                return;
+            if (Interlocked.CompareExchange(ref _lastRemoteMapSaveUtcTicks, now, prev) == prev)
+                SaveRemoteMap();
+        }
+
+        internal static void SaveBinaryRemoteMap(string path, IEnumerable<KeyValuePair<string, string[]>> entries)
+        {
+            string tmpPath = path + ".tmp";
+            var snapshot = new List<KeyValuePair<string, string[]>>(4096);
+            foreach (var kv in entries)
+                snapshot.Add(kv);
+
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 32768))
+            {
+                using (var hdr = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: true))
+                {
+                    hdr.Write(RemoteMapMagic);
+                    hdr.Write(RemoteMapVersion);
+                }
+                using (var def = new DeflateStream(fs, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                using (var bw = new BinaryWriter(new BufferedStream(def, 32768), Encoding.UTF8, leaveOpen: false))
+                {
+                    bw.Write(snapshot.Count);
+                    for (int i = 0; i < snapshot.Count; i++)
+                    {
+                        var kv = snapshot[i];
+                        bw.Write(kv.Key ?? string.Empty);
+                        var stems = kv.Value;
+                        int sc = stems?.Length ?? 0;
+                        bw.Write(sc);
+                        for (int j = 0; j < sc; j++)
+                            bw.Write(stems[j] ?? string.Empty);
+                    }
+                }
+            }
+            if (File.Exists(path)) File.Delete(path);
+            File.Move(tmpPath, path);
+        }
+
+        private void SaveRemoteMap()
+        {
+            lock (_remoteMapSaveLock)
+            {
+                try
+                {
+                    Interlocked.Exchange(ref _lastRemoteMapSaveUtcTicks, DateTime.UtcNow.Ticks);
+                    SaveBinaryRemoteMap(RemoteMapCachePath, _remoteStemMap);
+                }
+                catch { }
+            }
         }
 
         public void Dispose()

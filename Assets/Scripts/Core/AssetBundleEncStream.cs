@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Text;
 
 namespace AgaViewer.Core
 {
@@ -12,15 +11,18 @@ namespace AgaViewer.Core
     /// </summary>
     public sealed class AssetBundleEncStream : Stream
     {
-        private const int CrcPrefixLength = 32;
-        private const int EncStartPos = 8;
-        private const int EncEndPos = 136;
+        internal const int CrcPrefixLength = 32;
+        internal const int EncStartPos = 8;
+        internal const int EncEndPos = 136;
 
         private static readonly byte[] Keys =
         {
             0x1B, 0x59, 0x62, 0x33, 0x78, 0x76, 0x45, 0xB3,
             0x5B, 0x48, 0x39, 0xD7, 0x9C, 0x21, 0x89, 0x94
         };
+
+        [ThreadStatic]
+        private static byte[] t_probeBuf;
 
         private readonly Stream _baseStream;
         private readonly long _offset;
@@ -38,48 +40,56 @@ namespace AgaViewer.Core
         {
             _baseStream = baseStream ?? throw new ArgumentNullException(nameof(baseStream));
 
-            // Detect optional 32-byte "CRC32..." prefix
-            byte[] probe = new byte[40];
+            byte[] probe = t_probeBuf ?? (t_probeBuf = new byte[48]);
             _baseStream.Seek(0, SeekOrigin.Begin);
-            int read = _baseStream.Read(probe, 0, probe.Length);
-
-            if (read >= 32 && probe[0] == 'C' && probe[1] == 'R' && probe[2] == 'C' && probe[3] == '3' && probe[4] == '2')
-            {
-                _offset = CrcPrefixLength;
-            }
-            else
-            {
-                _offset = 0;
-            }
+            int read = _baseStream.Read(probe, 0, 44);
 
             long effectiveLen = overrideFullLength.HasValue ? overrideFullLength.Value : _baseStream.Length;
-            _seed = (uint)Math.Max(0, effectiveLen - _offset);
+            DetectHeader(probe, read, effectiveLen, forceEncrypted, out int dataOffset, out bool encrypted, out uint seed);
 
-            if (forceEncrypted.HasValue)
-            {
-                _encrypted = forceEncrypted.Value;
-            }
-            else
-            {
-                // Auto-detect decrypted/unencrypted bundles (e.g. AGA Helper v0.625 CRC-stripped & decrypted or decompressed):
-                // In plain UnityFS/UnityRaw/UnityWeb bundles, bytes [offset+8..offset+11] are big-endian format version 00 00 00 06..0C
-                bool looksPlain = false;
-                if (read >= _offset + 12)
-                {
-                    bool isUnityRawOrWeb = probe[_offset] == 'U' && probe[_offset + 1] == 'n' && probe[_offset + 2] == 'i' &&
-                                           probe[_offset + 3] == 't' && probe[_offset + 4] == 'y' &&
-                                           (probe[_offset + 5] == 'R' || probe[_offset + 5] == 'W');
-                    int b8 = probe[_offset + 8];
-                    int b9 = probe[_offset + 9];
-                    int b10 = probe[_offset + 10];
-                    int b11 = probe[_offset + 11];
-                    looksPlain = isUnityRawOrWeb || (b8 == 0 && b9 == 0 && b10 == 0 && b11 >= 6 && b11 <= 12);
-                }
-                _encrypted = !looksPlain;
-            }
+            _offset = dataOffset;
+            _encrypted = encrypted;
+            _seed = seed;
 
             _baseStream.Seek(_offset, SeekOrigin.Begin);
             _position = 0;
+        }
+
+        internal static void DetectHeader(
+            byte[] probe,
+            int read,
+            long fullFileLength,
+            bool? forceEncrypted,
+            out int dataOffset,
+            out bool encrypted,
+            out uint seed)
+        {
+            if (read >= 32 && probe[0] == 'C' && probe[1] == 'R' && probe[2] == 'C' && probe[3] == '3' && probe[4] == '2')
+                dataOffset = CrcPrefixLength;
+            else
+                dataOffset = 0;
+
+            seed = (uint)Math.Max(0, fullFileLength - dataOffset);
+
+            if (forceEncrypted.HasValue)
+            {
+                encrypted = forceEncrypted.Value;
+                return;
+            }
+
+            // Auto-detect decrypted/unencrypted bundles:
+            // In plain UnityFS/UnityRaw/UnityWeb bundles, bytes [offset+8..offset+11] are big-endian format version 00 00 00 06..0C
+            bool looksPlain = false;
+            if (read >= dataOffset + 12)
+            {
+                bool isUnityRawOrWeb = probe[dataOffset] == 'U' && probe[dataOffset + 1] == 'n' && probe[dataOffset + 2] == 'i' &&
+                                       probe[dataOffset + 3] == 't' && probe[dataOffset + 4] == 'y' &&
+                                       (probe[dataOffset + 5] == 'R' || probe[dataOffset + 5] == 'W');
+                looksPlain = isUnityRawOrWeb ||
+                             (probe[dataOffset + 8] == 0 && probe[dataOffset + 9] == 0 && probe[dataOffset + 10] == 0 &&
+                              probe[dataOffset + 11] >= 6 && probe[dataOffset + 11] <= 12);
+            }
+            encrypted = !looksPlain;
         }
 
         public override bool CanRead => true;
@@ -130,7 +140,7 @@ namespace AgaViewer.Core
             long startPos = _position;
             int bytesRead = _baseStream.Read(buffer, offset, count);
 
-            if (_encrypted && bytesRead > 0)
+            if (_encrypted && bytesRead > 0 && startPos < EncEndPos)
             {
                 ApplyCipher(buffer, offset, bytesRead, startPos, _seed);
             }
@@ -139,23 +149,25 @@ namespace AgaViewer.Core
             return bytesRead;
         }
 
-        private static void ApplyCipher(byte[] buffer, int offset, int count, long streamPos, uint seed)
+        internal static void ApplyCipher(byte[] buffer, int offset, int count, long streamPos, uint seed)
         {
             long endPos = streamPos + count;
             if (streamPos >= EncEndPos || endPos <= EncStartPos)
                 return;
 
-            long cipherStart = Math.Max(streamPos, EncStartPos);
-            long cipherEnd = Math.Min(endPos, EncEndPos);
+            long cipherStart = streamPos > EncStartPos ? streamPos : EncStartPos;
+            long cipherEnd = endPos < EncEndPos ? endPos : EncEndPos;
 
             int bufIndex = offset + (int)(cipherStart - streamPos);
-            long keyIndex = (cipherStart + seed) & 15;
+            int keyIndex = (int)((cipherStart + seed) & 15);
+            int remaining = (int)(cipherEnd - cipherStart);
+            byte[] keys = Keys;
 
-            for (long p = cipherStart; p < cipherEnd; p++)
+            while (remaining > 0)
             {
-                buffer[bufIndex] ^= Keys[keyIndex & 15];
-                bufIndex++;
-                keyIndex++;
+                buffer[bufIndex++] ^= keys[keyIndex];
+                keyIndex = (keyIndex + 1) & 15;
+                remaining--;
             }
         }
 

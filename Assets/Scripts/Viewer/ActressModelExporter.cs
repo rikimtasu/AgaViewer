@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -735,6 +736,44 @@ namespace AgaViewer.Viewer
 
         // ==================== Binary glTF 2.0 (.glb) Writer ====================
 
+        [StructLayout(LayoutKind.Explicit)]
+        private struct FloatIntUnion
+        {
+            [FieldOffset(0)] public float Float;
+            [FieldOffset(0)] public uint Bits;
+        }
+
+        private static void WriteFloatLE(byte[] dst, int offset, float v)
+        {
+            uint bits = new FloatIntUnion { Float = v }.Bits;
+            dst[offset] = (byte)bits;
+            dst[offset + 1] = (byte)(bits >> 8);
+            dst[offset + 2] = (byte)(bits >> 16);
+            dst[offset + 3] = (byte)(bits >> 24);
+        }
+
+        private static void WriteUInt32LE(byte[] dst, int offset, uint v)
+        {
+            dst[offset] = (byte)v;
+            dst[offset + 1] = (byte)(v >> 8);
+            dst[offset + 2] = (byte)(v >> 16);
+            dst[offset + 3] = (byte)(v >> 24);
+        }
+
+        private static void WriteUInt16LE(byte[] dst, int offset, ushort v)
+        {
+            dst[offset] = (byte)v;
+            dst[offset + 1] = (byte)(v >> 8);
+        }
+
+        private static ulong HashBytesFnv1a(byte[] data)
+        {
+            ulong h = 14695981039346656037UL;
+            for (int i = 0; i < data.Length; i++)
+                h = (h ^ data[i]) * 1099511628211UL;
+            return h;
+        }
+
         private static void WriteGlbFile(GameObject root, List<RenderExportItem> items, string outputPath)
         {
             var bin = new MemoryStream(4 * 1024 * 1024);
@@ -819,6 +858,7 @@ namespace AgaViewer.Viewer
 
             // Deduplicate textures & materials
             var texIdToGltfTex = new Dictionary<int, int>();
+            var pngHashToGltfTex = new Dictionary<(ulong hash, int len), int>();
             var matIdToGltfMat = new Dictionary<int, int>();
 
             int GetOrCreateMaterial(Material mat)
@@ -845,11 +885,17 @@ namespace AgaViewer.Viewer
                         byte[] png = ExtractTextureToPng(mainTex);
                         if (png != null && png.Length > 0)
                         {
-                            int bv = AddBufferView(png, 0);
-                            images.Add($"{{\"bufferView\":{bv},\"mimeType\":\"image/png\"}}");
-                            int imgIdx = images.Count - 1;
-                            textures.Add($"{{\"sampler\":0,\"source\":{imgIdx}}}");
-                            texIdx = textures.Count - 1;
+                            // Content-hash deduplication: never embed duplicate PNG blobs inside the .glb!
+                            var hashKey = (HashBytesFnv1a(png), png.Length);
+                            if (!pngHashToGltfTex.TryGetValue(hashKey, out texIdx))
+                            {
+                                int bv = AddBufferView(png, 0);
+                                images.Add($"{{\"bufferView\":{bv},\"mimeType\":\"image/png\"}}");
+                                int imgIdx = images.Count - 1;
+                                textures.Add($"{{\"sampler\":0,\"source\":{imgIdx}}}");
+                                texIdx = textures.Count - 1;
+                                pngHashToGltfTex[hashKey] = texIdx;
+                            }
                             texIdToGltfTex[tid] = texIdx;
                         }
                     }
@@ -896,9 +942,10 @@ namespace AgaViewer.Viewer
                     float gx = -p.x, gy = p.y, gz = p.z;
                     if (gx < minP.x) minP.x = gx; if (gy < minP.y) minP.y = gy; if (gz < minP.z) minP.z = gz;
                     if (gx > maxP.x) maxP.x = gx; if (gy > maxP.y) maxP.y = gy; if (gz > maxP.z) maxP.z = gz;
-                    Buffer.BlockCopy(BitConverter.GetBytes(gx), 0, posBytes, v * 12, 4);
-                    Buffer.BlockCopy(BitConverter.GetBytes(gy), 0, posBytes, v * 12 + 4, 4);
-                    Buffer.BlockCopy(BitConverter.GetBytes(gz), 0, posBytes, v * 12 + 8, 4);
+                    int po = v * 12;
+                    WriteFloatLE(posBytes, po, gx);
+                    WriteFloatLE(posBytes, po + 4, gy);
+                    WriteFloatLE(posBytes, po + 8, gz);
                 }
                 int posBv = AddBufferView(posBytes, 34962);
                 int posAcc = AddAccessor(posBv, 5126, vCount, "VEC3",
@@ -913,9 +960,10 @@ namespace AgaViewer.Viewer
                     float len = Mathf.Sqrt(nx * nx + ny * ny + nz * nz);
                     if (len > 1e-5f) { nx /= len; ny /= len; nz /= len; }
                     else { nx = 0f; ny = 1f; nz = 0f; }
-                    Buffer.BlockCopy(BitConverter.GetBytes(nx), 0, nrmBytes, v * 12, 4);
-                    Buffer.BlockCopy(BitConverter.GetBytes(ny), 0, nrmBytes, v * 12 + 4, 4);
-                    Buffer.BlockCopy(BitConverter.GetBytes(nz), 0, nrmBytes, v * 12 + 8, 4);
+                    int no = v * 12;
+                    WriteFloatLE(nrmBytes, no, nx);
+                    WriteFloatLE(nrmBytes, no + 4, ny);
+                    WriteFloatLE(nrmBytes, no + 8, nz);
                 }
                 int nrmBv = AddBufferView(nrmBytes, 34962);
                 int nrmAcc = AddAccessor(nrmBv, 5126, vCount, "VEC3");
@@ -925,8 +973,9 @@ namespace AgaViewer.Viewer
                 for (int v = 0; v < vCount; v++)
                 {
                     Vector2 uv = md.UVs[v];
-                    Buffer.BlockCopy(BitConverter.GetBytes(uv.x), 0, uvBytes, v * 8, 4);
-                    Buffer.BlockCopy(BitConverter.GetBytes(1f - uv.y), 0, uvBytes, v * 8 + 4, 4);
+                    int uo = v * 8;
+                    WriteFloatLE(uvBytes, uo, uv.x);
+                    WriteFloatLE(uvBytes, uo + 4, 1f - uv.y);
                 }
                 int uvBv = AddBufferView(uvBytes, 34962);
                 int uvAcc = AddAccessor(uvBv, 5126, vCount, "VEC2");
@@ -1006,8 +1055,8 @@ namespace AgaViewer.Viewer
                         {
                             ushort jOut = infK < infN ? infJ[infK] : (ushort)0;
                             float wOut = infK < infN ? infW[infK] / infSum : 0f;
-                            Buffer.BlockCopy(BitConverter.GetBytes(jOut), 0, jBytes, v * 8 + infK * 2, 2);
-                            Buffer.BlockCopy(BitConverter.GetBytes(wOut), 0, wBytes, v * 16 + infK * 4, 4);
+                            WriteUInt16LE(jBytes, v * 8 + infK * 2, jOut);
+                            WriteFloatLE(wBytes, v * 16 + infK * 4, wOut);
                         }
                     }
                     int jBv = AddBufferView(jBytes, 34962);
@@ -1047,9 +1096,10 @@ namespace AgaViewer.Viewer
                     byte[] idxBuf = new byte[tris.Length * 4];
                     for (int t = 0; t + 2 < tris.Length; t += 3)
                     {
-                        Buffer.BlockCopy(BitConverter.GetBytes((uint)tris[t]), 0, idxBuf, t * 4, 4);
-                        Buffer.BlockCopy(BitConverter.GetBytes((uint)tris[t + 2]), 0, idxBuf, (t + 1) * 4, 4);
-                        Buffer.BlockCopy(BitConverter.GetBytes((uint)tris[t + 1]), 0, idxBuf, (t + 2) * 4, 4);
+                        int io = t * 4;
+                        WriteUInt32LE(idxBuf, io, (uint)tris[t]);
+                        WriteUInt32LE(idxBuf, io + 4, (uint)tris[t + 2]);
+                        WriteUInt32LE(idxBuf, io + 8, (uint)tris[t + 1]);
                     }
                     int iBv = AddBufferView(idxBuf, 34963);
                     int iAcc = AddAccessor(iBv, 5125, tris.Length, "SCALAR");
@@ -1215,15 +1265,22 @@ namespace AgaViewer.Viewer
 
         private static void WriteMatrixColMajor(byte[] dst, int offset, Matrix4x4 m)
         {
-            float[] cols =
-            {
-                m.m00, m.m10, m.m20, m.m30,
-                m.m01, m.m11, m.m21, m.m31,
-                m.m02, m.m12, m.m22, m.m32,
-                m.m03, m.m13, m.m23, m.m33
-            };
-            for (int i = 0; i < 16; i++)
-                Buffer.BlockCopy(BitConverter.GetBytes(cols[i]), 0, dst, offset + i * 4, 4);
+            WriteFloatLE(dst, offset + 0, m.m00);
+            WriteFloatLE(dst, offset + 4, m.m10);
+            WriteFloatLE(dst, offset + 8, m.m20);
+            WriteFloatLE(dst, offset + 12, m.m30);
+            WriteFloatLE(dst, offset + 16, m.m01);
+            WriteFloatLE(dst, offset + 20, m.m11);
+            WriteFloatLE(dst, offset + 24, m.m21);
+            WriteFloatLE(dst, offset + 28, m.m31);
+            WriteFloatLE(dst, offset + 32, m.m02);
+            WriteFloatLE(dst, offset + 36, m.m12);
+            WriteFloatLE(dst, offset + 40, m.m22);
+            WriteFloatLE(dst, offset + 44, m.m32);
+            WriteFloatLE(dst, offset + 48, m.m03);
+            WriteFloatLE(dst, offset + 52, m.m13);
+            WriteFloatLE(dst, offset + 56, m.m23);
+            WriteFloatLE(dst, offset + 60, m.m33);
         }
 
         // ==================== Posed Wavefront OBJ (+MTL+PNG) Writer ====================

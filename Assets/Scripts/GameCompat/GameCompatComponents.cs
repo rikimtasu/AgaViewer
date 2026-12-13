@@ -207,7 +207,7 @@ namespace PhysBone
             public Vector3 LocalAxis;
             public float BoneLength;
             public Vector3 CurrTipWorld;
-            public Vector3 PrevTipWorld;
+            public Vector3 VelWorld;
             public Vector3 PrevRootWorld;
             public float PhysRate;
             public float GravityRate;
@@ -216,7 +216,8 @@ namespace PhysBone
             public bool IsSkirt;
             public int LeftNeighborIndex;
             public float LeftNeighborRestDist;
-            public float[] EffectiveMinDist; // Per-collider adaptive rest clearance (prevents T-pose popping without disabling collision!)
+            public float[] EffectiveMinDist;    // Per-collider adaptive rest clearance at tip (100%)
+            public float[] EffectiveMidMinDist; // Per-collider adaptive rest clearance at midpoint (55%)
         }
 
         private struct BodyCapsuleCollider
@@ -445,11 +446,14 @@ namespace PhysBone
 
                 Vector3 tipWorld = bestChild.position;
                 Vector3 rootWorld = pn.transform.position;
+                Vector3 midWorld = Vector3.Lerp(rootWorld, tipWorld, 0.55f);
                 float nodeWorldR = nodeRadius * GetUniformScale(pn.transform);
 
-                // Pre-compute per-collider adaptive clearance radius so snug bind-pose hair/skirts NEVER pop outward
-                // in T-pose, yet STILL collide cleanly the moment a leg, chest, arm, or head moves toward them!
+                // Pre-compute per-collider adaptive clearance radii at BOTH tip (100%) and midpoint (55%) so snug
+                // bind-pose tunics/skirts/bangs NEVER penetrate their own colliders in T-pose (preventing infinite
+                // spring-vs-collision oscillation), while still colliding cleanly when limbs move toward them!
                 var effMinDist = new float[_colliders.Count];
+                var effMidMinDist = new float[_colliders.Count];
                 for (int ci = 0; ci < _colliders.Count; ci++)
                 {
                     var bc = _colliders[ci];
@@ -457,35 +461,48 @@ namespace PhysBone
                         (bc.EndTr != null && (bc.EndTr == pn.transform || bc.EndTr.IsChildOf(pn.transform))))
                     {
                         effMinDist[ci] = -1f;
+                        effMidMinDist[ci] = -1f;
                         continue;
                     }
                     if (bc.IsSkirtOnly && !isSkirt)
                     {
                         effMinDist[ci] = -1f;
+                        effMidMinDist[ci] = -1f;
                         continue;
                     }
                     if (bc.IsHairOnly && isSkirt)
                     {
                         effMinDist[ci] = -1f;
+                        effMidMinDist[ci] = -1f;
                         continue;
                     }
 
                     GetCapsuleSegment(bc, out Vector3 segA, out Vector3 segB, out float colWorldR);
                     float fullMin = colWorldR + nodeWorldR;
-                    float restDist = DistancePointToSegment(tipWorld, segA, segB);
+                    float restTipDist = DistancePointToSegment(tipWorld, segA, segB);
+                    float restMidDist = DistancePointToSegment(midWorld, segA, segB);
 
-                    // If already slightly closer in bind pose (e.g. tight skirt or bangs), clamp effective radius to
-                    // 96% of rest distance rather than disabling the collider completely! Keep a minimum anatomical floor
-                    // for major torso/thigh capsules so mid-animation outfit swaps never lose collision protection.
-                    if (restDist < fullMin * 0.98f)
+                    // Strictly cap effective collision radius <= 94% of bind-pose rest distance so T-pose is
+                    // guaranteed collision-free (zero perpetual pushout-vs-spring jitter!).
+                    if (restTipDist < fullMin * 0.96f)
                     {
-                        float adapted = restDist * 0.96f;
-                        float floorR = bc.Radius >= 0.07f ? fullMin * 0.62f : 0.015f;
-                        effMinDist[ci] = adapted >= 0.015f ? Mathf.Max(adapted, floorR) : (bc.Radius >= 0.07f ? floorR : -1f);
+                        float adapted = restTipDist * 0.94f;
+                        effMinDist[ci] = adapted >= 0.012f ? adapted : -1f;
                     }
                     else
                     {
                         effMinDist[ci] = fullMin;
+                    }
+
+                    float targetMidMin = fullMin * 0.92f;
+                    if (restMidDist < targetMidMin * 0.96f)
+                    {
+                        float adaptedMid = restMidDist * 0.94f;
+                        effMidMinDist[ci] = adaptedMid >= 0.012f ? adaptedMid : -1f;
+                    }
+                    else
+                    {
+                        effMidMinDist[ci] = targetMidMin;
                     }
                 }
 
@@ -510,7 +527,7 @@ namespace PhysBone
                     LocalAxis = bestChild.localPosition.normalized,
                     BoneLength = bestLen,
                     CurrTipWorld = tipWorld,
-                    PrevTipWorld = tipWorld,
+                    VelWorld = Vector3.zero,
                     PrevRootWorld = rootWorld,
                     PhysRate = physRate,
                     GravityRate = gRate,
@@ -519,7 +536,8 @@ namespace PhysBone
                     IsSkirt = isSkirt,
                     LeftNeighborIndex = -1,
                     LeftNeighborRestDist = 0f,
-                    EffectiveMinDist = effMinDist
+                    EffectiveMinDist = effMinDist,
+                    EffectiveMidMinDist = effMidMinDist
                 });
             }
 
@@ -584,7 +602,7 @@ namespace PhysBone
                 float worldLen = n.BoneLength * GetUniformScale(n.Tr);
                 Vector3 tip = n.Tr.position + (n.Tr.rotation * n.LocalAxis) * worldLen;
                 n.CurrTipWorld = tip;
-                n.PrevTipWorld = tip;
+                n.VelWorld = Vector3.zero;
                 n.PrevRootWorld = n.Tr.position;
                 _nodes[i] = n;
             }
@@ -615,9 +633,10 @@ namespace PhysBone
             float dt = Mathf.Min(Time.deltaTime, maxDeltaT_ > 0.001f ? maxDeltaT_ : 0.03f);
             if (dt <= 0.0001f) return;
 
-            float springRate = Mathf.Clamp(k * 0.05f, 8f, 24f);
-            float springFactor = 1f - Mathf.Exp(-springRate * dt);
-            float dampFactor = Mathf.Exp(-6.8f * dt);
+            // Critically damped explicit-velocity spring integration (frame-rate independent, zero collision bounce!)
+            float stiffness = Mathf.Clamp(k * 0.45f, 45f, 160f);
+            float damping = Mathf.Sqrt(stiffness) * 1.95f; // Near-critical damping: smooth sway, settles cleanly with zero ringing
+            float dampMul = Mathf.Exp(-damping * dt);
             Vector3 gravVec = g.sqrMagnitude > 0.01f ? g : new Vector3(0f, -6f, 0f);
             float resetDist = forceResetLength_ > 0.1f ? Mathf.Min(forceResetLength_, 0.6f) : 0.45f;
             float resetDistSq = resetDist * resetDist;
@@ -657,35 +676,47 @@ namespace PhysBone
                 Vector3 restDir = (restWorldRot * n.LocalAxis).normalized;
                 Vector3 restTip = rootPos + restDir * worldLen;
 
-                // Teleport / animation-switch velocity guard
-                if ((rootPos - n.PrevRootWorld).sqrMagnitude > resetDistSq)
+                // Teleport / costume-switch / animation-switch velocity guard
+                Vector3 rootDelta = rootPos - n.PrevRootWorld;
+                if (rootDelta.sqrMagnitude > resetDistSq)
                 {
                     n.CurrTipWorld = restTip;
-                    n.PrevTipWorld = restTip;
+                    n.VelWorld = Vector3.zero;
                     n.PrevRootWorld = rootPos;
                     n.Tr.rotation = restWorldRot;
                     _nodes[i] = n;
                     continue;
                 }
 
-                // 1. Free spring + gravity Verlet integration (scaled by physRate BEFORE collision!)
-                Vector3 vel = (n.CurrTipWorld - n.PrevTipWorld) * dampFactor;
-                Vector3 freeTip = n.CurrTipWorld + vel;
-                freeTip += (restTip - freeTip) * springFactor;
-                freeTip += gravVec * (n.GravityRate * 0.35f * dt * dt * scale);
+                // 1. Critically damped spring + gravity integration toward exact static equilibrium tip
+                //    (guarantees accel == 0 & vel == 0 at rest — zero Slerp/gravity fight or residual drift!)
+                Vector3 eqDir = (restDir + gravVec * (n.GravityRate * 0.025f * n.PhysRate)).normalized;
+                Quaternion eqDelta = Quaternion.FromToRotation(restDir, eqDir);
+                eqDelta = Quaternion.RotateTowards(Quaternion.identity, eqDelta, n.MaxAngleDeg * 0.35f);
+                Vector3 eqTip = rootPos + (eqDelta * restWorldRot * n.LocalAxis).normalized * worldLen;
+
+                // Scale root-motion follow by (1 - PhysRate): low physRate follows body tightly, high physRate swings freely
+                Vector3 carriedTip = n.CurrTipWorld + rootDelta * (1f - n.PhysRate);
+                Vector3 accel = (eqTip - carriedTip) * stiffness;
+                Vector3 vel = (n.VelWorld + accel * dt) * dampMul;
+                float maxSpeed = 4.5f * scale;
+                if (vel.sqrMagnitude > maxSpeed * maxSpeed)
+                    vel = vel.normalized * maxSpeed;
+
+                Vector3 freeTip = carriedTip + vel * dt;
 
                 Vector3 freeDir = freeTip - rootPos;
                 freeDir = freeDir.sqrMagnitude > 1e-6f ? freeDir.normalized : restDir;
                 Quaternion freeDelta = Quaternion.FromToRotation(restDir, freeDir);
                 freeDelta = Quaternion.RotateTowards(Quaternion.identity, freeDelta, n.MaxAngleDeg);
-                Quaternion preColRot = Quaternion.Slerp(restWorldRot, freeDelta * restWorldRot, n.PhysRate);
+                Quaternion preColRot = freeDelta * restWorldRot;
 
                 Vector3 nextTip = rootPos + (preColRot * n.LocalAxis).normalized * worldLen;
 
-                // 2. Multi-iteration Segment-vs-Capsule collision pushout (checks BOTH midpoint and tip so
-                // thighs/chests never poke through the middle of a skirt panel or hair strand!).
-                // Collision pushout is NEVER attenuated by physRate!
+                // 2. Multi-iteration Segment-vs-Capsule inelastic collision pushout (tip + midpoint)
+                //    Collision pushout cancels inward velocity and never converts push distance into outward velocity!
                 bool collided = false;
+                Vector3 lastPushNormal = Vector3.zero;
                 if (n.EffectiveMinDist != null && n.EffectiveMinDist.Length == colCount)
                 {
                     for (int iter = 0; iter < 2; iter++)
@@ -694,54 +725,62 @@ namespace PhysBone
                         for (int ci = 0; ci < colCount; ci++)
                         {
                             if (!_colActive[ci]) continue;
-                            float minDist = n.EffectiveMinDist[ci];
-                            if (minDist <= 0f) continue;
 
                             // Test tip (100% along bone)
-                            Vector3 closestTip = ClosestPointOnSegment(nextTip, _segA[ci], _segB[ci]);
-                            Vector3 diff = nextTip - closestTip;
-                            float distSq = diff.sqrMagnitude;
-                            if (distSq < minDist * minDist)
+                            float minDist = n.EffectiveMinDist[ci];
+                            if (minDist > 0f)
                             {
-                                Vector3 pushDir = distSq > 1e-8f
-                                    ? (diff / Mathf.Sqrt(distSq))
-                                    : (restTip - closestTip).sqrMagnitude > 1e-6f ? (restTip - closestTip).normalized : Vector3.forward;
-                                nextTip = closestTip + pushDir * minDist;
-                                iterHit = true;
-                                collided = true;
-                            }
-
-                            // Test mid-segment (55% along bone) so thighs/torso don't clip the middle of long skirt/hair bones
-                            Vector3 midPt = Vector3.Lerp(rootPos, nextTip, 0.55f);
-                            Vector3 closestMid = ClosestPointOnSegment(midPt, _segA[ci], _segB[ci]);
-                            Vector3 midDiff = midPt - closestMid;
-                            float midMin = minDist * 0.92f;
-                            float midDistSq = midDiff.sqrMagnitude;
-                            if (midDistSq < midMin * midMin)
-                            {
-                                Vector3 pushDir = midDistSq > 1e-8f
-                                    ? (midDiff / Mathf.Sqrt(midDistSq))
-                                    : (midPt - rootPos).sqrMagnitude > 1e-6f ? (midPt - rootPos).normalized : Vector3.forward;
-                                Vector3 pushedMid = closestMid + pushDir * midMin;
-                                Vector3 newDir = (pushedMid - rootPos);
-                                if (newDir.sqrMagnitude > 1e-6f)
+                                Vector3 closestTip = ClosestPointOnSegment(nextTip, _segA[ci], _segB[ci]);
+                                Vector3 diff = nextTip - closestTip;
+                                float distSq = diff.sqrMagnitude;
+                                if (distSq < minDist * minDist)
                                 {
-                                    nextTip = rootPos + newDir.normalized * worldLen;
+                                    Vector3 pushDir = distSq > 1e-8f
+                                        ? (diff / Mathf.Sqrt(distSq))
+                                        : (restTip - closestTip).sqrMagnitude > 1e-6f ? (restTip - closestTip).normalized : Vector3.forward;
+                                    nextTip = closestTip + pushDir * minDist;
+                                    lastPushNormal = pushDir;
                                     iterHit = true;
                                     collided = true;
+                                }
+                            }
+
+                            // Test mid-segment (55% along bone) using its own bind-pose-safe clearance radius!
+                            float midMin = (n.EffectiveMidMinDist != null && ci < n.EffectiveMidMinDist.Length)
+                                ? n.EffectiveMidMinDist[ci]
+                                : -1f;
+                            if (midMin > 0f)
+                            {
+                                Vector3 midPt = Vector3.Lerp(rootPos, nextTip, 0.55f);
+                                Vector3 closestMid = ClosestPointOnSegment(midPt, _segA[ci], _segB[ci]);
+                                Vector3 midDiff = midPt - closestMid;
+                                float midDistSq = midDiff.sqrMagnitude;
+                                if (midDistSq < midMin * midMin)
+                                {
+                                    Vector3 pushDir = midDistSq > 1e-8f
+                                        ? (midDiff / Mathf.Sqrt(midDistSq))
+                                        : (midPt - rootPos).sqrMagnitude > 1e-6f ? (midPt - rootPos).normalized : Vector3.forward;
+                                    Vector3 pushedMid = closestMid + pushDir * midMin;
+                                    Vector3 newDir = pushedMid - rootPos;
+                                    if (newDir.sqrMagnitude > 1e-6f)
+                                    {
+                                        nextTip = rootPos + newDir.normalized * worldLen;
+                                        lastPushNormal = pushDir;
+                                        iterHit = true;
+                                        collided = true;
+                                    }
                                 }
                             }
                         }
 
                         if (!iterHit) break;
 
-                        // Re-enforce bone length after pushout
                         Vector3 cDir = nextTip - rootPos;
                         nextTip = cDir.sqrMagnitude > 1e-6f ? rootPos + cDir.normalized * worldLen : restTip;
                     }
                 }
 
-                // 3. Apply final rotation (100% collision enforcement with generous 110deg lift for colliding skirts/hair!)
+                // 3. Apply final rotation (100% collision enforcement with inelastic velocity damping)
                 Quaternion finalRot;
                 if (collided)
                 {
@@ -749,22 +788,31 @@ namespace PhysBone
                     Quaternion colDelta = Quaternion.FromToRotation(restDir, colDir);
                     colDelta = Quaternion.RotateTowards(Quaternion.identity, colDelta, n.IsSkirt ? 115f : 95f);
                     finalRot = colDelta * restWorldRot;
+
+                    // Cancel inward normal velocity & apply contact friction (zero rebound/jitter!)
+                    float vn = Vector3.Dot(vel, lastPushNormal);
+                    if (vn < 0f) vel -= lastPushNormal * vn;
+                    vel *= 0.65f;
                 }
                 else
                 {
                     finalRot = preColRot;
                 }
 
+                // Micro-velocity sleep prevents sub-millimeter floating-point drift in static poses
+                if (vel.sqrMagnitude < 1e-6f && rootDelta.sqrMagnitude < 1e-9f)
+                    vel = Vector3.zero;
+
                 n.Tr.rotation = finalRot;
 
-                Vector3 finalTip = rootPos + (finalRot * n.LocalAxis).normalized * worldLen;
-                n.PrevTipWorld = n.CurrTipWorld;
-                n.CurrTipWorld = finalTip;
+                n.CurrTipWorld = rootPos + (finalRot * n.LocalAxis).normalized * worldLen;
+                n.VelWorld = vel;
                 n.PrevRootWorld = rootPos;
                 _nodes[i] = n;
             }
 
             // 4. Gentle lateral neighbor ring relaxation (leftNode_) so adjacent skirt panels lift smoothly together
+            //    Does NOT inject velocity into VelWorld so panels never ring or fight each other!
             for (int i = 0; i < _nodes.Count; i++)
             {
                 var n = _nodes[i];
@@ -788,6 +836,7 @@ namespace PhysBone
                     adjDelta = Quaternion.RotateTowards(Quaternion.identity, adjDelta, 115f);
                     n.Tr.rotation = adjDelta * restWorldRot;
                     n.CurrTipWorld = rootPos + (n.Tr.rotation * n.LocalAxis).normalized * worldLen;
+                    n.VelWorld *= 0.85f;
                     _nodes[i] = n;
                 }
             }

@@ -2,7 +2,9 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using UnityEngine;
 
@@ -188,7 +190,10 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, IndexedPart> _firstFaceByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IndexedPart> _firstHairByActress = new Dictionary<string, IndexedPart>(StringComparer.OrdinalIgnoreCase);
 
-        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v17.json");
+        private static string IndexCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v18.bin");
+        private static string LegacyJsonCachePath => Path.Combine(Application.persistentDataPath, "aga_catalog_index_v17.json");
+        private const uint BinaryCacheMagic = 0x43414741u; // "AGAC"
+        private const int BinaryCacheVersion = 18;
 
         private sealed class MasterNameBank
         {
@@ -287,12 +292,24 @@ namespace AgaViewer.Core
             var bank = new MasterNameBank();
             yield return LoadMasterNamesAsync(bundles, bank, onProgress);
 
-            var partEntries = cached.Where(e => e.Directory == "hd/avatar/parts").ToList();
-            var clipEntries = cached.Where(e => e.Directory == "hd/avatar/clips").ToList();
-            var stageEntries = cached.Where(e => IsStageCatalogDir(e.Directory)).ToList();
-            var cutDemoEntries = cached.Where(e => e.Directory == "hd/cutdemo").ToList();
-            var dynEffectEntries = cached.Where(e => e.Directory == "hd/avatar/dynamiceffect").ToList();
-            var effectEntries = cached.Where(e => e.Directory == "hd/effect").ToList();
+            // Single-pass directory partitioning (replaces 6 full LINQ scans + ToList allocations)
+            var partEntries = new List<ManifestReader.ManifestEntry>(4096);
+            var clipEntries = new List<ManifestReader.ManifestEntry>(1024);
+            var stageEntries = new List<ManifestReader.ManifestEntry>(512);
+            var cutDemoEntries = new List<ManifestReader.ManifestEntry>(256);
+            var dynEffectEntries = new List<ManifestReader.ManifestEntry>(256);
+            var effectEntries = new List<ManifestReader.ManifestEntry>(512);
+            for (int ci = 0; ci < cached.Count; ci++)
+            {
+                var ce = cached[ci];
+                string d = ce.Directory;
+                if (d == "hd/avatar/parts") partEntries.Add(ce);
+                else if (d == "hd/avatar/clips") clipEntries.Add(ce);
+                else if (IsStageCatalogDir(d)) stageEntries.Add(ce);
+                else if (d == "hd/cutdemo") cutDemoEntries.Add(ce);
+                else if (d == "hd/avatar/dynamiceffect") dynEffectEntries.Add(ce);
+                else if (d == "hd/effect") effectEntries.Add(ce);
+            }
             int fxSampleCap = Math.Min(effectEntries.Count, 220);
             int fxStride = fxSampleCap > 0 ? Math.Max(1, effectEntries.Count / fxSampleCap) : 1;
             int totalWork = Math.Max(1, partEntries.Count + clipEntries.Count + stageEntries.Count + cutDemoEntries.Count + dynEffectEntries.Count + fxSampleCap);
@@ -1296,6 +1313,13 @@ namespace AgaViewer.Core
             return catLabel;
         }
 
+        private static readonly Regex AnimDirNumRegex = new Regex(@"^anim_(\d+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SkillAnimSlotRegex = new Regex(@"^skill_anim_(arm|leg)_(\d+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SkillAnimNumRegex = new Regex(@"^skill_anim_(\d+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SpComboRegex = new Regex(@"^spcombo_(melee|shot)_(\d+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex HangerSpecialRegex = new Regex(@"^hanger_special_(\d+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex InterlockCombatRegex = new Regex(@"^interlockcombat_(\d+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static string BuildClipPackDisplayName(string parentDir, string[] clipPaths, MasterNameBank bank, out bool isUnused)
         {
             isUnused = false;
@@ -1306,7 +1330,7 @@ namespace AgaViewer.Core
             Match m;
 
             // 1. anim_XXX (weapon battle style or SP skill pack)
-            m = Regex.Match(parentDir, @"^anim_(\d+)$", RegexOptions.IgnoreCase);
+            m = AnimDirNumRegex.Match(parentDir);
             if (m.Success && int.TryParse(m.Groups[1].Value, out int animNum))
             {
                 string kind = animNum >= 600 ? "SP Pack" : "Battle Pack";
@@ -1344,7 +1368,7 @@ namespace AgaViewer.Core
             }
 
             // 2. skill_anim_arm_XXX / skill_anim_leg_XXX (Top/Bottom Gear Active Skills)
-            m = Regex.Match(parentDir, @"^skill_anim_(arm|leg)_(\d+)$", RegexOptions.IgnoreCase);
+            m = SkillAnimSlotRegex.Match(parentDir);
             if (m.Success)
             {
                 bool isArm = m.Groups[1].Value.Equals("arm", StringComparison.OrdinalIgnoreCase);
@@ -1360,7 +1384,7 @@ namespace AgaViewer.Core
             }
 
             // 3. skill_anim_XXX (Actress SP / Active Skill)
-            m = Regex.Match(parentDir, @"^skill_anim_(\d+)$", RegexOptions.IgnoreCase);
+            m = SkillAnimNumRegex.Match(parentDir);
             if (m.Success)
             {
                 string num = m.Groups[1].Value;
@@ -1370,7 +1394,7 @@ namespace AgaViewer.Core
             }
 
             // 4. spcombo_melee_XXX / spcombo_shot_XXX
-            m = Regex.Match(parentDir, @"^spcombo_(melee|shot)_(\d+)$", RegexOptions.IgnoreCase);
+            m = SpComboRegex.Match(parentDir);
             if (m.Success)
             {
                 string mode = m.Groups[1].Value.Equals("melee", StringComparison.OrdinalIgnoreCase) ? "SP Melee Combo" : "SP Shot Combo";
@@ -1381,7 +1405,7 @@ namespace AgaViewer.Core
             }
 
             // 5. hanger_special_XXX
-            m = Regex.Match(parentDir, @"^hanger_special_(\d+)$", RegexOptions.IgnoreCase);
+            m = HangerSpecialRegex.Match(parentDir);
             if (m.Success)
             {
                 string num = m.Groups[1].Value;
@@ -1391,7 +1415,7 @@ namespace AgaViewer.Core
             }
 
             // 6. interlockcombat_XXX
-            m = Regex.Match(parentDir, @"^interlockcombat_(\d+)$", RegexOptions.IgnoreCase);
+            m = InterlockCombatRegex.Match(parentDir);
             if (m.Success)
             {
                 string num = m.Groups[1].Value;
@@ -1606,8 +1630,10 @@ namespace AgaViewer.Core
             {
                 string revPath = ManifestReader.FindLatestManifestFile(bundles.AssetDir, "rev");
                 if (string.IsNullOrEmpty(revPath)) return known;
-                foreach (var e in ManifestReader.ParseAllEntries(revPath))
+                var revEntries = ManifestReader.ParseAllEntriesReadOnly(revPath);
+                for (int ri = 0; ri < revEntries.Count; ri++)
                 {
+                    var e = revEntries[ri];
                     if (!string.Equals(e.Directory, "jp/assets/scene", StringComparison.OrdinalIgnoreCase)) continue;
                     if (!bundles.Exists(e.FileName)) continue;
                     string[] paths = UnityFsContainerPeeker.TryPeekContainerPaths(bundles.GetFullPath(e.FileName));
@@ -3019,8 +3045,8 @@ namespace AgaViewer.Core
         private static string ReadMsgJp(MsgPackTableReader msgTbl, string key, int jpCol)
         {
             if (msgTbl == null || jpCol < 0 || string.IsNullOrEmpty(key)) return string.Empty;
-            var cells = msgTbl.GetRowCells(key);
-            return MsgPackTableReader.ReadCellString(cells, jpCol);
+            int rIdx = msgTbl.GetRowIndex(key);
+            return rIdx >= 0 ? msgTbl.ReadCellStringDirect(rIdx, jpCol) : string.Empty;
         }
 
         private static MsgPackTableReader LoadTable(AssetBundle bundle, string assetPath)
@@ -3713,10 +3739,18 @@ namespace AgaViewer.Core
         private bool TryLoadDiskCache(string assetDir, string manifestName, int cachedBundleCount,
             long manifestSize, long tableSize, long tableTicks)
         {
+            // Fast path: compact Deflate-compressed string-interned binary cache (v18.bin)
+            if (TryLoadBinaryDiskCache(IndexCachePath, assetDir, manifestName, cachedBundleCount, manifestSize, tableSize, tableTicks))
+            {
+                CleanupLegacyJsonCaches();
+                return true;
+            }
+
+            // One-time transparent migration from legacy v17.json -> v18.bin (zero rebuild cost + reclaims ~60 MB!)
             try
             {
-                if (!File.Exists(IndexCachePath)) return false;
-                string json = File.ReadAllText(IndexCachePath);
+                if (!File.Exists(LegacyJsonCachePath)) return false;
+                string json = File.ReadAllText(LegacyJsonCachePath);
                 var data = JsonUtility.FromJson<CatalogCacheFile>(json);
                 if (data == null || data.manifestFileName != manifestName || data.cachedBundleCount != cachedBundleCount)
                     return false;
@@ -3738,6 +3772,8 @@ namespace AgaViewer.Core
                 _actressHomePoseList = data.actressHomePoses ?? new List<ActressHomePoseEntry>();
                 ActressColors = data.actressColors ?? new List<ActressColorPreset>();
                 DynamicEffectRules = data.dynamicEffectRules ?? new List<DynamicEffectRule>();
+
+                SaveDiskCache(assetDir, manifestName, cachedBundleCount, manifestSize, tableSize, tableTicks);
                 return true;
             }
             catch
@@ -3746,30 +3782,557 @@ namespace AgaViewer.Core
             }
         }
 
+        internal bool TryLoadBinaryDiskCache(
+            string filePath,
+            string assetDir,
+            string manifestName,
+            int cachedBundleCount,
+            long manifestSize,
+            long tableSize,
+            long tableTicks)
+        {
+            try
+            {
+                if (!File.Exists(filePath)) return false;
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
+                using (var hdrReader = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true))
+                {
+                    // Uncompressed fingerprint header: validates cache miss in <0.05 ms without decompressing body!
+                    if (hdrReader.ReadUInt32() != BinaryCacheMagic) return false;
+                    if (hdrReader.ReadInt32() != BinaryCacheVersion) return false;
+
+                    string cAssetDir = hdrReader.ReadString();
+                    string cManifest = hdrReader.ReadString();
+                    int cBundleCount = hdrReader.ReadInt32();
+                    long cManifestSize = hdrReader.ReadInt64();
+                    long cTableSize = hdrReader.ReadInt64();
+                    long cTableTicks = hdrReader.ReadInt64();
+
+                    if (cManifest != manifestName || cBundleCount != cachedBundleCount) return false;
+                    if (cManifestSize != manifestSize || cTableSize != tableSize || cTableTicks != tableTicks) return false;
+                    if (!string.IsNullOrEmpty(cAssetDir) && !string.Equals(cAssetDir, assetDir, StringComparison.OrdinalIgnoreCase))
+                        return false;
+
+                    int bodyLen = hdrReader.ReadInt32();
+                    if (bodyLen <= 0 || bodyLen > 128 * 1024 * 1024) return false;
+                    byte[] rawBody = new byte[bodyLen];
+                    using (var def = new DeflateStream(fs, CompressionMode.Decompress, leaveOpen: true))
+                    {
+                        int totalRead = 0;
+                        while (totalRead < bodyLen)
+                        {
+                            int n = def.Read(rawBody, totalRead, bodyLen - totalRead);
+                            if (n <= 0) break;
+                            totalRead += n;
+                        }
+                        if (totalRead != bodyLen) return false;
+                    }
+
+                    int bp = 0;
+                    int ReadVI()
+                    {
+                        uint r = 0;
+                        int sh = 0;
+                        while (true)
+                        {
+                            byte b = rawBody[bp++];
+                            r |= (uint)(b & 0x7F) << sh;
+                            if ((b & 0x80) == 0) return (int)r;
+                            sh += 7;
+                        }
+                    }
+                    long ReadI64()
+                    {
+                        long v = BitConverter.ToInt64(rawBody, bp);
+                        bp += 8;
+                        return v;
+                    }
+                    float ReadF32()
+                    {
+                        float v = BitConverter.ToSingle(rawBody, bp);
+                        bp += 4;
+                        return v;
+                    }
+
+                    int strCount = ReadVI();
+                    var strings = new string[strCount + 1];
+                    strings[0] = string.Empty;
+                    for (int i = 1; i <= strCount; i++)
+                    {
+                        int slen = ReadVI();
+                        strings[i] = slen > 0 ? Encoding.UTF8.GetString(rawBody, bp, slen) : string.Empty;
+                        bp += slen;
+                    }
+
+                    string ReadS() => strings[ReadVI()];
+
+                    int partCount = ReadVI();
+                    var parts = new List<IndexedPart>(partCount);
+                    for (int i = 0; i < partCount; i++)
+                    {
+                        byte flags = rawBody[bp++];
+                        parts.Add(new IndexedPart
+                        {
+                            partId = ReadS(),
+                            displayName = ReadS(),
+                            actressId = ReadS(),
+                            actressName = ReadS(),
+                            actressReading = ReadS(),
+                            actressRoma = ReadS(),
+                            subTag = ReadS(),
+                            releaseDate = ReadS(),
+                            releaseOrder = ReadI64(),
+                            defaultFaceId = ReadS(),
+                            defaultHairId = ReadS(),
+                            bundleFile = ReadS(),
+                            assetPath = ReadS(),
+                            category = (PartCategory)rawBody[bp++],
+                            isOptionalPart = (flags & 1) != 0,
+                            isUnimplemented = (flags & 2) != 0,
+                            isUnusedInGame = (flags & 4) != 0,
+                            unusedReason = ReadS()
+                        });
+                    }
+
+                    int clipCount = ReadVI();
+                    var clips = new List<IndexedClipBundle>(clipCount);
+                    for (int i = 0; i < clipCount; i++)
+                    {
+                        byte flags = rawBody[bp++];
+                        string bf = ReadS();
+                        string gn = ReadS();
+                        string dn = ReadS();
+                        int pathCount = ReadVI();
+                        var cp = pathCount > 0 ? new string[pathCount] : Array.Empty<string>();
+                        for (int j = 0; j < pathCount; j++) cp[j] = ReadS();
+                        clips.Add(new IndexedClipBundle
+                        {
+                            bundleFile = bf,
+                            groupName = gn,
+                            displayName = dn,
+                            clipPaths = cp,
+                            isHomeClip = (flags & 1) != 0,
+                            isUnusedInGame = (flags & 2) != 0
+                        });
+                    }
+
+                    int stageCount = ReadVI();
+                    var stages = new List<IndexedStage>(stageCount);
+                    for (int i = 0; i < stageCount; i++)
+                    {
+                        stages.Add(new IndexedStage
+                        {
+                            stageId = ReadS(),
+                            displayName = ReadS(),
+                            bundleFile = ReadS(),
+                            assetPath = ReadS(),
+                            category = (StageCategory)rawBody[bp++],
+                            isUnusedInGame = rawBody[bp++] != 0
+                        });
+                    }
+
+                    int demoCount = ReadVI();
+                    var demos = new List<IndexedCutDemo>(demoCount);
+                    for (int i = 0; i < demoCount; i++)
+                    {
+                        string did = ReadS();
+                        string dn = ReadS();
+                        string bf = ReadS();
+                        string pp = ReadS();
+                        bool win = rawBody[bp++] != 0;
+                        int ac = ReadVI();
+                        var ap = ac > 0 ? new string[ac] : Array.Empty<string>();
+                        for (int j = 0; j < ac; j++) ap[j] = ReadS();
+                        demos.Add(new IndexedCutDemo
+                        {
+                            demoId = did,
+                            displayName = dn,
+                            bundleFile = bf,
+                            prefabPath = pp,
+                            animPaths = ap,
+                            isWinDemo = win
+                        });
+                    }
+
+                    int bgmCount = ReadVI();
+                    var bgms = new List<IndexedBgmTrack>(bgmCount);
+                    for (int i = 0; i < bgmCount; i++)
+                    {
+                        bgms.Add(new IndexedBgmTrack
+                        {
+                            bgmId = ReadS(),
+                            fileName = ReadS(),
+                            cpkFile = ReadS(),
+                            displayName = ReadS(),
+                            isUnusedInGame = rawBody[bp++] != 0
+                        });
+                    }
+
+                    int effCount = ReadVI();
+                    var effs = new List<IndexedEffect>(effCount);
+                    for (int i = 0; i < effCount; i++)
+                    {
+                        effs.Add(new IndexedEffect
+                        {
+                            effectId = ReadS(),
+                            bundleFile = ReadS(),
+                            assetPath = ReadS(),
+                            role = ReadS()
+                        });
+                    }
+
+                    int poseCount = ReadVI();
+                    var poses = new List<ActressHomePoseEntry>(poseCount);
+                    for (int i = 0; i < poseCount; i++)
+                    {
+                        poses.Add(new ActressHomePoseEntry
+                        {
+                            actressId = ReadS(),
+                            n01Variant = ReadS()
+                        });
+                    }
+
+                    int colCount = ReadVI();
+                    var cols = new List<ActressColorPreset>(colCount);
+                    for (int i = 0; i < colCount; i++)
+                    {
+                        string aid = ReadS();
+                        string aname = ReadS();
+                        float r = ReadF32();
+                        float g = ReadF32();
+                        float b = ReadF32();
+                        float a = ReadF32();
+                        cols.Add(new ActressColorPreset
+                        {
+                            actressId = aid,
+                            actressName = aname,
+                            color = new Color(r, g, b, a)
+                        });
+                    }
+
+                    int ruleCount = ReadVI();
+                    var rules = new List<DynamicEffectRule>(ruleCount);
+                    for (int i = 0; i < ruleCount; i++)
+                    {
+                        rules.Add(new DynamicEffectRule
+                        {
+                            animationState = ReadS(),
+                            dynamicEffectId = ReadS(),
+                            attachNode = ReadS(),
+                            delay = ReadF32(),
+                            duration = ReadF32()
+                        });
+                    }
+
+                    if (bp > bodyLen) return false;
+                    bool hasAnyContent = parts.Count > 0 || stages.Count > 0 || clips.Count > 0;
+                    if (!hasAnyContent) return false;
+
+                    AllParts = parts;
+                    ClipBundles = clips;
+                    Stages = stages;
+                    CutDemos = demos;
+                    BgmTracks = bgms;
+                    Effects = effs;
+                    _actressHomePoseList = poses;
+                    ActressColors = cols;
+                    DynamicEffectRules = rules;
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal void SaveBinaryDiskCache(
+            string filePath,
+            string assetDir,
+            string manifestName,
+            int cachedBundleCount,
+            long manifestSize,
+            long tableSize,
+            long tableTicks)
+        {
+            string tmpPath = filePath + ".tmp";
+            var strMap = new Dictionary<string, int>(16384, StringComparer.Ordinal);
+            var strList = new List<string>(16384);
+
+            int Intern(string s)
+            {
+                if (string.IsNullOrEmpty(s)) return 0;
+                if (strMap.TryGetValue(s, out int id)) return id;
+                id = strList.Count + 1;
+                strMap[s] = id;
+                strList.Add(s);
+                return id;
+            }
+
+            // First pass: collect interned string table
+            if (AllParts != null)
+            {
+                for (int i = 0; i < AllParts.Count; i++)
+                {
+                    var p = AllParts[i];
+                    Intern(p.partId); Intern(p.displayName); Intern(p.actressId);
+                    Intern(p.actressName); Intern(p.actressReading); Intern(p.actressRoma);
+                    Intern(p.subTag); Intern(p.releaseDate); Intern(p.defaultFaceId);
+                    Intern(p.defaultHairId); Intern(p.bundleFile); Intern(p.assetPath);
+                    Intern(p.unusedReason);
+                }
+            }
+            if (ClipBundles != null)
+            {
+                for (int i = 0; i < ClipBundles.Count; i++)
+                {
+                    var c = ClipBundles[i];
+                    Intern(c.bundleFile); Intern(c.groupName); Intern(c.displayName);
+                    if (c.clipPaths != null)
+                        for (int j = 0; j < c.clipPaths.Length; j++) Intern(c.clipPaths[j]);
+                }
+            }
+            if (Stages != null)
+            {
+                for (int i = 0; i < Stages.Count; i++)
+                {
+                    var s = Stages[i];
+                    Intern(s.stageId); Intern(s.displayName); Intern(s.bundleFile); Intern(s.assetPath);
+                }
+            }
+            if (CutDemos != null)
+            {
+                for (int i = 0; i < CutDemos.Count; i++)
+                {
+                    var d = CutDemos[i];
+                    Intern(d.demoId); Intern(d.displayName); Intern(d.bundleFile); Intern(d.prefabPath);
+                    if (d.animPaths != null)
+                        for (int j = 0; j < d.animPaths.Length; j++) Intern(d.animPaths[j]);
+                }
+            }
+            if (BgmTracks != null)
+            {
+                for (int i = 0; i < BgmTracks.Count; i++)
+                {
+                    var b = BgmTracks[i];
+                    Intern(b.bgmId); Intern(b.fileName); Intern(b.cpkFile); Intern(b.displayName);
+                }
+            }
+            if (Effects != null)
+            {
+                for (int i = 0; i < Effects.Count; i++)
+                {
+                    var e = Effects[i];
+                    Intern(e.effectId); Intern(e.bundleFile); Intern(e.assetPath); Intern(e.role);
+                }
+            }
+            if (_actressHomePoseList != null)
+            {
+                for (int i = 0; i < _actressHomePoseList.Count; i++)
+                {
+                    Intern(_actressHomePoseList[i].actressId);
+                    Intern(_actressHomePoseList[i].n01Variant);
+                }
+            }
+            if (ActressColors != null)
+            {
+                for (int i = 0; i < ActressColors.Count; i++)
+                {
+                    Intern(ActressColors[i].actressId);
+                    Intern(ActressColors[i].actressName);
+                }
+            }
+            if (DynamicEffectRules != null)
+            {
+                for (int i = 0; i < DynamicEffectRules.Count; i++)
+                {
+                    var r = DynamicEffectRules[i];
+                    Intern(r.animationState); Intern(r.dynamicEffectId); Intern(r.attachNode);
+                }
+            }
+
+            // Serialize uncompressed body into a buffer first so we can write exact bodyLen into header
+            // (eliminates MemoryStream doubling copies on every future load!).
+            byte[] bodyBytes;
+            int bodyLen;
+            using (var bodyMs = new MemoryStream(2 * 1024 * 1024))
+            {
+                using (var bw = new BinaryWriter(bodyMs, Encoding.UTF8, leaveOpen: true))
+                {
+                    WriteVarInt(bw, strList.Count);
+                    for (int i = 0; i < strList.Count; i++)
+                        bw.Write(strList[i]);
+
+                    void WriteS(string s) => WriteVarInt(bw, Intern(s));
+
+                    int partCount = AllParts?.Count ?? 0;
+                    WriteVarInt(bw, partCount);
+                    for (int i = 0; i < partCount; i++)
+                    {
+                        var p = AllParts[i];
+                        byte flags = (byte)((p.isOptionalPart ? 1 : 0) | (p.isUnimplemented ? 2 : 0) | (p.isUnusedInGame ? 4 : 0));
+                        bw.Write(flags);
+                        WriteS(p.partId); WriteS(p.displayName); WriteS(p.actressId);
+                        WriteS(p.actressName); WriteS(p.actressReading); WriteS(p.actressRoma);
+                        WriteS(p.subTag); WriteS(p.releaseDate);
+                        bw.Write(p.releaseOrder);
+                        WriteS(p.defaultFaceId); WriteS(p.defaultHairId); WriteS(p.bundleFile); WriteS(p.assetPath);
+                        bw.Write((byte)p.category);
+                        WriteS(p.unusedReason);
+                    }
+
+                    int clipCount = ClipBundles?.Count ?? 0;
+                    WriteVarInt(bw, clipCount);
+                    for (int i = 0; i < clipCount; i++)
+                    {
+                        var c = ClipBundles[i];
+                        byte flags = (byte)((c.isHomeClip ? 1 : 0) | (c.isUnusedInGame ? 2 : 0));
+                        bw.Write(flags);
+                        WriteS(c.bundleFile); WriteS(c.groupName); WriteS(c.displayName);
+                        int pc = c.clipPaths?.Length ?? 0;
+                        WriteVarInt(bw, pc);
+                        for (int j = 0; j < pc; j++) WriteS(c.clipPaths[j]);
+                    }
+
+                    int stageCount = Stages?.Count ?? 0;
+                    WriteVarInt(bw, stageCount);
+                    for (int i = 0; i < stageCount; i++)
+                    {
+                        var s = Stages[i];
+                        WriteS(s.stageId); WriteS(s.displayName); WriteS(s.bundleFile); WriteS(s.assetPath);
+                        bw.Write((byte)s.category);
+                        bw.Write(s.isUnusedInGame);
+                    }
+
+                    int demoCount = CutDemos?.Count ?? 0;
+                    WriteVarInt(bw, demoCount);
+                    for (int i = 0; i < demoCount; i++)
+                    {
+                        var d = CutDemos[i];
+                        WriteS(d.demoId); WriteS(d.displayName); WriteS(d.bundleFile); WriteS(d.prefabPath);
+                        bw.Write(d.isWinDemo);
+                        int ac = d.animPaths?.Length ?? 0;
+                        WriteVarInt(bw, ac);
+                        for (int j = 0; j < ac; j++) WriteS(d.animPaths[j]);
+                    }
+
+                    int bgmCount = BgmTracks?.Count ?? 0;
+                    WriteVarInt(bw, bgmCount);
+                    for (int i = 0; i < bgmCount; i++)
+                    {
+                        var b = BgmTracks[i];
+                        WriteS(b.bgmId); WriteS(b.fileName); WriteS(b.cpkFile); WriteS(b.displayName);
+                        bw.Write(b.isUnusedInGame);
+                    }
+
+                    int effCount = Effects?.Count ?? 0;
+                    WriteVarInt(bw, effCount);
+                    for (int i = 0; i < effCount; i++)
+                    {
+                        var e = Effects[i];
+                        WriteS(e.effectId); WriteS(e.bundleFile); WriteS(e.assetPath); WriteS(e.role);
+                    }
+
+                    int poseCount = _actressHomePoseList?.Count ?? 0;
+                    WriteVarInt(bw, poseCount);
+                    for (int i = 0; i < poseCount; i++)
+                    {
+                        WriteS(_actressHomePoseList[i].actressId);
+                        WriteS(_actressHomePoseList[i].n01Variant);
+                    }
+
+                    int colCount = ActressColors?.Count ?? 0;
+                    WriteVarInt(bw, colCount);
+                    for (int i = 0; i < colCount; i++)
+                    {
+                        var c = ActressColors[i];
+                        WriteS(c.actressId); WriteS(c.actressName);
+                        bw.Write(c.color.r); bw.Write(c.color.g); bw.Write(c.color.b); bw.Write(c.color.a);
+                    }
+
+                    int ruleCount = DynamicEffectRules?.Count ?? 0;
+                    WriteVarInt(bw, ruleCount);
+                    for (int i = 0; i < ruleCount; i++)
+                    {
+                        var r = DynamicEffectRules[i];
+                        WriteS(r.animationState); WriteS(r.dynamicEffectId); WriteS(r.attachNode);
+                        bw.Write(r.delay); bw.Write(r.duration);
+                    }
+                }
+                bodyBytes = bodyMs.GetBuffer();
+                bodyLen = (int)bodyMs.Length;
+            }
+
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+            {
+                using (var hdrWriter = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: true))
+                {
+                    hdrWriter.Write(BinaryCacheMagic);
+                    hdrWriter.Write(BinaryCacheVersion);
+                    hdrWriter.Write(assetDir ?? string.Empty);
+                    hdrWriter.Write(manifestName ?? string.Empty);
+                    hdrWriter.Write(cachedBundleCount);
+                    hdrWriter.Write(manifestSize);
+                    hdrWriter.Write(tableSize);
+                    hdrWriter.Write(tableTicks);
+                    hdrWriter.Write(bodyLen);
+                }
+
+                using (var def = new DeflateStream(fs, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                {
+                    def.Write(bodyBytes, 0, bodyLen);
+                }
+            }
+
+            if (File.Exists(filePath)) File.Delete(filePath);
+            File.Move(tmpPath, filePath);
+        }
+
+        private static void WriteVarInt(BinaryWriter bw, int value)
+        {
+            uint v = (uint)value;
+            while (v >= 0x80u)
+            {
+                bw.Write((byte)(v | 0x80u));
+                v >>= 7;
+            }
+            bw.Write((byte)v);
+        }
+
+        private static int ReadVarInt(BinaryReader br)
+        {
+            uint result = 0;
+            int shift = 0;
+            while (true)
+            {
+                byte b = br.ReadByte();
+                result |= (uint)(b & 0x7F) << shift;
+                if ((b & 0x80) == 0) return (int)result;
+                shift += 7;
+            }
+        }
+
+        private static void CleanupLegacyJsonCaches()
+        {
+            try
+            {
+                string dir = Application.persistentDataPath;
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+                foreach (string f in Directory.EnumerateFiles(dir, "aga_catalog_index_v*.json", SearchOption.TopDirectoryOnly))
+                {
+                    try { File.Delete(f); } catch { }
+                }
+            }
+            catch { }
+        }
+
         private void SaveDiskCache(string assetDir, string manifestName, int cachedBundleCount,
             long manifestSize, long tableSize, long tableTicks)
         {
             try
             {
-                var data = new CatalogCacheFile
-                {
-                    assetDir = assetDir,
-                    manifestFileName = manifestName,
-                    cachedBundleCount = cachedBundleCount,
-                    manifestFileSize = manifestSize,
-                    tableBundleSize = tableSize,
-                    tableBundleWriteTicks = tableTicks,
-                    parts = AllParts,
-                    clipBundles = ClipBundles,
-                    stages = Stages,
-                    cutDemos = CutDemos,
-                    bgmTracks = BgmTracks,
-                    effects = Effects,
-                    actressHomePoses = _actressHomePoseList,
-                    actressColors = ActressColors,
-                    dynamicEffectRules = DynamicEffectRules
-                };
-                File.WriteAllText(IndexCachePath, JsonUtility.ToJson(data));
+                SaveBinaryDiskCache(IndexCachePath, assetDir, manifestName, cachedBundleCount, manifestSize, tableSize, tableTicks);
+                CleanupLegacyJsonCaches();
             }
             catch (Exception ex)
             {
@@ -3781,6 +4344,7 @@ namespace AgaViewer.Core
         {
             if (File.Exists(IndexCachePath))
                 File.Delete(IndexCachePath);
+            CleanupLegacyJsonCaches();
         }
     }
 }

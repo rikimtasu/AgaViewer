@@ -256,6 +256,10 @@ namespace AgaViewer.Viewer
             CharacterRoot.name = bodyPart.partId;
             CharacterRoot.transform.position = Vector3.zero;
             CharacterRoot.transform.rotation = Quaternion.identity;
+            // Pause serialized PhysBone.Body components until Face & Hair finish merging so InitChains()
+            // captures the pristine bind-pose rest rotations rather than mid-load rotated bones.
+            foreach (var pb in CharacterRoot.GetComponentsInChildren<PhysBone.Body>(true))
+                if (pb != null) pb.enabled = false;
             MarkIfRuntimeDummy(CharacterRoot, bodyPart);
 
             AliceAvatar = CharacterRoot.GetComponent<AliceAvatar>();
@@ -383,10 +387,39 @@ namespace AgaViewer.Viewer
                 added.RefreshChains();
                 return;
             }
-            foreach (var b in bodies)
+
+            // Pick a single authoritative root-most PhysBone.Body per character and disable any nested
+            // PhysBone.Body components (e.g. merged from hair/gear prefabs) so two bodies NEVER fight
+            // over the same skirt/hair PhysBone.Node transforms!
+            PhysBone.Body primary = null;
+            int bestDepth = int.MaxValue;
+            for (int i = 0; i < bodies.Length; i++)
             {
-                if (b != null)
+                var b = bodies[i];
+                if (b == null) continue;
+                int depth = 0;
+                for (Transform t = b.transform; t != null; t = t.parent) depth++;
+                if (depth < bestDepth)
+                {
+                    bestDepth = depth;
+                    primary = b;
+                }
+            }
+
+            for (int i = 0; i < bodies.Length; i++)
+            {
+                var b = bodies[i];
+                if (b == null) continue;
+                if (b == primary)
+                {
+                    b.enabled = true;
                     b.RefreshChains();
+                }
+                else
+                {
+                    b.RestoreRestPose();
+                    b.enabled = false;
+                }
             }
         }
 

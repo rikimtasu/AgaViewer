@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -46,9 +47,9 @@ namespace AgaViewer.Core
         }
 
         private readonly string _assetDir;
-        private readonly Dictionary<string, string> _filePathMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly List<DiscoveredBundleFile> _discoveredBundles = new List<DiscoveredBundleFile>();
-        private readonly List<string> _discoveredBgmFiles = new List<string>();
+        private readonly Dictionary<string, string> _filePathMap = new Dictionary<string, string>(32768, StringComparer.OrdinalIgnoreCase);
+        private readonly List<DiscoveredBundleFile> _discoveredBundles = new List<DiscoveredBundleFile>(32768);
+        private readonly List<string> _discoveredBgmFiles = new List<string>(256);
         private readonly Dictionary<string, LoadedBundle> _loaded = new Dictionary<string, LoadedBundle>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, PendingBundle> _inFlight = new Dictionary<string, PendingBundle>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Shader> _shaders = new Dictionary<string, Shader>(StringComparer.OrdinalIgnoreCase);
@@ -73,6 +74,136 @@ namespace AgaViewer.Core
             ScanLocalFiles();
         }
 
+        // ==================== Fast Win32 Directory Enumeration (LARGE_FETCH, zero FileInfo alloc) ====================
+
+        private const int FindExInfoBasic = 1;
+        private const int FindExSearchNameMatch = 0;
+        private const int FindFirstExLargeFetch = 2;
+        private const int FileAttributeDirectory = 0x10;
+        private static readonly IntPtr InvalidHandleValue = new IntPtr(-1);
+        private static readonly bool IsWindowsOs =
+            Environment.OSVersion.Platform == PlatformID.Win32NT;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WIN32_FIND_DATAW
+        {
+            public uint dwFileAttributes;
+            public uint ftCreationTimeLow;
+            public uint ftCreationTimeHigh;
+            public uint ftLastAccessTimeLow;
+            public uint ftLastAccessTimeHigh;
+            public uint ftLastWriteTimeLow;
+            public uint ftLastWriteTimeHigh;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileExW(
+            string lpFileName,
+            int fInfoLevelId,
+            out WIN32_FIND_DATAW lpFindFileData,
+            int fSearchOp,
+            IntPtr lpSearchFilter,
+            int dwAdditionalFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATAW lpFindFileData);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr hFindFile);
+
+        internal static void EnumerateTopLevelFileNames(string rootDir, Action<string, string> onFile)
+        {
+            if (IsWindowsOs)
+            {
+                string norm = rootDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string search = norm + @"\*";
+                IntPtr h = FindFirstFileExW(search, FindExInfoBasic, out WIN32_FIND_DATAW data, FindExSearchNameMatch, IntPtr.Zero, FindFirstExLargeFetch);
+                if (h != InvalidHandleValue)
+                {
+                    try
+                    {
+                        do
+                        {
+                            if ((data.dwFileAttributes & FileAttributeDirectory) != 0)
+                                continue;
+                            string name = data.cFileName;
+                            if (!string.IsNullOrEmpty(name))
+                                onFile(name, string.Concat(norm, "\\", name));
+                        }
+                        while (FindNextFileW(h, out data));
+                    }
+                    finally
+                    {
+                        FindClose(h);
+                    }
+                    return;
+                }
+            }
+
+            foreach (string fullPath in Directory.EnumerateFiles(rootDir, "*", SearchOption.TopDirectoryOnly))
+                onFile(Path.GetFileName(fullPath), fullPath);
+        }
+
+        internal static void EnumerateAllFilesWithSize(string rootDir, Action<string, string, long, bool> onFile)
+        {
+            string normRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (IsWindowsOs)
+            {
+                var stack = new Stack<string>(16);
+                stack.Push(normRoot);
+                while (stack.Count > 0)
+                {
+                    string dir = stack.Pop();
+                    bool isRoot = ReferenceEquals(dir, normRoot);
+                    string search = dir + @"\*";
+                    IntPtr h = FindFirstFileExW(search, FindExInfoBasic, out WIN32_FIND_DATAW data, FindExSearchNameMatch, IntPtr.Zero, FindFirstExLargeFetch);
+                    if (h == InvalidHandleValue) continue;
+                    try
+                    {
+                        do
+                        {
+                            string name = data.cFileName;
+                            if (string.IsNullOrEmpty(name) || name == "." || name == "..")
+                                continue;
+                            if ((data.dwFileAttributes & FileAttributeDirectory) != 0)
+                            {
+                                stack.Push(string.Concat(dir, "\\", name));
+                                continue;
+                            }
+                            long size = ((long)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+                            onFile(name, dir, size, isRoot);
+                        }
+                        while (FindNextFileW(h, out data));
+                    }
+                    finally
+                    {
+                        FindClose(h);
+                    }
+                }
+                return;
+            }
+
+            var rootDi = new DirectoryInfo(normRoot);
+            foreach (FileInfo fi in rootDi.EnumerateFiles("*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    string dir = fi.DirectoryName ?? normRoot;
+                    bool isRoot = string.Equals(dir, normRoot, StringComparison.OrdinalIgnoreCase);
+                    onFile(fi.Name, dir, fi.Length, isRoot);
+                }
+                catch { }
+            }
+        }
+
         private void ScanLocalFiles()
         {
             _filePathMap.Clear();
@@ -85,43 +216,91 @@ namespace AgaViewer.Core
             {
                 int totalFilesScanned = 0;
                 string normRoot = Path.GetFullPath(_assetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                // Flat recursive scan of root + all subfolders into a single unified file list
-                foreach (string fullPath in Directory.EnumerateFiles(normRoot, "*", SearchOption.AllDirectories))
+                int rootPrefixLen = normRoot.Length + 1;
+                string rootCanonicalDir = NormalizeSubfolderDir(normRoot);
+                bool rootHasCanonical = rootCanonicalDir.StartsWith("hd/", StringComparison.Ordinal) || rootCanonicalDir == "hd" ||
+                                        rootCanonicalDir.StartsWith("jp/", StringComparison.Ordinal) || rootCanonicalDir == "jp";
+                if (!rootHasCanonical) rootCanonicalDir = string.Empty;
+
+                Dictionary<string, string> dirCanonicalCache = null;
+
+                // Single-pass Win32 FindFirstFileExW (LARGE_FETCH) recursive scan of root + all subfolders
+                EnumerateAllFilesWithSize(normRoot, (fileName, dir, fileSize, inRoot) =>
                 {
                     totalFilesScanned++;
-                    string fileName = Path.GetFileName(fullPath);
-                    if (string.IsNullOrEmpty(fileName)) continue;
+                    int nameLen = fileName.Length;
+                    if (nameLen <= 0) return;
 
-                    bool isBundleFile = fileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase)
-                                     || fileName.EndsWith(".ab", StringComparison.OrdinalIgnoreCase)
-                                     || fileName.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)
-                                     || LooksLikeExtensionlessBundle(fileName, fullPath);
+                    char lastCh = fileName[nameLen - 1];
+                    bool isBundleFile = (lastCh == 'd' || lastCh == 'D') && nameLen > 8 &&
+                                        fileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase);
+                    string fullPath = null;
+                    if (!isBundleFile)
+                    {
+                        if ((lastCh == 'b' || lastCh == 'B') && nameLen > 3 && fileName.EndsWith(".ab", StringComparison.OrdinalIgnoreCase))
+                            isBundleFile = true;
+                        else if ((lastCh == 'e' || lastCh == 'E') && nameLen > 7 && fileName.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase))
+                            isBundleFile = true;
+                        else if (fileSize >= 48 && nameLen >= 4 && fileName.IndexOf('.') < 0)
+                        {
+                            fullPath = string.Concat(dir, "\\", fileName);
+                            isBundleFile = LooksLikeExtensionlessBundle(fileName, fullPath);
+                        }
+                    }
 
                     if (isBundleFile)
                     {
-                        string relPath = fullPath.Length > normRoot.Length + 1
-                            ? fullPath.Substring(normRoot.Length + 1).Replace('\\', '/')
-                            : fileName;
-                        int lastSlash = relPath.LastIndexOf('/');
-                        string relDir = lastSlash > 0 ? relPath.Substring(0, lastSlash) : string.Empty;
+                        if (fullPath == null)
+                            fullPath = string.Concat(dir, "\\", fileName);
 
-                        string canonicalDir = NormalizeSubfolderDir(relDir);
-                        if (string.IsNullOrEmpty(canonicalDir) || (!canonicalDir.StartsWith("hd", StringComparison.Ordinal) && !canonicalDir.StartsWith("jp", StringComparison.Ordinal)))
+                        string canonicalDir;
+                        string relPath;
+                        if (inRoot)
                         {
-                            string fullDir = (Path.GetDirectoryName(fullPath) ?? string.Empty).Replace('\\', '/');
-                            string fromFull = NormalizeSubfolderDir(fullDir);
-                            if (fromFull.StartsWith("hd/", StringComparison.Ordinal) || fromFull == "hd" ||
-                                fromFull.StartsWith("jp/", StringComparison.Ordinal) || fromFull == "jp")
+                            canonicalDir = rootCanonicalDir;
+                            relPath = fileName;
+                        }
+                        else
+                        {
+                            relPath = fullPath.Length > rootPrefixLen
+                                ? fullPath.Substring(rootPrefixLen).Replace('\\', '/')
+                                : fileName;
+                            int lastSlash = relPath.LastIndexOf('/');
+                            string relDir = lastSlash > 0 ? relPath.Substring(0, lastSlash) : string.Empty;
+
+                            if (dirCanonicalCache == null)
+                                dirCanonicalCache = new Dictionary<string, string>(64, StringComparer.OrdinalIgnoreCase);
+
+                            if (!dirCanonicalCache.TryGetValue(relDir, out canonicalDir))
                             {
-                                canonicalDir = fromFull;
+                                canonicalDir = NormalizeSubfolderDir(relDir);
+                                if (string.IsNullOrEmpty(canonicalDir) ||
+                                    (!canonicalDir.StartsWith("hd", StringComparison.Ordinal) && !canonicalDir.StartsWith("jp", StringComparison.Ordinal)))
+                                {
+                                    string fromFull = NormalizeSubfolderDir(dir);
+                                    if (fromFull.StartsWith("hd/", StringComparison.Ordinal) || fromFull == "hd" ||
+                                        fromFull.StartsWith("jp/", StringComparison.Ordinal) || fromFull == "jp")
+                                    {
+                                        canonicalDir = fromFull;
+                                    }
+                                }
+                                dirCanonicalCache[relDir] = canonicalDir;
                             }
                         }
 
-                        // Prefer filename key for standard MD5 bundles; use relPath key only on filename collisions
-                        string key = !_filePathMap.ContainsKey(fileName) ? fileName : relPath;
-                        _filePathMap[key] = fullPath;
-                        if (!_filePathMap.ContainsKey(relPath))
+                        string key;
+                        if (!_filePathMap.ContainsKey(fileName))
+                        {
+                            key = fileName;
+                            _filePathMap[fileName] = fullPath;
+                            if (!inRoot && !_filePathMap.ContainsKey(relPath))
+                                _filePathMap[relPath] = fullPath;
+                        }
+                        else
+                        {
+                            key = relPath;
                             _filePathMap[relPath] = fullPath;
+                        }
 
                         _discoveredBundles.Add(new DiscoveredBundleFile
                         {
@@ -131,16 +310,21 @@ namespace AgaViewer.Core
                             FullPath = fullPath
                         });
                     }
-                    else if (fileName.StartsWith("bgm", StringComparison.OrdinalIgnoreCase) &&
+                    else if ((lastCh == 'k' || lastCh == 'K' || lastCh == 'b' || lastCh == 'B' || lastCh == 'a' || lastCh == 'A') &&
+                             nameLen > 7 &&
+                             (fileName[0] == 'b' || fileName[0] == 'B') &&
+                             (fileName[1] == 'g' || fileName[1] == 'G') &&
+                             (fileName[2] == 'm' || fileName[2] == 'M') &&
                              (fileName.EndsWith(".cpk", StringComparison.OrdinalIgnoreCase) ||
                               fileName.EndsWith(".awb", StringComparison.OrdinalIgnoreCase) ||
                               fileName.EndsWith(".hca", StringComparison.OrdinalIgnoreCase)))
                     {
+                        fullPath = string.Concat(dir, "\\", fileName);
                         if (!_filePathMap.ContainsKey(fileName))
                             _filePathMap[fileName] = fullPath;
                         _discoveredBgmFiles.Add(fullPath);
                     }
-                }
+                });
 
                 AgaDebugLog.Info("Scan", $"Flat scan of '{normRoot}': {totalFilesScanned} total files -> {_discoveredBundles.Count} bundles, {_discoveredBgmFiles.Count} BGM files.");
             }
@@ -217,7 +401,11 @@ namespace AgaViewer.Core
         /// </summary>
         public IEnumerator LoadShadersAsync(Action<string> onStatus = null)
         {
-            if (Exists(ShaderBundleFileName))
+            // AGA's bundled shaders (710d3024...) are compiled ONLY for OpenGLCore (#version 150, no DXBC/SPIR-V).
+            // On DX11/DX12/Vulkan FindShader() exclusively uses our native HLSL ports in Assets/Shaders/, so
+            // skipping the OpenGLCore shader bundle avoids ~300 unsupported-shader GPU errors, RAM, and startup I/O.
+            bool isOpenGLCore = SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.OpenGLCore;
+            if (isOpenGLCore && Exists(ShaderBundleFileName))
             {
                 onStatus?.Invoke("Loading compiled game shaders...");
                 AssetBundle bundle = null;
@@ -240,9 +428,13 @@ namespace AgaViewer.Core
                     Debug.Log($"[AgaViewer] Loaded {_shaders.Count} native game shaders.");
                 }
             }
-            else
+            else if (isOpenGLCore)
             {
                 Debug.LogWarning($"[AgaViewer] Shader bundle not found: {ShaderBundleFileName}");
+            }
+            else
+            {
+                AgaDebugLog.Info("Shaders", $"Skipped OpenGLCore-only game shader bundle on {SystemInfo.graphicsDeviceType}; using native HLSL ports.");
             }
 
             // Also preload the shared Humanoid Avatar (19/25 mapped human bones) required for Home animations!
@@ -516,6 +708,9 @@ namespace AgaViewer.Core
 
         private void TrimNonPersistentCache()
         {
+            if (_loaded.Count <= MaxNonPersistentBundles)
+                return;
+
             int nonPersistCount = 0;
             foreach (var kv in _loaded)
                 if (!kv.Value.Persistent) nonPersistCount++;
@@ -618,15 +813,23 @@ namespace AgaViewer.Core
                     continue;
                 }
 
-                string fullPath = GetFullPath(fn);
-                if (File.Exists(fullPath))
+                if (_filePathMap.TryGetValue(fn, out string mappedPath))
                 {
                     workKeys.Add(fn);
-                    workPaths.Add(fullPath);
+                    workPaths.Add(mappedPath);
                 }
                 else
                 {
-                    result[fn] = Array.Empty<string>();
+                    string fullPath = GetFullPath(fn);
+                    if (File.Exists(fullPath))
+                    {
+                        workKeys.Add(fn);
+                        workPaths.Add(fullPath);
+                    }
+                    else
+                    {
+                        result[fn] = Array.Empty<string>();
+                    }
                 }
             }
 
