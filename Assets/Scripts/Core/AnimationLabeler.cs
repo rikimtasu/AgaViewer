@@ -22,7 +22,6 @@ namespace AgaViewer.Core
         public string DisplayLabel;
         public AnimCategory Category;
         public bool IsGearSubClip; // _arm_ or _leg_ bone track (usually not useful standalone on character body)
-        public bool IsHomeHumanoid;
         public bool IsBattleIntro;
         public bool IsBattleWin;
     }
@@ -130,8 +129,7 @@ namespace AgaViewer.Core
                             ? $"Home Pose ({raw}) [Loop] [{targetTag}]"
                             : $"Home Pose ({raw}) [{targetTag}]",
                         Category = AnimCategory.HomePose,
-                        IsGearSubClip = isGearSub,
-                        IsHomeHumanoid = true
+                        IsGearSubClip = isGearSub
                     };
                 }
                 return new ClipLabelInfo
@@ -140,8 +138,7 @@ namespace AgaViewer.Core
                     Code = string.Empty,
                     DisplayLabel = $"[{targetTag}] {raw}",
                     Category = isHom ? AnimCategory.HomePose : AnimCategory.Other,
-                    IsGearSubClip = isGearSub,
-                    IsHomeHumanoid = isHom
+                    IsGearSubClip = isGearSub
                 };
             }
 
@@ -298,7 +295,6 @@ namespace AgaViewer.Core
                 DisplayLabel = label,
                 Category = cat,
                 IsGearSubClip = isGearSub,
-                IsHomeHumanoid = isHom,
                 IsBattleIntro = isIntro,
                 IsBattleWin = isWin
             };
@@ -492,13 +488,6 @@ namespace AgaViewer.Core
             if (num >= 7 && num <= 11) return $"Melee Special / Counter #{num}";
             if (num >= 13 && num <= 20) return $"Cross-Gear Melee #{num}";
             return $"Melee Attack #{num}";
-        }
-
-        private static string DescribeDemoCode(int num)
-        {
-            if (num >= 1 && num <= 10) return $"Battle Intro / Victory Demo #{num}";
-            if (num >= 50) return $"Special Cut-in Demo #{num}";
-            return $"Stage Demo #{num}";
         }
 
         private static string DescribeSkillCode(int num)

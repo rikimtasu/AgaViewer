@@ -17,9 +17,6 @@ namespace Core.Mesh
         [SerializeField] private Material[] allMaterial_;
         [SerializeField] private string[] allMaterialShader_;
 
-        public RelocatedSkinMeshObj[] Skins => skins_;
-        public SkinnedMeshRenderer[] OtherSkins => otherSkins_;
-        public MeshRenderer[] Meshes => meshes_;
         public Material[] AllMaterials => allMaterial_;
         public string[] AllMaterialShaders => allMaterialShader_;
     }
@@ -43,11 +40,6 @@ namespace Core.Mesh
         [SerializeField] private SkinnedMeshRenderer skin_;
         [SerializeField] private BoneWeight[] originalBoneWeights_;
         [SerializeField] private Matrix4x4[] bindPoses_;
-
-        public string[] BoneNames => boneNames_;
-        public SkinnedMeshRenderer Skin => skin_;
-        public BoneWeight[] OriginalBoneWeights => originalBoneWeights_;
-        public Matrix4x4[] BindPoses => bindPoses_;
 
         /// <summary>
         /// Rebinds this SkinnedMeshRenderer's bones to matching Transform names on the target skeleton,
@@ -154,8 +146,6 @@ namespace Common.Avatar
 
     public class AliceAvatar : MonoBehaviour
     {
-        public const string FaceRootPath = "center/Body_1_hip/Body_2_waist/Body_3_bust/Body_4_neck/Body_5_head/Face_root";
-
         [SerializeField] private Animator animator_;
         [SerializeField] private Core.Mesh.RelocatedSkinMeshBinder binder_;
         [SerializeField] private Core.Mesh.RelocatedSkinMeshPrefab prefab_;
@@ -172,11 +162,8 @@ namespace Common.Avatar
         [SerializeField] private float weightClamp_ = 0.68f;
 
         public Animator Animator => animator_;
-        public Core.Mesh.RelocatedSkinMeshPrefab Prefab => prefab_;
         public GameObject[] HomeDisableObjects => homeDisableObj_;
         public GameObject[] BattleDisableObjects => battleDisableObj_;
-        public Transform[] CollectNodes => avatarCollectNode_;
-        public string[] CollectNodeNames => avatarCollectNodeName_;
         public Vector3 RootScale => rootScale_.sqrMagnitude > 0.0001f ? rootScale_ : Vector3.one;
         public Vector3 FaceScale => faceScale_.sqrMagnitude > 0.0001f ? faceScale_ : Vector3.one;
     }
@@ -881,7 +868,6 @@ namespace SimpleSpring
     public class SpringManagerList : MonoBehaviour
     {
         [SerializeField] private PhysBone.Body[] managers_;
-        public PhysBone.Body[] Managers => managers_;
     }
 }
 

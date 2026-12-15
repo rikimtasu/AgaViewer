@@ -102,7 +102,6 @@ namespace AgaViewer.Viewer
         {
             public string BundleFile;
             public string PackHeader;
-            public string GroupName;
             public bool IsSingle;
             public bool IsUnused;
             public List<CachedClipEntry> Clips = new List<CachedClipEntry>();
@@ -157,11 +156,7 @@ namespace AgaViewer.Viewer
             public float KeyPitch;
             public float KeyIntensity;
             public float KeyTemp;
-            public float RimLightInt;
-            public float RimLightYaw;
-            public float RimLightTemp;
             public float SceneAmbient;
-            public float GroundBounce;
             public float StageExposure;
         }
 
@@ -196,15 +191,15 @@ namespace AgaViewer.Viewer
         // Official 9 AGA AvatarAmbientColor presets unified with full 3D scene lighting (calibrated for Gamma color space)
         private static readonly InGameLightPreset[] LightPresets =
         {
-            new InGameLightPreset { Label = "Default",      AmbientColor = new Color(1.000f, 1.000f, 1.000f, 1f), RimScale = 1.0f, FillLight = 0.00f, KeyYaw = 155f, KeyPitch = 38f, KeyIntensity = 0.82f, KeyTemp =  0.00f, RimLightInt = 0.00f, RimLightYaw = 335f, RimLightTemp = -0.15f, SceneAmbient = 0.45f, GroundBounce = 0.48f, StageExposure = 1.00f },
-            new InGameLightPreset { Label = "昼間 Day",      AmbientColor = new Color(1.000f, 0.980f, 1.000f, 1f), RimScale = 1.0f, FillLight = 0.00f, KeyYaw = 148f, KeyPitch = 46f, KeyIntensity = 0.92f, KeyTemp =  0.12f, RimLightInt = 0.00f, RimLightYaw = 328f, RimLightTemp = -0.25f, SceneAmbient = 0.50f, GroundBounce = 0.55f, StageExposure = 1.06f },
-            new InGameLightPreset { Label = "室内 Indoor",   AmbientColor = new Color(0.988f, 0.988f, 1.000f, 1f), RimScale = 0.9f, FillLight = 0.00f, KeyYaw = 165f, KeyPitch = 52f, KeyIntensity = 0.76f, KeyTemp =  0.05f, RimLightInt = 0.00f, RimLightYaw = 345f, RimLightTemp =  0.00f, SceneAmbient = 0.48f, GroundBounce = 0.52f, StageExposure = 0.96f },
-            new InGameLightPreset { Label = "夕焼け Sunset", AmbientColor = new Color(1.000f, 0.910f, 0.757f, 1f), RimScale = 1.2f, FillLight = 0.02f, KeyYaw = 115f, KeyPitch = 16f, KeyIntensity = 0.95f, KeyTemp =  0.80f, RimLightInt = 0.14f, RimLightYaw = 295f, RimLightTemp =  0.65f, SceneAmbient = 0.36f, GroundBounce = 0.38f, StageExposure = 0.92f },
-            new InGameLightPreset { Label = "雪空 Snowy",    AmbientColor = new Color(0.886f, 0.925f, 1.000f, 1f), RimScale = 1.1f, FillLight = 0.02f, KeyYaw = 142f, KeyPitch = 36f, KeyIntensity = 0.80f, KeyTemp = -0.45f, RimLightInt = 0.00f, RimLightYaw = 322f, RimLightTemp = -0.55f, SceneAmbient = 0.54f, GroundBounce = 0.72f, StageExposure = 1.04f },
-            new InGameLightPreset { Label = "曇り空 Cloudy", AmbientColor = new Color(0.784f, 0.824f, 0.776f, 1f), RimScale = 0.8f, FillLight = 0.00f, KeyYaw = 160f, KeyPitch = 58f, KeyIntensity = 0.62f, KeyTemp = -0.20f, RimLightInt = 0.00f, RimLightYaw = 340f, RimLightTemp = -0.25f, SceneAmbient = 0.46f, GroundBounce = 0.52f, StageExposure = 0.86f },
-            new InGameLightPreset { Label = "夜 Night",      AmbientColor = new Color(0.745f, 0.745f, 0.729f, 1f), RimScale = 1.2f, FillLight = 0.00f, KeyYaw = 212f, KeyPitch = 28f, KeyIntensity = 0.65f, KeyTemp = -0.72f, RimLightInt = 0.18f, RimLightYaw =  32f, RimLightTemp = -0.60f, SceneAmbient = 0.26f, GroundBounce = 0.24f, StageExposure = 0.62f },
-            new InGameLightPreset { Label = "闇 Dark",       AmbientColor = new Color(0.557f, 0.537f, 0.561f, 1f), RimScale = 1.4f, FillLight = 0.00f, KeyYaw = 238f, KeyPitch = 20f, KeyIntensity = 0.52f, KeyTemp = -0.55f, RimLightInt = 0.24f, RimLightYaw =  58f, RimLightTemp = -0.40f, SceneAmbient = 0.16f, GroundBounce = 0.14f, StageExposure = 0.42f },
-            new InGameLightPreset { Label = "シルエット",    AmbientColor = new Color(0.000f, 0.000f, 0.000f, 1f), RimScale = 1.6f, FillLight = 0.00f, KeyYaw = 270f, KeyPitch = 14f, KeyIntensity = 0.18f, KeyTemp = -0.35f, RimLightInt = 0.55f, RimLightYaw =   0f, RimLightTemp =  0.10f, SceneAmbient = 0.06f, GroundBounce = 0.04f, StageExposure = 0.25f }
+            new InGameLightPreset { Label = "Default",      AmbientColor = new Color(1.000f, 1.000f, 1.000f, 1f), RimScale = 1.0f, FillLight = 0.00f, KeyYaw = 155f, KeyPitch = 38f, KeyIntensity = 0.82f, KeyTemp =  0.00f, SceneAmbient = 0.45f, StageExposure = 1.00f },
+            new InGameLightPreset { Label = "昼間 Day",      AmbientColor = new Color(1.000f, 0.980f, 1.000f, 1f), RimScale = 1.0f, FillLight = 0.00f, KeyYaw = 148f, KeyPitch = 46f, KeyIntensity = 0.92f, KeyTemp =  0.12f, SceneAmbient = 0.50f, StageExposure = 1.06f },
+            new InGameLightPreset { Label = "室内 Indoor",   AmbientColor = new Color(0.988f, 0.988f, 1.000f, 1f), RimScale = 0.9f, FillLight = 0.00f, KeyYaw = 165f, KeyPitch = 52f, KeyIntensity = 0.76f, KeyTemp =  0.05f, SceneAmbient = 0.48f, StageExposure = 0.96f },
+            new InGameLightPreset { Label = "夕焼け Sunset", AmbientColor = new Color(1.000f, 0.910f, 0.757f, 1f), RimScale = 1.2f, FillLight = 0.02f, KeyYaw = 115f, KeyPitch = 16f, KeyIntensity = 0.95f, KeyTemp =  0.80f, SceneAmbient = 0.36f, StageExposure = 0.92f },
+            new InGameLightPreset { Label = "雪空 Snowy",    AmbientColor = new Color(0.886f, 0.925f, 1.000f, 1f), RimScale = 1.1f, FillLight = 0.02f, KeyYaw = 142f, KeyPitch = 36f, KeyIntensity = 0.80f, KeyTemp = -0.45f, SceneAmbient = 0.54f, StageExposure = 1.04f },
+            new InGameLightPreset { Label = "曇り空 Cloudy", AmbientColor = new Color(0.784f, 0.824f, 0.776f, 1f), RimScale = 0.8f, FillLight = 0.00f, KeyYaw = 160f, KeyPitch = 58f, KeyIntensity = 0.62f, KeyTemp = -0.20f, SceneAmbient = 0.46f, StageExposure = 0.86f },
+            new InGameLightPreset { Label = "夜 Night",      AmbientColor = new Color(0.745f, 0.745f, 0.729f, 1f), RimScale = 1.2f, FillLight = 0.00f, KeyYaw = 212f, KeyPitch = 28f, KeyIntensity = 0.65f, KeyTemp = -0.72f, SceneAmbient = 0.26f, StageExposure = 0.62f },
+            new InGameLightPreset { Label = "闇 Dark",       AmbientColor = new Color(0.557f, 0.537f, 0.561f, 1f), RimScale = 1.4f, FillLight = 0.00f, KeyYaw = 238f, KeyPitch = 20f, KeyIntensity = 0.52f, KeyTemp = -0.55f, SceneAmbient = 0.16f, StageExposure = 0.42f },
+            new InGameLightPreset { Label = "シルエット",    AmbientColor = new Color(0.000f, 0.000f, 0.000f, 1f), RimScale = 1.6f, FillLight = 0.00f, KeyYaw = 270f, KeyPitch = 14f, KeyIntensity = 0.18f, KeyTemp = -0.35f, SceneAmbient = 0.06f, StageExposure = 0.25f }
         };
 
         // BattleSnapMode.PostFx-inspired Photo Mode color grading presets + balanced GakuMas grade
@@ -1441,7 +1436,6 @@ namespace AgaViewer.Viewer
                 var pack = new CachedClipPack
                 {
                     BundleFile = cb.bundleFile,
-                    GroupName = cb.groupName,
                     PackHeader = packHeader,
                     IsSingle = cb.clipPaths.Length == 1,
                     IsUnused = cb.isUnusedInGame
@@ -5695,7 +5689,7 @@ namespace AgaViewer.Viewer
             {
                 if (GUILayout.Button("▶ Play Loaded Gacha Cutscene Camera", _btnStyle, GUILayout.Height(24)))
                 {
-                    if (!_demoCam.PlayStageCutsceneCamera(_stageLoader.StageRoot, _stageLoader.CurrentStage.stageId))
+                    if (!_demoCam.PlayStageCutsceneCamera(_stageLoader.StageRoot))
                         _statusText = "Loaded Gacha stage has no embedded camera animation.";
                 }
             }
@@ -6745,7 +6739,6 @@ namespace AgaViewer.Viewer
                             _manifestCheckStatus = msg;
                             if (ok && _manifestCheckResult != null)
                             {
-                                _manifestCheckResult.LocalRevision = nextRev;
                                 _manifestCheckResult.HasUpdate = false;
                                 _manifestCheckResult.Message = msg;
                             }

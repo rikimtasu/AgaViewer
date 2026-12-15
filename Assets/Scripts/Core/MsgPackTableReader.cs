@@ -44,7 +44,6 @@ namespace AgaViewer.Core
         private readonly int _keysOff;
         private readonly int _keysLen;
         private string[] _rowKeys;
-        private readonly string[] _colNames;
         private readonly uint[] _rowHashes;
         private readonly uint[] _colHashes;
         private readonly int[] _rowOffsets;
@@ -67,7 +66,6 @@ namespace AgaViewer.Core
                 return _rowKeys;
             }
         }
-        public IReadOnlyList<string> ColumnNames => _colNames;
         public int RowCount => _rowHashes.Length;
 
         private MsgPackTableReader(
@@ -84,7 +82,6 @@ namespace AgaViewer.Core
             _rawBytes = rawBytes;
             _keysOff = keysOff;
             _keysLen = keysLen;
-            _colNames = colNames;
             _rowHashes = rowHashes;
             _colHashes = colHashes;
             _rowOffsets = rowOffsets;
@@ -208,27 +205,6 @@ namespace AgaViewer.Core
             return new MsgPackTableReader(rawBytes, keysOff, keysLen, colNames, rowHashes, colHashes, rowOffsets, rowLengths, stringPool);
         }
 
-        public bool TryGetRow(string rowKey, out Dictionary<string, object> row)
-        {
-            row = null;
-            uint h = ComputeCrc32(rowKey);
-            int rIdx = Array.BinarySearch(_rowHashes, h);
-            if (rIdx < 0 || rIdx >= _rowOffsets.Length)
-                return false;
-
-            object[] cells = DecodeRow(rIdx);
-            if (cells == null)
-                return false;
-
-            row = new Dictionary<string, object>(_colNameToIndex.Count, StringComparer.Ordinal);
-            foreach (var kv in _colNameToIndex)
-            {
-                if (kv.Value < cells.Length)
-                    row[kv.Key] = cells[kv.Value];
-            }
-            return true;
-        }
-
         public string GetString(string rowKey, string colName, string fallback = "")
         {
             uint rh = ComputeCrc32(rowKey);
@@ -260,12 +236,6 @@ namespace AgaViewer.Core
             return (rIdx >= 0 && rIdx < _rowOffsets.Length) ? rIdx : -1;
         }
 
-        public int GetRowIndexByHash(uint rh)
-        {
-            int rIdx = Array.BinarySearch(_rowHashes, rh);
-            return (rIdx >= 0 && rIdx < _rowOffsets.Length) ? rIdx : -1;
-        }
-
         /// <summary>
         /// Zero-allocation targeted cell string reader: skips all preceding columns in the MsgPack row
         /// without decoding unread strings or allocating an object[] array.
@@ -288,38 +258,6 @@ namespace AgaViewer.Core
 
             if (pos >= end) return fallback;
             return ReadValueAsString(_rawBytes, ref pos, end, _stringPool, fallback, this);
-        }
-
-        /// <summary>
-        /// Reads only the requested column indices for a row into a caller-provided buffer (zero object[] allocation).
-        /// </summary>
-        public bool ReadSelectedCells(int rowIndex, int[] sortedColIndices, object[] dstBuffer)
-        {
-            if (rowIndex < 0 || rowIndex >= _rowOffsets.Length) return false;
-            int off = _rowOffsets[rowIndex];
-            int len = _rowLengths[rowIndex];
-            if (len <= 0) return false;
-
-            int pos = off;
-            int end = off + len;
-            int count = ReadArrayHeaderBounded(_rawBytes, ref pos, end);
-            int targetIdx = 0;
-            int targetCount = sortedColIndices.Length;
-            for (int i = 0; i < count && targetIdx < targetCount; i++)
-            {
-                if (i == sortedColIndices[targetIdx])
-                {
-                    dstBuffer[targetIdx] = ReadValue(_rawBytes, ref pos, end, _stringPool);
-                    targetIdx++;
-                }
-                else
-                {
-                    SkipValue(_rawBytes, ref pos, end);
-                }
-            }
-            while (targetIdx < targetCount)
-                dstBuffer[targetIdx++] = null;
-            return true;
         }
 
         public object[] GetRowCells(string rowKey)
@@ -690,12 +628,6 @@ namespace AgaViewer.Core
             return dp;
         }
 
-        private sealed class ExtValue
-        {
-            public sbyte TypeCode;
-            public byte[] Data;
-        }
-
         private static string ReadPoolStringDirect(byte[] pool, byte[] data, int offStart, int offLen)
         {
             if (pool == null || offLen <= 0)
@@ -944,8 +876,8 @@ namespace AgaViewer.Core
                 pos += len;
                 return s;
             }
-            byte[] payload = ReadBin(data, ref pos, len);
-            return new ExtValue { TypeCode = typeCode, Data = payload };
+            pos += len;
+            return null;
         }
 
         private static ushort ReadUInt16BE(byte[] data, ref int pos)

@@ -38,7 +38,6 @@ namespace AgaViewer.Core
             public long Size;
             public int EncType;
             public uint Crc;
-            public int DownloadFlag;
         }
 
         private static readonly object ManifestScanCacheLock = new object();
@@ -50,7 +49,6 @@ namespace AgaViewer.Core
 
         private sealed class ParsedManifestCacheEntry
         {
-            public string FullPath;
             public long Length;
             public long LastWriteTicks;
             public WeakReference<List<ManifestEntry>> EntriesRef;
@@ -290,39 +288,6 @@ namespace AgaViewer.Core
             return ParseEntriesFromFile(manifestPath, localFiles, includeCached: true, includeMissing: false);
         }
 
-        public static List<ManifestEntry> ParseCachedEntriesFromBytes(byte[] encryptedManifest, HashSet<string> localFiles)
-        {
-            if (encryptedManifest == null || encryptedManifest.Length == 0)
-                return new List<ManifestEntry>();
-            using (var ms = new MemoryStream(encryptedManifest, writable: false))
-                return ParseEntriesFromEncodedStream(ms, localFiles, includeCached: true, includeMissing: false);
-        }
-
-        public static List<ManifestEntry> ParseMissingEntries(string manifestPath, string assetDir)
-        {
-            var localFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (!string.IsNullOrEmpty(assetDir) && Directory.Exists(assetDir))
-            {
-                var rootDi = new DirectoryInfo(assetDir);
-                foreach (FileInfo fi in rootDi.EnumerateFiles("*", SearchOption.AllDirectories))
-                {
-                    try
-                    {
-                        if (fi.Length > 0)
-                            localFiles.Add(fi.Name);
-                    }
-                    catch { }
-                }
-            }
-            return ParseEntriesFromFile(manifestPath, localFiles, includeCached: false, includeMissing: true);
-        }
-
-        public static List<ManifestEntry> ParseAllEntries(string manifestPath)
-        {
-            var cached = ParseAllEntriesReadOnly(manifestPath);
-            return cached.Count > 0 ? new List<ManifestEntry>(cached) : new List<ManifestEntry>();
-        }
-
         /// <summary>
         /// Read-only cached view of all entries in a manifest file, keyed by (path, length, mtime)
         /// via WeakReference so repeated catalog/downloader scans avoid re-decrypting 5 MB AES+GZip
@@ -353,18 +318,12 @@ namespace AgaViewer.Core
             {
                 ParsedCache[manifestPath] = new ParsedManifestCacheEntry
                 {
-                    FullPath = manifestPath,
                     Length = len,
                     LastWriteTicks = ticks,
                     EntriesRef = new WeakReference<List<ManifestEntry>>(parsed)
                 };
             }
             return parsed;
-        }
-
-        public static List<ManifestEntry> ParseCachedEntriesFromJson(string json, HashSet<string> localFiles)
-        {
-            return ParseEntriesFromJson(json, localFiles, includeCached: true, includeMissing: false);
         }
 
         private static List<ManifestEntry> ParseEntriesFromFile(
@@ -669,20 +628,6 @@ namespace AgaViewer.Core
                 }
             }
 
-            public void SkipWhitespace()
-            {
-                while (true)
-                {
-                    byte[] b = Buf;
-                    int p = Pos;
-                    int l = Len;
-                    while (p < l && b[p] <= 0x20) p++;
-                    Pos = p;
-                    if (p < l || Eof) return;
-                    CompactAndFill(1);
-                }
-            }
-
             // Ensures the complete current JSON string starting at quotePos (pointing at '"') is contiguous in Buf,
             // returning start/len of its interior bytes (excluding quotes) and advancing Pos past closing '"'.
             public bool ReadQuotedSpan(out int strStart, out int strLen)
@@ -701,29 +646,6 @@ namespace AgaViewer.Core
                         strStart = Pos;
                         strLen = q - Pos;
                         Pos = q + 1;
-                        return true;
-                    }
-                    if (Eof) return false;
-                    rel = Len - Pos;
-                    CompactAndFill(rel + 4096);
-                }
-            }
-
-            // Ensures the complete flat JSON object body {...} (Pos positioned right after '{') is contiguous in Buf.
-            public bool ReadFlatObjectBody(out int bodyStart, out int bodyLen)
-            {
-                bodyStart = 0;
-                bodyLen = 0;
-                int rel = 0;
-                while (true)
-                {
-                    int scanStart = Pos + rel;
-                    int close = Array.IndexOf(Buf, (byte)'}', scanStart, Len - scanStart);
-                    if (close >= 0)
-                    {
-                        bodyStart = Pos;
-                        bodyLen = close - Pos;
-                        Pos = close + 1;
                         return true;
                     }
                     if (Eof) return false;
@@ -787,7 +709,6 @@ namespace AgaViewer.Core
                 // Wait: SkipWhitespace may compact Buf and invalidate keyStart!
                 // So compact only if fewer than 16 bytes remain after key before checking ':' + '{'.
                 // Even simpler: check inline if remaining >= 2, else save key slice.
-                int savedKeyEnd = keyStart + keyLen;
                 int probe = reader.Pos;
                 while (probe < reader.Len && reader.Buf[probe] <= 0x20) probe++;
                 if (probe + 1 >= reader.Len && !reader.Eof)
@@ -913,7 +834,7 @@ namespace AgaViewer.Core
                 string dir = slashIdx >= 0 ? dirInterner.GetOrAdd(buf, keyStart, slashIdx - keyStart) : string.Empty;
                 string key = slashIdx >= 0 ? string.Concat(dir, "/", fileName) : fileName;
 
-                ParseBodyFieldsUtf8(buf, bodyStart, bodyLen, out string hash, out long size, out int encType, out uint crc, out int downloadFlag);
+                ParseBodyFieldsUtf8(buf, bodyStart, bodyLen, out string hash, out long size, out int encType, out uint crc);
 
                 results.Add(new ManifestEntry
                 {
@@ -923,8 +844,7 @@ namespace AgaViewer.Core
                     Hash = hash,
                     Size = size,
                     EncType = encType,
-                    Crc = crc,
-                    DownloadFlag = downloadFlag
+                    Crc = crc
                 });
             }
 
@@ -933,13 +853,12 @@ namespace AgaViewer.Core
 
         private static void ParseBodyFieldsUtf8(
             byte[] buf, int start, int len,
-            out string hash, out long size, out int encType, out uint crc, out int downloadFlag)
+            out string hash, out long size, out int encType, out uint crc)
         {
             hash = string.Empty;
             size = 0;
             encType = 0;
             crc = 0;
-            downloadFlag = 0;
 
             int p = start;
             int end = start + len;
@@ -987,12 +906,6 @@ namespace AgaViewer.Core
                 {
                     crc = ParseUInt32Utf8(buf, ref p, end);
                 }
-                else if (nameLen == 8 && first == 'd' &&
-                         buf[nameStart + 1] == 'o' && buf[nameStart + 2] == 'w' && buf[nameStart + 3] == 'n' &&
-                         buf[nameStart + 4] == 'l' && buf[nameStart + 5] == 'o' && buf[nameStart + 6] == 'a' && buf[nameStart + 7] == 'd')
-                {
-                    downloadFlag = (int)ParseInt64Utf8(buf, ref p, end);
-                }
                 else
                 {
                     // Skip unknown value (string or primitive)
@@ -1029,163 +942,6 @@ namespace AgaViewer.Core
             while (p < end)
             {
                 uint d = (uint)(buf[p] - '0');
-                if (d > 9u) break;
-                val = val * 10u + d;
-                p++;
-            }
-            return val;
-        }
-
-        private static List<ManifestEntry> ParseEntriesFromJson(string json, HashSet<string> localFiles, bool includeCached, bool includeMissing)
-        {
-            if (string.IsNullOrEmpty(json))
-                return new List<ManifestEntry>();
-
-            var results = new List<ManifestEntry>(4096);
-            var dirIntern = new Dictionary<string, string>(64, StringComparer.Ordinal);
-            int len = json.Length;
-            int p = 0;
-
-            while (p < len)
-            {
-                int q = json.IndexOf('"', p);
-                if (q < 0) break;
-                int keyStart = q + 1;
-                int qEnd = json.IndexOf('"', keyStart);
-                if (qEnd < 0) break;
-                p = qEnd + 1;
-
-                while (p < len && json[p] <= ' ') p++;
-                if (p >= len || json[p] != ':') continue;
-                p++;
-                while (p < len && json[p] <= ' ') p++;
-                if (p >= len || json[p] != '{') continue;
-                int bodyStart = p + 1;
-                int bodyEnd = json.IndexOf('}', bodyStart);
-                if (bodyEnd < 0) break;
-                p = bodyEnd + 1;
-
-                int slash = -1;
-                for (int i = qEnd - 1; i >= keyStart; i--)
-                {
-                    if (json[i] == '/') { slash = i; break; }
-                }
-
-                string fileName = slash >= 0
-                    ? json.Substring(slash + 1, qEnd - (slash + 1))
-                    : json.Substring(keyStart, qEnd - keyStart);
-
-                bool exists = localFiles != null && localFiles.Contains(fileName);
-                if (!((exists && includeCached) || (!exists && includeMissing)))
-                    continue;
-
-                string dir = string.Empty;
-                if (slash >= 0)
-                {
-                    string rawDir = json.Substring(keyStart, slash - keyStart);
-                    if (!dirIntern.TryGetValue(rawDir, out dir))
-                    {
-                        dirIntern[rawDir] = rawDir;
-                        dir = rawDir;
-                    }
-                }
-                string key = slash >= 0 ? string.Concat(dir, "/", fileName) : fileName;
-
-                ParseBodyFieldsChar(json, bodyStart, bodyEnd, out string hash, out long size, out int encType, out uint crc, out int dlFlag);
-
-                results.Add(new ManifestEntry
-                {
-                    Key = key,
-                    Directory = dir,
-                    FileName = fileName,
-                    Hash = hash,
-                    Size = size,
-                    EncType = encType,
-                    Crc = crc,
-                    DownloadFlag = dlFlag
-                });
-            }
-
-            return results;
-        }
-
-        private static void ParseBodyFieldsChar(
-            string s, int start, int end,
-            out string hash, out long size, out int encType, out uint crc, out int downloadFlag)
-        {
-            hash = string.Empty;
-            size = 0;
-            encType = 0;
-            crc = 0;
-            downloadFlag = 0;
-
-            int p = start;
-            while (p < end)
-            {
-                while (p < end && s[p] != '"') p++;
-                if (p >= end) break;
-                int ns = ++p;
-                while (p < end && s[p] != '"') p++;
-                if (p >= end) break;
-                int nl = p - ns;
-                p++;
-                while (p < end && s[p] != ':') p++;
-                if (p >= end) break;
-                p++;
-                while (p < end && s[p] <= ' ') p++;
-                if (p >= end) break;
-
-                char first = s[ns];
-                if (nl == 4 && first == 's' && s[ns + 1] == 'i' && s[ns + 2] == 'z' && s[ns + 3] == 'e')
-                    size = ParseInt64Char(s, ref p, end);
-                else if (nl == 3 && first == 'e' && s[ns + 1] == 'n' && s[ns + 2] == 'c')
-                    encType = (int)ParseInt64Char(s, ref p, end);
-                else if (nl == 4 && first == 'h' && s[ns + 1] == 'a' && s[ns + 2] == 's' && s[ns + 3] == 'h')
-                {
-                    if (s[p] == '"')
-                    {
-                        int vs = ++p;
-                        while (p < end && s[p] != '"') p++;
-                        if (p > vs) hash = s.Substring(vs, p - vs);
-                        if (p < end) p++;
-                    }
-                }
-                else if (nl == 3 && first == 'c' && s[ns + 1] == 'r' && s[ns + 2] == 'c')
-                    crc = ParseUInt32Char(s, ref p, end);
-                else if (nl == 8 && first == 'd' && string.CompareOrdinal(s, ns, "download", 0, 8) == 0)
-                    downloadFlag = (int)ParseInt64Char(s, ref p, end);
-                else if (s[p] == '"')
-                {
-                    p++;
-                    while (p < end && s[p] != '"') p++;
-                    if (p < end) p++;
-                }
-                else
-                {
-                    while (p < end && s[p] != ',' && s[p] != '}') p++;
-                }
-            }
-        }
-
-        private static long ParseInt64Char(string s, ref int p, int end)
-        {
-            long val = 0;
-            while (p < end)
-            {
-                uint d = (uint)(s[p] - '0');
-                if (d > 9u) break;
-                val = val * 10L + d;
-                p++;
-            }
-            return val;
-        }
-
-        private static uint ParseUInt32Char(string s, ref int p, int end)
-        {
-            uint val = 0;
-            while (p < end)
-            {
-                uint d = (uint)(s[p] - '0');
                 if (d > 9u) break;
                 val = val * 10u + d;
                 p++;

@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
-using System.Threading.Tasks;
 using AgaViewer.Core;
 using UnityEngine;
 using Debug = UnityEngine.Debug;

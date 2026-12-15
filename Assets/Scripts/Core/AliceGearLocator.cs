@@ -11,7 +11,6 @@ namespace AgaViewer.Core
     public static class AliceGearLocator
     {
         private const string AssetPathPref = "AgaAssetPath";
-        private const string ExePathPref = "AgaExePath";
 
         public static string GetDefaultAssetPath()
         {
@@ -100,41 +99,6 @@ namespace AgaViewer.Core
             catch { }
 #endif
             return FindAssetPath();
-        }
-
-        public static string FindExeFolder()
-        {
-            string saved = PlayerPrefs.GetString(ExePathPref, string.Empty);
-            if (!string.IsNullOrEmpty(saved) && IsValidExeFolder(saved))
-                return saved;
-
-            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            string[] candidates =
-            {
-                Path.Combine(userProfile, "alicegearaegisexe"),
-                @"C:\DMMGames\alicegearaegisexe",
-                @"C:\Program Files\alicegearaegisexe"
-            };
-
-            foreach (string path in candidates)
-            {
-                if (IsValidExeFolder(path))
-                {
-                    PlayerPrefs.SetString(ExePathPref, path);
-                    return path;
-                }
-            }
-
-            return null;
-        }
-
-        private static bool IsValidExeFolder(string path)
-        {
-            if (string.IsNullOrEmpty(path) || !Directory.Exists(path))
-                return false;
-
-            return File.Exists(Path.Combine(path, "alice_main.exe"))
-                || File.Exists(Path.Combine(path, "UnityPlayer.dll"));
         }
     }
 }

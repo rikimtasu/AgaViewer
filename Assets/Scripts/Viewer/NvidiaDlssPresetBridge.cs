@@ -164,15 +164,6 @@ namespace AgaViewer.Viewer
         private static DrsSetSettingDelegate _drsSetSetting;
         private static DrsDeleteProfileSettingDelegate _drsDeleteSetting;
 
-        public static bool IsAvailable
-        {
-            get
-            {
-                EnsureInitialized();
-                return _available;
-            }
-        }
-
         private static void EnsureInitialized()
         {
             if (_probed) return;

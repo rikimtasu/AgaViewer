@@ -38,8 +38,6 @@ namespace AgaViewer.Viewer
         public bool EffectsEnabled { get; private set; } = true;
         public bool GearSocketFxEnabled { get; private set; } = false;
         public float EffectScaleMultiplier { get; private set; } = 1.0f;
-        public string ActiveEffectId { get; private set; } = string.Empty;
-        public string ActiveGearSocketFxId { get; private set; } = string.Empty;
         /// <summary>Effect id + the catalog role it was matched by (effects are auto-matched, not authored per clip).</summary>
         public string ActiveEffectLabel { get; private set; } = string.Empty;
         public string ActiveGearSocketFxLabel { get; private set; } = string.Empty;
@@ -126,7 +124,6 @@ namespace AgaViewer.Viewer
                     Destroy(_gearSocketFxMaterials[i]);
             }
             _gearSocketFxMaterials.Clear();
-            ActiveGearSocketFxId = string.Empty;
             ActiveGearSocketFxLabel = string.Empty;
         }
 
@@ -317,7 +314,6 @@ namespace AgaViewer.Viewer
                 _gearSocketBaseScales.Add(baseScale);
             }
 
-            ActiveGearSocketFxId = eff.effectId;
             ActiveGearSocketFxLabel = DescribeEffect(eff, $"{_gearSocketEffects.Count} socket{(_gearSocketEffects.Count == 1 ? "" : "s")}");
             _gearSocketRoutine = null;
         }
@@ -392,7 +388,6 @@ namespace AgaViewer.Viewer
                     Destroy(_ownedFxMaterials[i]);
             }
             _ownedFxMaterials.Clear();
-            ActiveEffectId = string.Empty;
             ActiveEffectLabel = string.Empty;
         }
 
@@ -566,7 +561,6 @@ namespace AgaViewer.Viewer
 
             _activeEffects.Add(instance);
             _activeBaseScales.Add(baseScale);
-            ActiveEffectId = eff.effectId;
             ActiveEffectLabel = DescribeEffect(eff, parent != null ? $"@{parent.name}" : null);
         }
 

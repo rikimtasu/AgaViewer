@@ -555,7 +555,7 @@ namespace AgaViewer.Core
                             continue;
 
                         StageCategory scat = ClassifyStageCategory(entry.Directory, stem, prefabPath);
-                        bool stageUnused = EvaluateStageUnusedStatus(stem, entry.Directory, scat, bank);
+                        bool stageUnused = EvaluateStageUnusedStatus(stem, scat, bank);
                         string display = BuildStageDisplayName(stem, entry.Directory, scat, bank);
                         if (stageUnused && !display.StartsWith("[UNUSED]", StringComparison.OrdinalIgnoreCase))
                             display = "[UNUSED] " + display;
@@ -1082,14 +1082,12 @@ namespace AgaViewer.Core
 
                     string bgmId = stem;
                     string title = stem;
-                    string album = string.Empty;
                     bool inMusicTable = false;
                     if (bank != null && bank.BgmMetaByFile.TryGetValue(stem, out var meta))
                     {
                         inMusicTable = true;
                         if (!string.IsNullOrEmpty(meta.bgmId)) bgmId = meta.bgmId;
                         if (!string.IsNullOrEmpty(meta.title)) title = meta.title;
-                        album = meta.album ?? string.Empty;
                     }
 
                     bool isUnused = bank != null && bank.MasterTablesLoaded && !inMusicTable;
@@ -2651,7 +2649,7 @@ namespace AgaViewer.Core
             }
         }
 
-        private static bool EvaluateStageUnusedStatus(string stem, string dir, StageCategory cat, MasterNameBank bank)
+        private static bool EvaluateStageUnusedStatus(string stem, StageCategory cat, MasterNameBank bank)
         {
             string s = (stem ?? string.Empty).ToLowerInvariant();
             if (s.Contains("teststage") || s.Contains("benchmark") || s.Contains("dummy") || s.Contains("dammy") || s.StartsWith("test_", StringComparison.Ordinal))
@@ -4297,19 +4295,6 @@ namespace AgaViewer.Core
                 v >>= 7;
             }
             bw.Write((byte)v);
-        }
-
-        private static int ReadVarInt(BinaryReader br)
-        {
-            uint result = 0;
-            int shift = 0;
-            while (true)
-            {
-                byte b = br.ReadByte();
-                result |= (uint)(b & 0x7F) << shift;
-                if ((b & 0x80) == 0) return (int)result;
-                shift += 7;
-            }
         }
 
         private static void CleanupLegacyJsonCaches()

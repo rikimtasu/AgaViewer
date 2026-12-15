@@ -135,16 +135,6 @@ namespace AgaViewer.Viewer
         public IndexedPart CurrentMeleeWeapon { get; private set; }
         public IndexedPart CurrentSpGear { get; private set; }
         public IndexedPart CurrentVernier { get; private set; }
-        public IndexedPart CurrentAccessory
-        {
-            get
-            {
-                for (int i = 0; i < MaxAccessorySlots; i++)
-                    if (_accessorySlots[i] != null) return _accessorySlots[i];
-                return null;
-            }
-        }
-        public IReadOnlyList<IndexedPart> AccessorySlots => _accessorySlots;
 
         public sealed class AccessoryTransformOffset
         {
@@ -248,7 +238,10 @@ namespace AgaViewer.Viewer
             yield return LoadPrefabAsync(bodyPart, p => prefab = p);
             if (prefab == null)
             {
-                onStatus?.Invoke($"Failed to load body prefab: {bodyPart.partId}");
+                string msg = _bundles.TryGetCorruptReason(bodyPart.bundleFile, out string err)
+                    ? $"Corrupt bundle for {bodyPart.partId} ({err}) — delete {System.IO.Path.GetFileName(bodyPart.bundleFile)} & re-download"
+                    : $"Failed to load body prefab: {bodyPart.partId}";
+                onStatus?.Invoke(msg);
                 yield break;
             }
 
@@ -528,7 +521,10 @@ namespace AgaViewer.Viewer
             yield return LoadPrefabAsync(part, p => prefab = p);
             if (prefab == null)
             {
-                onStatus?.Invoke($"Failed to load {part.partId}");
+                string msg = _bundles.TryGetCorruptReason(part.bundleFile, out string err)
+                    ? $"Corrupt bundle for {part.partId} ({err}) — delete {System.IO.Path.GetFileName(part.bundleFile)} & re-download"
+                    : $"Failed to load {part.partId}";
+                onStatus?.Invoke(msg);
                 yield break;
             }
             MarkIfRuntimeDummy(prefab, part);
@@ -626,7 +622,10 @@ namespace AgaViewer.Viewer
             yield return LoadPrefabAsync(part, p => prefab = p);
             if (prefab == null)
             {
-                onStatus?.Invoke($"Failed to load {part.partId}");
+                string msg = _bundles.TryGetCorruptReason(part.bundleFile, out string err)
+                    ? $"Corrupt bundle for {part.partId} ({err}) — delete {System.IO.Path.GetFileName(part.bundleFile)} & re-download"
+                    : $"Failed to load {part.partId}";
+                onStatus?.Invoke(msg);
                 yield break;
             }
             MarkIfRuntimeDummy(prefab, part);

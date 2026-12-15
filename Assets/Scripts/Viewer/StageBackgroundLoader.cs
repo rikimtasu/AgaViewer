@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
 using AgaViewer.Core;
 using Scenario.Home;
 using UnityEngine;
@@ -43,7 +42,6 @@ namespace AgaViewer.Viewer
         private readonly List<GameObject> _stageDesks = new List<GameObject>();
         public bool HasStageDesks => _stageDesks.Count > 0;
         public bool ShowStageDesks { get; private set; } = true;
-        public int ActiveSpotIndex { get; private set; } = -1;
         public Transform DefaultStageCamera { get; private set; }
         public Transform DefaultStageLookAt { get; private set; }
         public bool HasInGameCamera
@@ -124,7 +122,6 @@ namespace AgaViewer.Viewer
         private void DiscoverSpawnSpots()
         {
             SpawnSpots.Clear();
-            ActiveSpotIndex = -1;
             DefaultStageCamera = null;
             DefaultStageLookAt = null;
             if (_stageRoot == null) return;
@@ -261,9 +258,6 @@ namespace AgaViewer.Viewer
                     NodeAmbientColor = ambComp != null ? ambComp.AmbientColor : Color.white
                 });
             }
-
-            if (SpawnSpots.Count > 0)
-                ActiveSpotIndex = 0;
         }
 
         private static Transform FindBestCameraInSubtree(Transform root)
@@ -373,8 +367,6 @@ namespace AgaViewer.Viewer
             if (spot.Node == null)
                 return false;
 
-            ActiveSpotIndex = spotIndex;
-
             // Prefer nested "posture" child under chara_node/shake/posture if present (exact in-game character root)
             Transform targetNode = spot.Node;
             foreach (var tr in spot.Node.GetComponentsInChildren<Transform>(true))
@@ -480,7 +472,6 @@ namespace AgaViewer.Viewer
         {
             SpawnSpots.Clear();
             _stageDesks.Clear();
-            ActiveSpotIndex = -1;
 
             if (_stageRoot != null)
             {

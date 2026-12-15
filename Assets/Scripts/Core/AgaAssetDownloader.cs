@@ -33,9 +33,6 @@ namespace AgaViewer.Core
     public sealed class AgaAssetDownloader : IDisposable
     {
         public const string DefaultCdnBaseUrl = "https://i-cf.alice.colopl.jp/common/pc";
-        // Internal (rev/) assets - the rev.<n> manifest and the jp/assets/scene bundles it
-        // lists (incl. the master-table bundle) - live under /rev/<platform>/, not /common/.
-        public const string DefaultCdnInternalBaseUrl = "https://i-cf.alice.colopl.jp/rev/pc";
         public const int KnownBaselineManifestRevision = 34349;
         private const string CdnUrlPrefKey = "AgaDownloaderCdnUrl";
         private static readonly string RemoteMapCachePath = Path.Combine(Application.persistentDataPath, "aga_remote_bundle_map_v2.bin");
@@ -49,24 +46,13 @@ namespace AgaViewer.Core
         {
             public bool Ok;
             public bool HasUpdate;
-            public int LocalRevision;
             public int LatestRevision;
-            public long CommonSizeBytes;
-            public long CommonExtSizeBytes;
-            public bool HasCommonExt;
-            // Latest rev.<n> (internal manifest listing jp/assets/scene bundles) found on the
-            // source; its revision is independent of the common.<rev> numbering. 0 = none found.
-            public int RevRevision;
-            public long RevSizeBytes;
-            public bool HasRevManifest;
-            public DateTimeOffset? LastModifiedUtc;
             public string Message = string.Empty;
         }
 
         public sealed class MissingScanSummary
         {
             public string CommonManifestName = string.Empty;
-            public string CommonExtManifestName = string.Empty;
             public string Revision = string.Empty;
 
             public int CachedTotalCount;
@@ -236,7 +222,6 @@ namespace AgaViewer.Core
 
             ManifestReader.FindLatestManifestFiles(assetDir, out string commonPath, out string extPath, out string revPath);
             summary.CommonManifestName = commonPath != null ? Path.GetFileName(commonPath) : string.Empty;
-            summary.CommonExtManifestName = extPath != null ? Path.GetFileName(extPath) : string.Empty;
             summary.Revision = ManifestReader.ExtractRevision(commonPath ?? extPath);
 
             // Run fast Win32 LARGE_FETCH directory scan (zero FileInfo allocations)
@@ -578,7 +563,7 @@ namespace AgaViewer.Core
                 }
                 catch (Exception ex)
                 {
-                    var err = new ManifestCheckResult { Ok = false, LocalRevision = localRevision, LatestRevision = localRevision, Message = $"Manifest check error: {ex.Message}" };
+                    var err = new ManifestCheckResult { Ok = false, LatestRevision = localRevision, Message = $"Manifest check error: {ex.Message}" };
                     StatusMessage = err.Message;
                     IsRunning = false;
                     onFinished?.Invoke(err);
@@ -674,7 +659,6 @@ namespace AgaViewer.Core
                     var (ok, msg) = await DownloadManifestInternalAsync(source, targetAssetDir, check.LatestRevision, ct);
                     if (ok)
                     {
-                        check.LocalRevision = check.LatestRevision;
                         check.HasUpdate = false;
                         check.Message = msg;
                     }
@@ -685,7 +669,7 @@ namespace AgaViewer.Core
                 catch (Exception ex)
                 {
                     string msg = $"Manifest check/update error: {ex.Message}";
-                    var err = new ManifestCheckResult { Ok = false, LocalRevision = localRevision, LatestRevision = localRevision, Message = msg };
+                    var err = new ManifestCheckResult { Ok = false, LatestRevision = localRevision, Message = msg };
                     StatusMessage = msg;
                     IsRunning = false;
                     onFinished?.Invoke(err, false, msg);
@@ -764,13 +748,11 @@ namespace AgaViewer.Core
             {
                 string mirrorDir = source.Trim().Trim('"');
                 string mirrorCommon = ManifestReader.FindLatestManifestFile(mirrorDir, "common");
-                string mirrorExt = ManifestReader.FindLatestManifestFile(mirrorDir, "common-ext");
                 if (string.IsNullOrEmpty(mirrorCommon) || !int.TryParse(ManifestReader.ExtractRevision(mirrorCommon), out int mirrorRev))
                 {
                     return new ManifestCheckResult
                     {
                         Ok = false,
-                        LocalRevision = localRevision,
                         LatestRevision = localRevision,
                         Message = "No common.<rev> manifest found in local mirror folder."
                     };
@@ -786,27 +768,6 @@ namespace AgaViewer.Core
                 }
                 catch { }
 
-                long mirrorExtSize = 0;
-                bool mirrorHasExt = false;
-                string matchedExt = Path.Combine(Path.GetDirectoryName(mirrorCommon) ?? mirrorDir, "common-ext." + mirrorRev);
-                if (!File.Exists(matchedExt) && !string.IsNullOrEmpty(mirrorExt) && ManifestReader.ExtractRevision(mirrorExt) == mirrorRev.ToString())
-                    matchedExt = mirrorExt;
-                if (File.Exists(matchedExt))
-                {
-                    mirrorHasExt = true;
-                    try { mirrorExtSize = new FileInfo(matchedExt).Length; } catch { }
-                }
-
-                int mirrorRevManifestRev = 0;
-                long mirrorRevManifestSize = 0;
-                string mirrorRevManifest = ManifestReader.FindLatestManifestFile(mirrorDir, "rev");
-                if (!string.IsNullOrEmpty(mirrorRevManifest) &&
-                    int.TryParse(ManifestReader.ExtractRevision(mirrorRevManifest), out int parsedRevManifestRev))
-                {
-                    mirrorRevManifestRev = parsedRevManifestRev;
-                    try { mirrorRevManifestSize = new FileInfo(mirrorRevManifest).Length; } catch { }
-                }
-
                 bool hasUpdate = mirrorRev > localRevision;
                 string datePart = lastMod.HasValue ? $", {lastMod.Value.ToLocalTime():yyyy-MM-dd}" : string.Empty;
                 string msg = hasUpdate
@@ -819,15 +780,7 @@ namespace AgaViewer.Core
                 {
                     Ok = true,
                     HasUpdate = hasUpdate,
-                    LocalRevision = localRevision,
                     LatestRevision = Math.Max(localRevision, mirrorRev),
-                    CommonSizeBytes = commonSize,
-                    CommonExtSizeBytes = mirrorExtSize,
-                    HasCommonExt = mirrorHasExt,
-                    RevRevision = mirrorRevManifestRev,
-                    RevSizeBytes = mirrorRevManifestSize,
-                    HasRevManifest = mirrorRevManifestRev > 0,
-                    LastModifiedUtc = lastMod,
                     Message = msg
                 };
             }
@@ -966,7 +919,6 @@ namespace AgaViewer.Core
                 return new ManifestCheckResult
                 {
                     Ok = false,
-                    LocalRevision = localRevision,
                     LatestRevision = bestRev,
                     Message = "Manifest check cancelled."
                 };
@@ -977,23 +929,12 @@ namespace AgaViewer.Core
                 return new ManifestCheckResult
                 {
                     Ok = false,
-                    LocalRevision = localRevision,
                     LatestRevision = localRevision,
                     Message = $"Could not reach CDN: {firstNetError ?? "network error"}"
                 };
             }
 
             bool foundNewer = bestRev > localRevision && bestRev > 0;
-            bool hasExt = false;
-            long extSize = 0;
-            if (foundNewer)
-            {
-                var extProbe = await ProbeHeadAsync("common-ext." + bestRev);
-                hasExt = extProbe.exists;
-                extSize = extProbe.size;
-            }
-
-            var revProbe = await ProbeLatestRevManifestAsync(source, bestRev > 0 ? bestRev : localRevision, ct);
 
             string dateStr = bestLastMod.HasValue ? $", {bestLastMod.Value.ToLocalTime():yyyy-MM-dd}" : string.Empty;
             string sizeStr = bestSize > 0 ? FormatSize(bestSize) : string.Empty;
@@ -1019,15 +960,7 @@ namespace AgaViewer.Core
             {
                 Ok = true,
                 HasUpdate = foundNewer,
-                LocalRevision = localRevision,
                 LatestRevision = bestRev,
-                CommonSizeBytes = bestSize,
-                CommonExtSizeBytes = extSize,
-                HasCommonExt = hasExt,
-                RevRevision = revProbe.rev,
-                RevSizeBytes = revProbe.size,
-                HasRevManifest = revProbe.exists,
-                LastModifiedUtc = bestLastMod,
                 Message = summary
             };
         }
@@ -1622,8 +1555,10 @@ namespace AgaViewer.Core
                         {
                             if (ct.IsCancellationRequested) return;
                             string dstPath = Path.Combine(targetAssetDir, entry.FileName);
+                            bool isUnity3d = entry.FileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase);
                             var dstInfo = new FileInfo(dstPath);
-                            if (dstInfo.Exists && IsCachedFileCurrent(dstInfo.Length, entry))
+                            if (dstInfo.Exists && IsCachedFileCurrent(dstInfo.Length, entry) &&
+                                (!isUnity3d || UnityFsContainerPeeker.ValidateBundleIntegrity(dstPath, out _)))
                             {
                                 Interlocked.Increment(ref _completedCount);
                                 return;
@@ -1642,6 +1577,8 @@ namespace AgaViewer.Core
                                 long sz = new FileInfo(tmpPath).Length;
                                 if (sz <= 0)
                                     throw new IOException($"Mirror file is empty: {entry.FileName}");
+                                if (isUnity3d && !UnityFsContainerPeeker.ValidateBundleIntegrity(tmpPath, out string mirrorErr))
+                                    throw new IOException($"Mirror bundle corrupt ({mirrorErr}): {entry.FileName}");
                                 if (File.Exists(dstPath)) File.Delete(dstPath);
                                 File.Move(tmpPath, dstPath);
                                 Interlocked.Add(ref _bytesDownloaded, sz);
@@ -1658,53 +1595,63 @@ namespace AgaViewer.Core
                                         return;
                                     }
 
-                                    using (var srcStream = await resp.Content.ReadAsStreamAsync())
-                                    using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
-                                    using (var stallCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
-                                    using (stallCts.Token.Register(() => { try { resp.Dispose(); } catch { } }))
+                                    byte[] buf = DownloadBufferPool.TryTake(out byte[] pooled) ? pooled : new byte[65536];
+                                    try
                                     {
-                                        // Prepend exact 32-byte DMM CRC32 header for .unity3d bundles so DMM AGA client accepts them natively
-                                        bool isUnity3d = entry.FileName.EndsWith(".unity3d", StringComparison.OrdinalIgnoreCase);
-                                        byte[] buf = t_dlBuf ?? (t_dlBuf = new byte[65536]);
-                                        long bodyBytes = 0;
-                                        if (isUnity3d)
+                                        using (var srcStream = await resp.Content.ReadAsStreamAsync())
+                                        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                                        using (var stallCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                                        using (stallCts.Token.Register(() => { try { resp.Dispose(); } catch { } }))
                                         {
-                                            // Fill the 8-byte probe completely: a short first read must not hide an existing CRC32 prefix.
-                                            int firstRead = 0;
-                                            while (firstRead < 8)
+                                            // Prepend exact 32-byte DMM CRC32 header for .unity3d bundles so DMM AGA client accepts them natively
+                                            long bodyBytes = 0;
+                                            if (isUnity3d)
                                             {
-                                                int n = await ReadWithStallTimeoutAsync(srcStream, stallCts, buf, firstRead, 8 - firstRead, ct);
-                                                if (n <= 0) break;
-                                                firstRead += n;
+                                                // Fill the 8-byte probe completely: a short first read must not hide an existing CRC32 prefix.
+                                                int firstRead = 0;
+                                                while (firstRead < 8)
+                                                {
+                                                    int n = await ReadWithStallTimeoutAsync(srcStream, stallCts, buf, firstRead, 8 - firstRead, ct);
+                                                    if (n <= 0) break;
+                                                    firstRead += n;
+                                                }
+                                                bool alreadyHasCrc = firstRead >= 5 && buf[0] == 'C' && buf[1] == 'R' && buf[2] == 'C' && buf[3] == '3' && buf[4] == '2';
+                                                if (!alreadyHasCrc && firstRead > 0)
+                                                {
+                                                    byte[] crcHdr = BuildDmmCrcHeader(entry);
+                                                    await fs.WriteAsync(crcHdr, 0, crcHdr.Length, ct);
+                                                }
+                                                if (firstRead > 0)
+                                                    await fs.WriteAsync(buf, 0, firstRead, ct);
+                                                bodyBytes = firstRead;
                                             }
-                                            bool alreadyHasCrc = firstRead >= 5 && buf[0] == 'C' && buf[1] == 'R' && buf[2] == 'C' && buf[3] == '3' && buf[4] == '2';
-                                            if (!alreadyHasCrc && firstRead > 0)
+
+                                            // Copy with a per-read stall timeout (reusing one linked CTS per file — zero per-chunk CTS alloc!)
+                                            int read;
+                                            while ((read = await ReadWithStallTimeoutAsync(srcStream, stallCts, buf, 0, buf.Length, ct)) > 0)
                                             {
-                                                byte[] crcHdr = BuildDmmCrcHeader(entry);
-                                                await fs.WriteAsync(crcHdr, 0, crcHdr.Length, ct);
+                                                await fs.WriteAsync(buf, 0, read, ct);
+                                                bodyBytes += read;
                                             }
-                                            if (firstRead > 0)
-                                                await fs.WriteAsync(buf, 0, firstRead, ct);
-                                            bodyBytes = firstRead;
+
+                                            if (bodyBytes == 0)
+                                                throw new IOException($"Empty response for {entry.FileName}.");
+                                            long? expected = resp.Content.Headers.ContentLength;
+                                            if (expected.HasValue && expected.Value > 0 && bodyBytes < expected.Value)
+                                                throw new IOException($"Truncated download for {entry.FileName} ({bodyBytes}/{expected.Value} bytes).");
+
+                                            Interlocked.Add(ref _bytesDownloaded, fs.Length);
                                         }
-
-                                        // Copy with a per-read stall timeout (reusing one linked CTS per file — zero per-chunk CTS alloc!)
-                                        int read;
-                                        while ((read = await ReadWithStallTimeoutAsync(srcStream, stallCts, buf, 0, buf.Length, ct)) > 0)
-                                        {
-                                            await fs.WriteAsync(buf, 0, read, ct);
-                                            bodyBytes += read;
-                                        }
-
-                                        if (bodyBytes == 0)
-                                            throw new IOException($"Empty response for {entry.FileName}.");
-                                        long? expected = resp.Content.Headers.ContentLength;
-                                        if (expected.HasValue && expected.Value > 0 && bodyBytes < expected.Value)
-                                            throw new IOException($"Truncated download for {entry.FileName} ({bodyBytes}/{expected.Value} bytes).");
-
-                                        Interlocked.Add(ref _bytesDownloaded, fs.Length);
+                                    }
+                                    finally
+                                    {
+                                        if (DownloadBufferPool.Count < 16)
+                                            DownloadBufferPool.Add(buf);
                                     }
                                 }
+
+                                if (isUnity3d && !UnityFsContainerPeeker.ValidateBundleIntegrity(tmpPath, out string dlErr))
+                                    throw new IOException($"Downloaded bundle failed integrity check ({dlErr}): {entry.FileName}");
 
                                 if (File.Exists(dstPath)) File.Delete(dstPath);
                                 File.Move(tmpPath, dstPath);
@@ -1735,8 +1682,9 @@ namespace AgaViewer.Core
 
         private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(60);
 
-        [ThreadStatic]
-        private static byte[] t_dlBuf;
+        // Task-exclusive 64 KB buffer pool (NEVER [ThreadStatic] across awaits — concurrent async tasks
+        // resuming on the same ThreadPool thread would otherwise alias and overwrite each other's chunks).
+        private static readonly ConcurrentBag<byte[]> DownloadBufferPool = new ConcurrentBag<byte[]>();
 
         // Reads with a per-read stall timeout reusing one linked CTS per download (zero per-chunk CTS allocation).
         private static async Task<int> ReadWithStallTimeoutAsync(Stream s, CancellationTokenSource stallCts, byte[] buf, int off, int count, CancellationToken ct)

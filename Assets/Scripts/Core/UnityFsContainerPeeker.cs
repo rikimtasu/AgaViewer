@@ -128,40 +128,333 @@ namespace AgaViewer.Core
         }
 
         /// <summary>
-        /// Peeks m_Container asset paths directly from an in-memory header prefix (e.g. HTTP Range 0..N)
-        /// using the full file size from common.&lt;rev&gt; for exact AssetBundleEncStream XOR seed matching.
+        /// Fast, allocation-free UnityFS + LZ4 block integrity validator.
+        /// Verifies the UnityFS header, BlocksInfo table, directory bounds, and every LZ4/raw storage
+        /// block's token stream and uncompressed length without decompressing payload bytes.
+        /// Catches truncated or mid-file corrupted bundles BEFORE passing them to Unity's native
+        /// AssetBundle loader (which otherwise triggers a fatal C++ PersistentManager crash).
         /// </summary>
-        public static string[] TryPeekContainerPathsFromPrefix(byte[] prefixBytes, long fullFileSize)
+        public static bool ValidateBundleIntegrity(string fullPath, out string error)
         {
-            if (prefixBytes == null || prefixBytes.Length < 64)
-                return null;
+            error = null;
+            if (string.IsNullOrEmpty(fullPath))
+            {
+                error = "empty path";
+                return false;
+            }
 
             try
             {
-                var scratch = GetScratch();
-                int len = prefixBytes.Length;
-                byte[] copy = PeekScratch.EnsureCapacity(ref scratch.FileBuf, len);
-                Buffer.BlockCopy(prefixBytes, 0, copy, 0, len);
+                using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536))
+                {
+                    long rawFileLen = fs.Length;
+                    if (rawFileLen < 64)
+                    {
+                        error = $"file too small ({rawFileLen} B)";
+                        return false;
+                    }
 
-                long effectiveLen = fullFileSize > 0 ? fullFileSize : len;
-                AssetBundleEncStream.DetectHeader(copy, len, effectiveLen, null, out int dataOffset, out bool encrypted, out uint seed);
-                long streamLen = effectiveLen - dataOffset;
-                int prefValid = len - dataOffset;
-                if (streamLen < 64 || prefValid < 64) return null;
+                    var scratch = GetScratch();
+                    int prefixLen = (int)Math.Min(rawFileLen, 4096L);
+                    byte[] fileBuf = PeekScratch.EnsureCapacity(ref scratch.FileBuf, prefixLen);
+                    int got = ReadUpTo(fs, fileBuf, 0, prefixLen);
+                    if (got < 64)
+                    {
+                        error = "short header read";
+                        return false;
+                    }
 
-                if (encrypted)
-                    AssetBundleEncStream.ApplyCipher(copy, dataOffset, prefValid, 0, seed);
+                    AssetBundleEncStream.DetectHeader(fileBuf, got, rawFileLen, null, out int dataOffset, out bool encrypted, out uint seed);
+                    long streamLen = rawFileLen - dataOffset;
+                    int prefValid = got - dataOffset;
+                    if (streamLen < 64 || prefValid < 64)
+                    {
+                        error = "header shorter than 64 B";
+                        return false;
+                    }
 
-                var reader = new LocalBundleReader(null, copy, dataOffset, prefValid, streamLen, encrypted, seed);
-                return TryPeekCore(ref reader, scratch, detectDummy: false, out _);
+                    if (encrypted)
+                        AssetBundleEncStream.ApplyCipher(fileBuf, dataOffset, prefValid, 0, seed);
+
+                    int hOff = dataOffset;
+                    // Allow legacy non-UnityFS bundles (UnityRaw/UnityWeb) without false positives
+                    if (fileBuf[hOff] == 'U' && fileBuf[hOff + 1] == 'n' && fileBuf[hOff + 2] == 'i' &&
+                        fileBuf[hOff + 3] == 't' && fileBuf[hOff + 4] == 'y')
+                    {
+                        if (fileBuf[hOff + 5] != 'F' || fileBuf[hOff + 6] != 'S' || fileBuf[hOff + 7] != 0)
+                            return true;
+                    }
+                    else
+                    {
+                        error = "invalid UnityFS magic";
+                        return false;
+                    }
+
+                    int headEnd = hOff + Math.Min(512, prefValid);
+                    int pos = hOff + 8;
+                    uint bundleVer = ReadUInt32BE(fileBuf, pos); pos += 4;
+                    pos = SkipNullTerm(fileBuf, pos, headEnd);
+                    if (pos < 0) { error = "unterminated player version"; return false; }
+                    pos = SkipNullTerm(fileBuf, pos, headEnd);
+                    if (pos < 0) { error = "unterminated engine version"; return false; }
+                    if (pos + 20 > headEnd) { error = "truncated UnityFS header"; return false; }
+
+                    long declaredBundleSize = ReadInt64BE(fileBuf, pos); pos += 8;
+                    uint csize = ReadUInt32BE(fileBuf, pos); pos += 4;
+                    uint usize = ReadUInt32BE(fileBuf, pos); pos += 4;
+                    uint flags = ReadUInt32BE(fileBuf, pos); pos += 4;
+
+                    if (declaredBundleSize <= 0 || declaredBundleSize > streamLen)
+                    {
+                        error = $"truncated bundle ({streamLen}/{declaredBundleSize} B)";
+                        return false;
+                    }
+
+                    int relPos = pos - hOff;
+                    if (bundleVer >= 7)
+                        relPos = (relPos + 15) & ~15;
+
+                    if (csize == 0 || usize == 0 || usize > 16u * 1024u * 1024u)
+                    {
+                        error = $"invalid BlocksInfo size (c={csize}, u={usize})";
+                        return false;
+                    }
+
+                    int biComp = (int)(flags & 0x3Fu);
+                    bool atEnd = (flags & 0x80u) != 0;
+                    long biPos = atEnd ? (streamLen - csize) : relPos;
+                    if (biPos < 0 || biPos + csize > streamLen)
+                    {
+                        error = "BlocksInfo out of file bounds";
+                        return false;
+                    }
+
+                    var reader = new LocalBundleReader(fs, fileBuf, dataOffset, prefValid, streamLen, encrypted, seed);
+                    byte[] biRaw;
+                    int biRawOff;
+                    if (biPos + csize <= prefValid)
+                    {
+                        biRaw = fileBuf;
+                        biRawOff = dataOffset + (int)biPos;
+                    }
+                    else
+                    {
+                        biRaw = PeekScratch.EnsureCapacity(ref scratch.BiRaw, (int)csize);
+                        biRawOff = 0;
+                        if (!reader.ReadInto(biPos, biRaw, 0, (int)csize))
+                        {
+                            error = "failed reading BlocksInfo";
+                            return false;
+                        }
+                    }
+
+                    byte[] bi;
+                    int biLen = (int)usize;
+                    if (biComp == 0)
+                    {
+                        if (csize != usize) { error = "uncompressed BlocksInfo size mismatch"; return false; }
+                        if (biRawOff == 0) bi = biRaw;
+                        else
+                        {
+                            bi = PeekScratch.EnsureCapacity(ref scratch.Bi, biLen);
+                            Buffer.BlockCopy(biRaw, biRawOff, bi, 0, biLen);
+                        }
+                    }
+                    else if (biComp == 2 || biComp == 3)
+                    {
+                        if (!ValidateLz4Block(biRaw, biRawOff, (int)csize, biLen))
+                        {
+                            error = "corrupt BlocksInfo LZ4 stream";
+                            return false;
+                        }
+                        bi = PeekScratch.EnsureCapacity(ref scratch.Bi, biLen);
+                        if (!Lz4DecompressBlock(biRaw, biRawOff, (int)csize, bi, biLen))
+                        {
+                            error = "corrupt BlocksInfo LZ4 decode";
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        return true; // LZMA or unknown BlocksInfo compression
+                    }
+
+                    long dataStart = atEnd ? relPos : (relPos + csize);
+                    if ((flags & 0x200u) != 0)
+                        dataStart = (dataStart + 15L) & ~15L;
+
+                    int bp = 16;
+                    if (bp + 4 > biLen) { error = "truncated BlocksInfo block count"; return false; }
+                    int bcount = ReadInt32BE(bi, bp); bp += 4;
+                    if (bcount <= 0 || bcount > 65536 || bp + bcount * 10 + 4 > biLen)
+                    {
+                        error = $"invalid block count ({bcount})";
+                        return false;
+                    }
+
+                    if (scratch.Blocks.Length < bcount)
+                        scratch.Blocks = new StorageBlock[Math.Max(bcount, scratch.Blocks.Length * 2)];
+                    StorageBlock[] blocks = scratch.Blocks;
+
+                    long totalUncomp = 0;
+                    long totalCompEnd = dataStart;
+                    for (int i = 0; i < bcount; i++)
+                    {
+                        uint bu = ReadUInt32BE(bi, bp); bp += 4;
+                        uint bc = ReadUInt32BE(bi, bp); bp += 4;
+                        ushort bf = ReadUInt16BE(bi, bp); bp += 2;
+                        if (bu == 0 || bc == 0)
+                        {
+                            error = $"block {i} has zero size";
+                            return false;
+                        }
+                        blocks[i] = new StorageBlock
+                        {
+                            UncompressedSize = bu,
+                            CompressedSize = bc,
+                            Flags = bf,
+                            UncompressedStart = totalUncomp,
+                            CompressedStart = totalCompEnd
+                        };
+                        totalUncomp += bu;
+                        totalCompEnd += bc;
+                    }
+
+                    long dataLimit = atEnd ? biPos : streamLen;
+                    if (totalCompEnd > dataLimit)
+                    {
+                        error = $"storage blocks exceed file length ({totalCompEnd} > {dataLimit})";
+                        return false;
+                    }
+
+                    int ncount = ReadInt32BE(bi, bp); bp += 4;
+                    if (ncount < 0 || ncount > 4096)
+                    {
+                        error = $"invalid directory node count ({ncount})";
+                        return false;
+                    }
+                    for (int i = 0; i < ncount; i++)
+                    {
+                        if (bp + 20 > biLen) { error = "truncated directory table"; return false; }
+                        long nodeOff = ReadInt64BE(bi, bp); bp += 8;
+                        long nodeSz = ReadInt64BE(bi, bp); bp += 8;
+                        bp += 4; // nodeFlags
+                        bp = SkipNullTerm(bi, bp, biLen);
+                        if (bp < 0) { error = "unterminated directory node name"; return false; }
+                        if (nodeOff < 0 || nodeSz < 0 || nodeOff > totalUncomp || nodeSz > totalUncomp - nodeOff)
+                        {
+                            error = $"directory node {i} out of uncompressed bounds";
+                            return false;
+                        }
+                    }
+
+                    // Sequentially verify every LZ4 / raw storage block without allocating or copying output
+                    fs.Seek(dataOffset + dataStart, SeekOrigin.Begin);
+                    for (int i = 0; i < bcount; i++)
+                    {
+                        int bc = (int)blocks[i].CompressedSize;
+                        int bu = (int)blocks[i].UncompressedSize;
+                        int bct = blocks[i].Flags & 0x3F;
+                        long bStreamPos = blocks[i].CompressedStart;
+
+                        if (bct == 0)
+                        {
+                            if (bc != bu)
+                            {
+                                error = $"raw block {i} size mismatch ({bc} != {bu})";
+                                return false;
+                            }
+                            fs.Seek(bc, SeekOrigin.Current);
+                        }
+                        else if (bct == 2 || bct == 3)
+                        {
+                            byte[] blkBuf = PeekScratch.EnsureCapacity(ref scratch.CompBlock, bc);
+                            if (ReadUpTo(fs, blkBuf, 0, bc) < bc)
+                            {
+                                error = $"block {i} truncated on disk";
+                                return false;
+                            }
+                            if (encrypted && bStreamPos < AssetBundleEncStream.EncEndPos)
+                                AssetBundleEncStream.ApplyCipher(blkBuf, 0, bc, bStreamPos, seed);
+                            if (!ValidateLz4Block(blkBuf, 0, bc, bu))
+                            {
+                                error = $"corrupt LZ4 data in block {i}/{bcount}";
+                                return false;
+                            }
+                        }
+                        else
+                        {
+                            // LZMA or other codec: advance past block
+                            fs.Seek(bc, SeekOrigin.Current);
+                        }
+                    }
+
+                    return true;
+                }
             }
-            catch
+            catch (Exception ex)
             {
-                return null;
+                error = ex.Message;
+                return false;
             }
         }
 
-                // Adaptive minimal-bandwidth remote UnityFS peeker with Streaming Partial LZ4 Prefix Decompression!
+        private static bool ValidateLz4Block(byte[] src, int srcOffset, int srcLen, int uncompressedSize)
+        {
+            int ip = srcOffset;
+            int srcEnd = srcOffset + srcLen;
+            int op = 0;
+
+            while (ip < srcEnd)
+            {
+                int token = src[ip++];
+                int litLen = token >> 4;
+                if (litLen == 15)
+                {
+                    while (true)
+                    {
+                        if (ip >= srcEnd) return false;
+                        int b = src[ip++];
+                        litLen += b;
+                        if (b != 255) break;
+                    }
+                }
+                if (litLen > srcEnd - ip || litLen > uncompressedSize - op)
+                    return false;
+                ip += litLen;
+                op += litLen;
+
+                if (ip >= srcEnd)
+                    break;
+
+                if (ip + 2 > srcEnd)
+                    return false;
+                int offset = src[ip] | (src[ip + 1] << 8);
+                ip += 2;
+                if (offset <= 0 || offset > op)
+                    return false;
+
+                int matchLen = (token & 0x0F) + 4;
+                if ((token & 0x0F) == 15)
+                {
+                    while (true)
+                    {
+                        if (ip >= srcEnd) return false;
+                        int b = src[ip++];
+                        matchLen += b;
+                        if (b != 255) break;
+                    }
+                }
+                if (matchLen > uncompressedSize - op)
+                    return false;
+                op += matchLen;
+            }
+
+            return ip == srcEnd && op == uncompressedSize;
+        }
+
+        /// <summary>
+        /// Adaptive minimal-bandwidth remote UnityFS peeker with Streaming Partial LZ4 Prefix Decompression!
         /// Starts with a small initial Range (default 16 KB) to read UnityFS header, BlocksInfo, AND
         /// prefix-decompress the start of Block 0 — resolving most bundles in ONE single 16 KB request
         /// instead of blindly downloading 128-384 KB! Supports both inline and tail-stored (atEnd) BlocksInfo.
@@ -458,21 +751,6 @@ namespace AgaViewer.Core
             {
                 if (data != null && data.Length > 0)
                     _segments.Add((rawStart, data));
-            }
-
-            private bool TryFindCoverage(long rawStart, long rawEnd, out int segIdx)
-            {
-                for (int i = 0; i < _segments.Count; i++)
-                {
-                    var seg = _segments[i];
-                    if (rawStart >= seg.rawStart && rawEnd < seg.rawStart + seg.data.Length)
-                    {
-                        segIdx = i;
-                        return true;
-                    }
-                }
-                segIdx = -1;
-                return false;
             }
 
             public int GetAvailableContiguousLength(long streamPos, int maxCount)
@@ -1375,7 +1653,7 @@ namespace AgaViewer.Core
                     }
                 }
             }
-            return true;
+            return op == uncompressedSize;
         }
 
         private static bool EndsWithAsciiIgnoreCase(byte[] buf, int start, int len, string suffix)

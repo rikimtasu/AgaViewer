@@ -56,8 +56,6 @@ namespace AgaViewer.Editor
             Type metadataStoreType = Type.GetType("UnityEditor.XR.Management.Metadata.XRPackageMetadataStore, Unity.XR.Management.Editor");
             Type openXrLoaderType = Type.GetType("UnityEngine.XR.OpenXR.OpenXRLoader, Unity.XR.OpenXR");
             Type openXrSettingsType = Type.GetType("UnityEngine.XR.OpenXR.OpenXRSettings, Unity.XR.OpenXR");
-            Type openXrEditorSettingsType = Type.GetType("UnityEditor.XR.OpenXR.OpenXRSettingsEditor, Unity.XR.OpenXR.Editor")
-                                         ?? Type.GetType("UnityEngine.XR.OpenXR.OpenXRSettings, Unity.XR.OpenXR");
 
             if (perTargetType == null || generalType == null || managerType == null || openXrLoaderType == null)
             {

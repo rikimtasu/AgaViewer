@@ -25,7 +25,6 @@ namespace AgaViewer.Viewer
     {
         public bool AutoDemoCameraEnabled = false;
         public DemoCameraMode ActiveMode { get; private set; } = DemoCameraMode.None;
-        public string ActiveCameraLabel { get; private set; } = string.Empty;
 
         private Camera _cam;
         private OrbitCameraController _orbit;
@@ -62,11 +61,11 @@ namespace AgaViewer.Viewer
             ClipLabelInfo info = player.PrimaryClipInfo;
             if (info.IsBattleIntro)
             {
-                StartChoreographedCamera(DemoCameraMode.BattleIntro, "Battle Intro Demo Cam");
+                StartChoreographedCamera(DemoCameraMode.BattleIntro);
             }
             else if (info.IsBattleWin)
             {
-                StartChoreographedCamera(DemoCameraMode.BattleWin, "Battle Win Demo Cam");
+                StartChoreographedCamera(DemoCameraMode.BattleWin);
             }
             else if (ActiveMode == DemoCameraMode.BattleIntro || ActiveMode == DemoCameraMode.BattleWin)
             {
@@ -153,7 +152,6 @@ namespace AgaViewer.Viewer
             {
                 SaveFovIfNeeded();
                 ActiveMode = DemoCameraMode.NativeCutDemo;
-                ActiveCameraLabel = cutDemo.displayName;
                 _cutElapsed = 0f;
                 if (_orbit != null) _orbit.ExternalControl = true;
                 onStatus?.Invoke($"Playing official cutscene camera: {cutDemo.displayName}");
@@ -168,7 +166,7 @@ namespace AgaViewer.Viewer
         /// <summary>
         /// Replays an embedded stage cutscene camera (e.g. cut_gacha_chr_*'s CamAnimNode / StageCamera).
         /// </summary>
-        public bool PlayStageCutsceneCamera(GameObject stageRoot, string stageLabel)
+        public bool PlayStageCutsceneCamera(GameObject stageRoot)
         {
             StopDemoCamera();
             if (stageRoot == null) return false;
@@ -210,7 +208,6 @@ namespace AgaViewer.Viewer
             _nativeCamComp = camComp;
             _nativeAnimator = anim;
             ActiveMode = DemoCameraMode.StageCutscene;
-            ActiveCameraLabel = $"Stage Cam: {stageLabel}";
             _cutElapsed = 0f;
             if (_orbit != null) _orbit.ExternalControl = true;
             return true;
@@ -223,7 +220,6 @@ namespace AgaViewer.Viewer
             // camera toward the actress, reset roll, and clear ExternalControl owned by a playing camera path.
             bool wasActive = ActiveMode != DemoCameraMode.None;
             ActiveMode = DemoCameraMode.None;
-            ActiveCameraLabel = string.Empty;
             if (_orbit != null && wasActive)
             {
                 _orbit.ExternalControl = false;
@@ -241,7 +237,7 @@ namespace AgaViewer.Viewer
             _nativeAnimator = null;
         }
 
-        private void StartChoreographedCamera(DemoCameraMode mode, string label)
+        private void StartChoreographedCamera(DemoCameraMode mode)
         {
             DestroyNativeCutRoot();
             _nativeCamNode = null;
@@ -250,7 +246,6 @@ namespace AgaViewer.Viewer
 
             SaveFovIfNeeded();
             ActiveMode = mode;
-            ActiveCameraLabel = label;
             _cutElapsed = 0f;
             if (_orbit != null)
                 _orbit.ExternalControl = true;
@@ -283,7 +278,6 @@ namespace AgaViewer.Viewer
             if (_orbit != null && (_orbit.UserTookControlThisFrame || !_orbit.ExternalControl))
             {
                 ActiveMode = DemoCameraMode.None;
-                ActiveCameraLabel = string.Empty;
                 if (_hasSavedFov)
                 {
                     _cam.fieldOfView = _savedFov;

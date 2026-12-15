@@ -503,11 +503,6 @@ namespace AgaViewer.Viewer
             CurrentClipAssetPath = null;
         }
 
-        public void ClearCache()
-        {
-            _clipCache.Clear();
-        }
-
         private void SyncGearLayerTimes(double bodyTime)
         {
             if (_hasArmLayer && _armPlayable.IsValid() && ArmClip != null)

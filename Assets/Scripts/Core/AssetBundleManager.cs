@@ -1,6 +1,5 @@
 using System;
 using System.Collections;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -43,7 +42,6 @@ namespace AgaViewer.Core
             public string Key;         // FileName or relative path used as bundleFile key
             public string FileName;    // Basename e.g. ae786cd9...unity3d
             public string RelativeDir; // Forward-slash directory e.g. hd/avatar/parts (stripped of server_data/)
-            public string FullPath;    // Full OS path on disk
         }
 
         private readonly string _assetDir;
@@ -54,6 +52,8 @@ namespace AgaViewer.Core
         private readonly Dictionary<string, PendingBundle> _inFlight = new Dictionary<string, PendingBundle>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Shader> _shaders = new Dictionary<string, Shader>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Shader> _resolvedShaderCache = new Dictionary<string, Shader>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _validatedBundles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _corruptBundles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private long _lruClock;
         private int _evictedSinceGc;
         private AsyncOperation _pendingUnloadOp;
@@ -61,8 +61,6 @@ namespace AgaViewer.Core
         public string AssetDir => _assetDir;
         public IReadOnlyList<DiscoveredBundleFile> DiscoveredBundles => _discoveredBundles;
         public IReadOnlyList<string> DiscoveredBgmFiles => _discoveredBgmFiles;
-        public int TotalDiscoveredFileCount => _discoveredBundles.Count;
-        public IReadOnlyDictionary<string, Shader> Shaders => _shaders;
         public Avatar HumanoidAvatar { get; private set; }
         public Avatar MaleHumanoidAvatar { get; private set; }
         public AvatarMask MaskArm { get; private set; }
@@ -306,8 +304,7 @@ namespace AgaViewer.Core
                         {
                             Key = key,
                             FileName = fileName,
-                            RelativeDir = canonicalDir,
-                            FullPath = fullPath
+                            RelativeDir = canonicalDir
                         });
                     }
                     else if ((lastCh == 'k' || lastCh == 'K' || lastCh == 'b' || lastCh == 'B' || lastCh == 'a' || lastCh == 'A') &&
@@ -606,6 +603,16 @@ namespace AgaViewer.Core
         /// Kicks off an async AssetBundle load immediately (non-blocking) so multiple bundles
         /// (e.g. Body + Face + Hair) can stream & decompress concurrently on Unity's worker threads.
         /// </summary>
+        public bool TryGetCorruptReason(string fileName, out string reason)
+        {
+            if (string.IsNullOrEmpty(fileName))
+            {
+                reason = null;
+                return false;
+            }
+            return _corruptBundles.TryGetValue(fileName, out reason);
+        }
+
         public void PrefetchBundle(string fileName, bool persistent = false)
         {
             if (string.IsNullOrEmpty(fileName)) return;
@@ -624,6 +631,21 @@ namespace AgaViewer.Core
             string fullPath = GetFullPath(fileName);
             if (!File.Exists(fullPath))
                 return;
+
+            if (_corruptBundles.ContainsKey(fileName))
+                return;
+
+            if (!_validatedBundles.Contains(fileName))
+            {
+                if (!UnityFsContainerPeeker.ValidateBundleIntegrity(fullPath, out string corruptErr))
+                {
+                    _corruptBundles[fileName] = corruptErr;
+                    Debug.LogError($"[AgaViewer] Skipping corrupt AssetBundle '{fileName}' ({corruptErr}) to prevent Unity crash. Delete this file and re-download it.");
+                    AgaDebugLog.Error("Bundle", $"Corrupt AssetBundle '{fileName}': {corruptErr}");
+                    return;
+                }
+                _validatedBundles.Add(fileName);
+            }
 
             AssetBundleEncStream stream = null;
             try
@@ -666,7 +688,8 @@ namespace AgaViewer.Core
 
             if (!_inFlight.TryGetValue(fileName, out PendingBundle pending))
             {
-                Debug.LogWarning($"[AgaViewer] Bundle missing on disk: {GetFullPath(fileName)}");
+                if (!_corruptBundles.ContainsKey(fileName))
+                    Debug.LogWarning($"[AgaViewer] Bundle missing on disk: {GetFullPath(fileName)}");
                 onLoaded?.Invoke(null);
                 yield break;
             }
@@ -742,28 +765,13 @@ namespace AgaViewer.Core
             }
         }
 
-        /// <summary>
-        /// Fast container-path peeker (pure C# UnityFS + LZ4 block reader; falls back to Unity's
-        /// AssetBundle.LoadFromStream only for unsupported compression like LZMA).
-        /// </summary>
-        public string[] PeekAssetNames(string fileName)
-        {
-            if (_loaded.TryGetValue(fileName, out LoadedBundle existing) && existing.Bundle != null)
-                return existing.Bundle.GetAllAssetNames();
-
-            string fullPath = GetFullPath(fileName);
-            if (!File.Exists(fullPath))
-                return Array.Empty<string>();
-
-            string[] fast = UnityFsContainerPeeker.TryPeekContainerPaths(fullPath);
-            if (fast != null)
-                return fast;
-
-            return PeekAssetNamesUnityFallback(fullPath);
-        }
-
         private static string[] PeekAssetNamesUnityFallback(string fullPath)
         {
+            if (!UnityFsContainerPeeker.ValidateBundleIntegrity(fullPath, out string corruptErr))
+            {
+                Debug.LogWarning($"[AgaViewer] Skipping corrupt AssetBundle during peek '{Path.GetFileName(fullPath)}' ({corruptErr}).");
+                return Array.Empty<string>();
+            }
             using (var stream = new AssetBundleEncStream(fullPath))
             {
                 AssetBundle bundle = AssetBundle.LoadFromStream(stream);
@@ -898,20 +906,6 @@ namespace AgaViewer.Core
             }
         }
 
-        public void UnloadNonPersistent(bool unloadAllLoadedObjects = true)
-        {
-            var toRemove = new List<string>();
-            foreach (var kv in _loaded)
-            {
-                if (!kv.Value.Persistent)
-                    toRemove.Add(kv.Key);
-            }
-            foreach (string key in toRemove)
-            {
-                UnloadBundle(key, unloadAllLoadedObjects);
-            }
-        }
-
         public void Dispose()
         {
             var keys = new List<string>(_loaded.Keys);
@@ -926,6 +920,8 @@ namespace AgaViewer.Core
             _inFlight.Clear();
             _shaders.Clear();
             _resolvedShaderCache.Clear();
+            _validatedBundles.Clear();
+            _corruptBundles.Clear();
         }
     }
 }
