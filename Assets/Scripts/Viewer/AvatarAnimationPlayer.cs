@@ -67,6 +67,8 @@ namespace AgaViewer.Viewer
         public string CurrentClipBundleFile { get; private set; }
         public string CurrentClipAssetPath { get; private set; }
         public IReadOnlyDictionary<int, float> BlendShapeOverrides => _blendShapeOverrides;
+        // Temporary weights stay separate so an autosave during preview only stores committed edits.
+        internal Dictionary<int, float> ExpressionPreview;
 
         public AnimationClip CurrentClip => _inSecondaryLoop && LoopClip != null ? LoopClip : PrimaryClip;
         public string CurrentClipName => PrimaryClip != null ? PrimaryClip.name : "(None)";
@@ -103,6 +105,51 @@ namespace AgaViewer.Viewer
         public bool AutoPairedFaceExpression { get; set; } = true;
         public float PlaybackSpeed { get; set; } = 1.0f;
 
+        public bool PreviewRange { get; private set; }
+        public float PreviewStart { get; private set; }
+        public float PreviewEnd { get; private set; }
+        private float SampleInterval => 1f / Mathf.Max(1f, CurrentClip.frameRate);
+
+        private void CancelEntryFade()
+        {
+            if (!_isBlendingToSecondary) return;
+            _isBlendingToSecondary = false;
+            _blendElapsed = 0f;
+            _baseMixer.SetInputWeight(0, 1f);
+            _baseMixer.SetInputWeight(1, 0f);
+        }
+
+        public void MarkPreview(bool start)
+        {
+            if (!_graphValid || CurrentClip == null) return;
+            float step = Mathf.Min(Duration, SampleInterval);
+            if (!PreviewRange) { PreviewStart = 0f; PreviewEnd = Duration; }
+            if (start)
+            {
+                PreviewStart = Mathf.Clamp(CurrentTime, 0f, Duration - step);
+                if (PreviewEnd - PreviewStart < step) PreviewEnd = Duration;
+            }
+            else
+            {
+                PreviewEnd = Mathf.Clamp(CurrentTime, step, Duration);
+                if (PreviewEnd - PreviewStart < step) PreviewStart = 0f;
+            }
+            PreviewRange = true;
+            CancelEntryFade();
+            CurrentTime = Mathf.Clamp(CurrentTime, PreviewStart, PreviewEnd);
+        }
+
+        public void ClearPreview() => PreviewRange = false;
+
+        public void StepSample(int direction)
+        {
+            if (!_graphValid || CurrentClip == null) return;
+            IsPlaying = false;
+            CancelEntryFade();
+            CurrentTime = Mathf.Clamp(CurrentTime + direction * SampleInterval,
+                PreviewRange ? PreviewStart : 0f, PreviewRange ? PreviewEnd : Duration);
+        }
+
         public float Duration
         {
             get
@@ -134,6 +181,7 @@ namespace AgaViewer.Viewer
 
         public void BindFaceRenderer(SkinnedMeshRenderer face, GameObject homeFace = null, IReadOnlyList<GameObject> btlFaces = null)
         {
+            ExpressionPreview = null;
             _faceRenderer = face;
             _homeFaceObject = homeFace != null ? homeFace : (face != null ? face.gameObject : null);
             _btlFaceObjects = btlFaces;
@@ -457,6 +505,7 @@ namespace AgaViewer.Viewer
         public void ReplayFromStart()
         {
             if (!_graphValid || PrimaryClip == null) return;
+            if (PreviewRange) { CurrentTime = PreviewStart; IsPlaying = true; return; }
             _isBlendingToSecondary = false;
             _inSecondaryLoop = false;
             _blendElapsed = 0f;
@@ -479,6 +528,7 @@ namespace AgaViewer.Viewer
 
         public void Stop()
         {
+            ClearPreview();
             if (_mechaSync != null)
             {
                 _mechaSync.YieldToArmClip = false;
@@ -525,6 +575,13 @@ namespace AgaViewer.Viewer
             if (IsPlaying)
             {
                 float dt = Time.deltaTime * PlaybackSpeed;
+
+                if (PreviewRange)
+                {
+                    float t = CurrentTime;
+                    CurrentTime = PreviewStart + Mathf.Repeat(Mathf.Max(0f, t - PreviewStart) + dt, PreviewEnd - PreviewStart);
+                    return; // CurrentTime evaluates the graph and synchronizes the gear layers.
+                }
 
                 if (_hasSecondary && LoopClip != null)
                 {
@@ -616,7 +673,8 @@ namespace AgaViewer.Viewer
 
         private void LateUpdate()
         {
-            if (_blendShapeOverrides.Count > 0)
+            var weights = ExpressionPreview ?? _blendShapeOverrides;
+            if (weights.Count > 0)
             {
                 // Manual Face tab preset/slider overrides take priority
                 if (_homeFaceObject != null && !_homeFaceObject.activeSelf)
@@ -633,7 +691,7 @@ namespace AgaViewer.Viewer
                 if (_faceRenderer != null && _faceRenderer.sharedMesh != null)
                 {
                     int count = _faceRenderer.sharedMesh.blendShapeCount;
-                    foreach (var kv in _blendShapeOverrides)
+                    foreach (var kv in weights)
                     {
                         if (kv.Key >= 0 && kv.Key < count)
                             _faceRenderer.SetBlendShapeWeight(kv.Key, kv.Value);

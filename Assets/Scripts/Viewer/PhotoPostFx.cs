@@ -37,11 +37,14 @@ namespace AgaViewer.Viewer
         public float Bloom = 0.0f;
         public float BackgroundBokeh = 0.0f;
         public float FocusDistance = 2.6f;
+        public Transform FocusTarget;
+        public float FocusOffset;
         public float FocusRange = 1.1f;
         public float DofFalloff = 4.5f;
         public float NearBlur = 0.0f;
         public float BokehHighlight = 0.65f;
         public bool FocusPeaking = false;
+        internal bool BypassForMatte;
         public float Exposure = 0.0f;
         public float Temperature = 0.0f;
         public float ChromaticAberration = 0.0f;
@@ -103,6 +106,12 @@ namespace AgaViewer.Viewer
         // OnPreCull (not OnPreRender) so the depth prepass is scheduled for THIS frame, not the next one.
         private void OnPreCull()
         {
+            // Read the animated target after both the dolly and the look-at pass have moved.
+            if (FocusTarget != null && FocusTarget.gameObject.activeInHierarchy)
+            {
+                float depth = Vector3.Dot(FocusTarget.position - transform.position, transform.forward);
+                if (depth > 0f) FocusDistance = Mathf.Max(0.01f, depth + FocusOffset);
+            }
             if (_cam == null) return;
             bool needDepth = BackgroundBokeh > 0.001f || FocusPeaking;
             if (needDepth)
@@ -124,7 +133,7 @@ namespace AgaViewer.Viewer
 
         private void OnRenderImage(RenderTexture src, RenderTexture dst)
         {
-            if (IsNeutral)
+            if (BypassForMatte || IsNeutral)
             {
                 Graphics.Blit(src, dst);
                 return;

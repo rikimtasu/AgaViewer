@@ -82,6 +82,7 @@ namespace AgaViewer.Viewer
         public float rimScale = 1f;
         public float toonBrightness = 1f;
         public float outlineScale = 1f;
+        public bool consistentOutlines;
         public float cheekBlush;
         public bool forceOpaqueGear = true;
         public float lightYaw = 155f;
@@ -99,6 +100,8 @@ namespace AgaViewer.Viewer
         public float stageExposure = 1.0f;
         public bool syncStageLighting = true;
         public bool dofAutoFocus = true;
+        public bool dofFollowFace;
+        public float dofFocusOffset;
         public float dofFocusDistance = 2.6f;
         public float dofFocusRange = 1.1f;
         public float dofFalloff = 4.5f;

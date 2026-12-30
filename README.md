@@ -44,6 +44,22 @@ By downloading or using a release you agree to the [Copyright & legal notice](#c
 - **Left-drag:** Orbit camera | **Right/Middle-drag:** Pan | **Scroll:** Zoom
 - **`Tab`:** Toggle UI | **`F` / `R`:** Focus Full Body | **`H`:** Focus Face
 
+### Inspect and compare
+
+- **Parts → Frame / Solo:** Choose the category of a visible equipped item (and the slot for accessories). Frame centers the camera on the part. Solo also hides other character geometry. Press **Esc** or **Exit Solo** to restore the camera and visibility. Use manual orbit for these controls.
+- **Parts → Pin A / Pin B:** Load two visible actresses, select the first and pin A, then select the second and pin B. Compose a shot on either one and click **Compare A / B** to switch while keeping the camera angle and distance relative to each actress. **Photo → Shoot → Timestop** freezes both poses.
+- **Timeline:** Scrub to the beginning and end of a gesture and press **In** and **Out**. The range repeats within the current clip stage until you press **Clear** or change clips. **−1 frame / +1 frame** pauses the active actress and steps at the clip's sample rate. These buttons move the pose and gear; particles have separate timing.
+- **Face:** Type a name above the facial sliders and click **Save expression**. Click **Blend** on a saved expression, adjust strength, then **Apply** or **Cancel**. Shapes match by name, so missing shapes are skipped. The library lives in `aga_expressions.json` in Unity's persistent data directory, separate from scene saves.
+
+### Photo studio
+
+- **Photo → Grade:** Choose a depth-of-field preset and select **Face**, **Orbit** or **Manual**. Face follows the active head with an adjustable depth offset. The Focus Guide stays in the preview.
+- **Scene → Shading:** Enable **Consistent outlines** to compensate for changes to lens and distance on the viewer's toon and matcap shaders.
+- **Photo → Shoot:** Save a scene PNG or select **Transparent PNG** for the active actress's visible meshes without the stage, particles or post-processing. The viewer uses asynchronous GPU readback where supported and saves one image at a time. If the first render target cannot be allocated, it retries at half width and height.
+- **Turntable / Dolly PNGs:** In desktop orbit mode, choose 2–180 views. Turntable circles the orbit target without duplicating the first view. For a dolly, add at least two camera nodes in **Photo → Camera** and pause path playback first. Both exports freeze the pose and save numbered PNGs under `Screenshots` beside the executable. Press **Esc** to stop after the current file and keep the completed images.
+
+The synthetic studio checks run with Unity's `-batchmode -quit -projectPath <project> -executeMethod AgaViewer.Viewer.AgaViewerApp.RunStudioChecks`. Use a graphics device; the checks render and decode PNGs including 4K and 8K captures.
+
 ## Copyright & Legal Notice
 
 **Please read this before downloading or using a release.**

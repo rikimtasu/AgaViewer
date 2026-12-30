@@ -30,6 +30,13 @@ namespace AgaViewer.Viewer
     {
         public const int MaxAccessorySlots = 4;
 
+        public IReadOnlyList<GameObject> GetPartRoots(PartCategory category, int accessorySlot)
+        {
+            if (category == PartCategory.Accessory)
+                return accessorySlot >= 0 && accessorySlot < MaxAccessorySlots ? _attachedAccessorySlots[accessorySlot] : null;
+            return _attachedParts.TryGetValue(category, out var roots) ? roots : null;
+        }
+
         private readonly AssetBundleManager _bundles;
         private readonly AgaCatalog _catalog;
 

@@ -14,7 +14,7 @@ namespace AgaViewer.Viewer
     /// facial presets, look-at camera, and placement), zero-lag cached lists, official in-game
     /// lighting presets, 3D stage/sky backgrounds, Photo Mode post-FX, and per-option resets.
     /// </summary>
-    public sealed class AgaViewerApp : MonoBehaviour
+    public sealed partial class AgaViewerApp : MonoBehaviour
     {
         private const int MaxActresses = 6;
 
@@ -268,7 +268,7 @@ namespace AgaViewer.Viewer
         private float _initProgress;
         private bool _isReady;
         private bool _isBusy;
-        private bool _hidingForScreenshot;
+        private bool _transparentShot;
         private int _screenshotResMode = 1; // 0=1x Window, 1=2x, 2=4x, 3=4K (3840x2160), 4=8K (7680x4320)
 
         // UI state
@@ -529,6 +529,8 @@ namespace AgaViewer.Viewer
         private bool _sceneSystemOpen = false;
         private bool _photoTintOpen = false;
         private bool _dofAutoFocus = true;
+        private bool _dofFollowFace;
+        private float _dofFocusOffset;
         private float _dofManualFocusDist = 2.6f;
         private bool _dofAdvancedOpen = false;
         private string _gearHexInput = "#FFFFFF";
@@ -547,6 +549,7 @@ namespace AgaViewer.Viewer
         private float _agaRimScale = 1f;
         private float _toonBrightness = 1f;
         private float _outlineScale = 1f;
+        private bool _consistentOutlines;
         private float _cheekBlush;
         private bool _forceOpaqueGear = true;
         private float _lightYaw = 155f;
@@ -671,6 +674,14 @@ namespace AgaViewer.Viewer
 
         private void Update()
         {
+            if (_sequenceActive)
+            {
+                if (Input.GetKeyDown(KeyCode.Escape)) _cancelSequence = true;
+                return;
+            }
+            if (_soloRoots != null && (!SoloStillValid() || Input.GetKeyDown(KeyCode.Escape))) ExitSolo();
+            if (_previewPlayer != null && (_previewPlayer != _animPlayer || _activeTab != DrawerTab.Face || _previewFace != _assembler?.FaceRenderer))
+                FinishExpression(false);
             if (Input.GetKeyDown(KeyCode.Tab))
                 _showUI = !_showUI;
 
@@ -739,6 +750,8 @@ namespace AgaViewer.Viewer
             if (_photoFx != null && _orbitCam != null)
             {
                 _photoFx.FocusDistance = _dofAutoFocus ? _orbitCam.Distance : _dofManualFocusDist;
+                _photoFx.FocusTarget = _dofAutoFocus && _dofFollowFace && ActiveSlot?.LookAt != null ? ActiveSlot.LookAt.Head : null;
+                _photoFx.FocusOffset = _dofFocusOffset;
             }
 
             if (_vrController != null && _orbitCam != null)
@@ -1119,6 +1132,8 @@ namespace AgaViewer.Viewer
 
             assembler.OnAvatarChanged += () =>
             {
+                ExitSolo();
+                if (slot.AnimPlayer == _previewPlayer) FinishExpression(false);
                 slot.AnimPlayer.BindFaceRenderer(assembler.FaceRenderer, assembler.HomeFaceObject, assembler.BattleFaceObjects);
                 if (assembler.CharacterRoot != null)
                 {
@@ -1140,6 +1155,8 @@ namespace AgaViewer.Viewer
 
         private void ClearAllSlots()
         {
+            ExitSolo();
+            FinishExpression(false);
             foreach (var s in _slots)
                 s.DestroySlot();
             _slots.Clear();
@@ -1152,6 +1169,8 @@ namespace AgaViewer.Viewer
         private void SelectSlot(int index, bool focusCamera = false)
         {
             if (index < 0 || index >= _slots.Count) return;
+            ExitSolo();
+            FinishExpression(false);
             _activeSlotIdx = index;
             var slot = ActiveSlot;
             if (slot?.Assembler?.CharacterRoot != null)
@@ -2595,8 +2614,9 @@ namespace AgaViewer.Viewer
 
         private void SaveSceneNow()
         {
-            if (!_isReady || _slots.Count == 0) return;
+            if (!_isReady || _slots.Count == 0 || _sequenceActive) return;
 
+            var savedView = _soloRoots != null ? _beforeSolo : ReadView();
             var state = new SavedSceneState
             {
                 assetDir = _activeAssetDir,
@@ -2609,12 +2629,12 @@ namespace AgaViewer.Viewer
                 studioFloorVisible = _floorObj != null && _floorObj.activeSelf,
                 bgPreset = _bgPreset,
 
-                camTarget = _orbitCam != null ? _orbitCam.Target : new Vector3(0f, 0.85f, 0f),
-                camDistance = _orbitCam != null ? _orbitCam.Distance : 2.6f,
-                camYaw = _orbitCam != null ? _orbitCam.Yaw : 180f,
-                camPitch = _orbitCam != null ? _orbitCam.Pitch : 8f,
-                camRoll = _orbitCam != null ? _orbitCam.Roll : 0f,
-                camFov = _cameraFov,
+                camTarget = savedView.Target,
+                camDistance = savedView.Distance,
+                camYaw = savedView.Yaw,
+                camPitch = savedView.Pitch,
+                camRoll = savedView.Roll,
+                camFov = _soloRoots != null ? savedView.Fov : _cameraFov,
 
                 lightPresetIdx = _lightPresetIdx,
                 ambientColor = _agaAmbientColor,
@@ -2622,6 +2642,7 @@ namespace AgaViewer.Viewer
                 rimScale = _agaRimScale,
                 toonBrightness = _toonBrightness,
                 outlineScale = _outlineScale,
+                consistentOutlines = _consistentOutlines,
                 cheekBlush = _cheekBlush,
                 forceOpaqueGear = _forceOpaqueGear,
                 lightYaw = _lightYaw,
@@ -2639,6 +2660,8 @@ namespace AgaViewer.Viewer
                 stageExposure = _stageExposure,
                 syncStageLighting = _syncStageLighting,
                 dofAutoFocus = _dofAutoFocus,
+                dofFollowFace = _dofFollowFace,
+                dofFocusOffset = _dofFocusOffset,
                 dofFocusDistance = _dofManualFocusDist,
                 dofFocusRange = _photoFx != null ? _photoFx.FocusRange : 1.1f,
                 dofFalloff = _photoFx != null ? _photoFx.DofFalloff : 4.5f,
@@ -2770,6 +2793,7 @@ namespace AgaViewer.Viewer
             _agaRimScale = state.rimScale;
             _toonBrightness = state.toonBrightness;
             _outlineScale = state.outlineScale;
+            _consistentOutlines = state.consistentOutlines;
             _cheekBlush = state.cheekBlush;
             _forceOpaqueGear = state.forceOpaqueGear;
             _lightYaw = state.lightYaw;
@@ -2789,6 +2813,8 @@ namespace AgaViewer.Viewer
             _stageExposure = state.stageExposure > 0.01f ? Mathf.Clamp(state.stageExposure, 0.15f, 1.8f) : 1.0f;
             _syncStageLighting = state.syncStageLighting;
             _dofAutoFocus = state.dofAutoFocus;
+            _dofFollowFace = state.dofFollowFace;
+            _dofFocusOffset = Mathf.Clamp(state.dofFocusOffset, -0.3f, 0.3f);
             _dofManualFocusDist = state.dofFocusDistance > 0.25f ? Mathf.Clamp(state.dofFocusDistance, 0.3f, 15f) : 2.6f;
             _shadowResolution = Mathf.Clamp(state.shadowResolution, 0, 8192);
             _shadowSelfEnabled = state.shadowSelfEnabled;
@@ -3549,6 +3575,7 @@ namespace AgaViewer.Viewer
             Shader.SetGlobalFloat(PropAgaRimScale, _agaRimScale);
             Shader.SetGlobalFloat(PropAgaGlobalLightBoost, _toonBrightness);
             Shader.SetGlobalFloat(PropAgaGlobalOutlineScale, _outlineScale);
+            Shader.SetGlobalFloat("_AgaConsistentOutlines", _consistentOutlines ? 1f : 0f);
             Shader.SetGlobalFloat(PropAgaGlobalCheekBoost, _cheekBlush);
             Shader.SetGlobalFloat(PropAgaForceOpaque, _forceOpaqueGear ? 1f : 0f);
 
@@ -3657,7 +3684,7 @@ namespace AgaViewer.Viewer
 
         private bool IsPointerOverDrawerOrBar(Vector2 guiPos)
         {
-            if (!_showUI || _hidingForScreenshot) return false;
+            if (!_showUI) return false;
             if (_drawerRect.Contains(guiPos)) return true;
             if (_actressMoveMode && _moveBarRect.Contains(guiPos)) return true;
             if (_bgmPickerOpen && _bgmPickerRect.Contains(guiPos)) return true;
@@ -3816,8 +3843,14 @@ namespace AgaViewer.Viewer
 
         private void OnGUI()
         {
-            if (_hidingForScreenshot) return;
             EnsureStyles();
+            if (_sequenceActive)
+            {
+                GUI.Box(new Rect(12, 12, 340, 66), _statusText, _panelStyle);
+                if (GUI.Button(new Rect(22, 45, 310, 24), _cancelSequence ? "Finishing current file…" : "Cancel sequence [Esc]", _btnStyle))
+                    _cancelSequence = true;
+                return;
+            }
             DrawPhotoViewportOverlay();
             if (_cjkFont != null && GUI.skin != null)
             {
@@ -3927,12 +3960,12 @@ namespace AgaViewer.Viewer
                 DrawActressMoveBar();
             }
 
+            float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 124f : 20f;
             if (bgmPickerOpenForPass && _bgmPlayer != null && _catalog != null && _catalog.BgmTracks != null && _catalog.BgmTracks.Count > 0)
             {
                 float popX = _drawerRect.xMax + 14f;
                 float popY = actressMoveModeForPass ? 88f : 10f;
                 float popW = Mathf.Clamp(Screen.width - popX - 14f, 340f, 440f);
-                float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
                 float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 260f, 520f);
                 _bgmPickerRect = new Rect(popX, popY, popW, popH);
                 DrawBgmPickerPanel();
@@ -3943,7 +3976,6 @@ namespace AgaViewer.Viewer
                 float popX = _drawerRect.xMax + 14f;
                 float popY = actressMoveModeForPass ? 88f : 10f;
                 float popW = Mathf.Clamp(Screen.width - popX - 14f, 380f, 520f);
-                float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
                 float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 300f, 620f);
                 _stagePickerRect = new Rect(popX, popY, popW, popH);
                 DrawStagePickerPanel();
@@ -3954,7 +3986,6 @@ namespace AgaViewer.Viewer
                 float popX = _drawerRect.xMax + 14f;
                 float popY = actressMoveModeForPass ? 88f : 10f;
                 float popW = Mathf.Clamp(Screen.width - popX - 14f, 420f, 680f);
-                float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
                 float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 280f, 560f);
                 _debugLogRect = new Rect(popX, popY, popW, popH);
                 DrawDebugLogPanel();
@@ -3965,7 +3996,6 @@ namespace AgaViewer.Viewer
                 float popX = _drawerRect.xMax + 14f;
                 float popY = actressMoveModeForPass ? 88f : 10f;
                 float popW = Mathf.Clamp(Screen.width - popX - 14f, 440f, 680f);
-                float bottomMargin = (_animPlayer != null && _animPlayer.CurrentClip != null) ? 98f : 20f;
                 float popH = Mathf.Clamp(Screen.height - popY - bottomMargin, 340f, 640f);
                 _downloaderRect = new Rect(popX, popY, popW, popH);
                 try
@@ -4001,7 +4031,7 @@ namespace AgaViewer.Viewer
             {
                 float barX = _drawerRect.xMax + 14f;
                 float barW = Mathf.Max(360f, Screen.width - barX - 14f);
-                _timelineRect = new Rect(barX, Screen.height - 86f, barW, 76f);
+                _timelineRect = new Rect(barX, Screen.height - 112f, barW, 102f);
                 DrawTimelineBar();
             }
         }
@@ -5055,6 +5085,7 @@ namespace AgaViewer.Viewer
         private void DrawPartsTab()
         {
             if (_assembler == null) return;
+            if (_slots.Count > 1) DrawComparison();
 
             if (_partsDirty && Event.current.type == EventType.Layout)
                 RebuildFilteredParts();
@@ -5311,6 +5342,7 @@ namespace AgaViewer.Viewer
             }
 
             // Sort By bar (Default / Actress Name) + Usage filter (All / In-Game / Unused)
+            DrawInspectionControls(selectedCatForPass);
             GUILayout.BeginHorizontal();
             GUILayout.Label("Sort:", _smallLabelStyle, GUILayout.Width(36));
             DrawPartSortButton("Default", PartSortMode.Default, defaultDesc: false);
@@ -5970,6 +6002,11 @@ namespace AgaViewer.Viewer
         {
             var slot = ActiveSlot;
             if (slot == null || _assembler == null) return;
+            if (_previewPlayer != null)
+            {
+                DrawExpressionPreview();
+                return;
+            }
 
             slot.AnimPlayer.AutoPairedFaceExpression = GUILayout.Toggle(
                 slot.AnimPlayer.AutoPairedFaceExpression,
@@ -6035,6 +6072,7 @@ namespace AgaViewer.Viewer
             GUILayout.Label($"Face: {faceTitle} ({face.sharedMesh.blendShapeCount} shapes)", _smallLabelStyle);
 
             _faceScroll = GUILayout.BeginScrollView(_faceScroll);
+            DrawExpressionLibrary(face);
             int count = face.sharedMesh.blendShapeCount;
             for (int i = 0; i < count; i++)
             {
@@ -6340,6 +6378,13 @@ namespace AgaViewer.Viewer
             {
                 // SHADING SUB-TAB: Only show controls relevant to the active Shading Style
                 GUILayout.Label("Shading Style Preset", _headerStyle);
+                bool consistent = GUILayout.Toggle(_consistentOutlines, " Consistent outlines across camera lenses (viewer shaders)");
+                if (consistent != _consistentOutlines)
+                {
+                    _consistentOutlines = consistent;
+                    ApplyLighting();
+                    MarkSceneDirty();
+                }
                 GUILayout.BeginHorizontal();
                 if (GUILayout.Button("Original AGA", _shadingStyleMode == 0 ? _btnActiveStyle : _btnStyle, GUILayout.Height(25)))
                     ApplyShadingStylePreset(0);
@@ -7040,7 +7085,6 @@ namespace AgaViewer.Viewer
 
         private void DrawPhotoViewportOverlay()
         {
-            if (_hidingForScreenshot) return;
             bool drawAspect = _showHotsampleFrame && _hotsampleAspectIdx != 0;
             bool drawGrid = _compositionGridMode != 0;
             if (!drawAspect && !drawGrid) return;
@@ -7238,8 +7282,8 @@ namespace AgaViewer.Viewer
                     GUILayout.EndHorizontal();
                 }
 
-                if (GUILayout.Button($"Take Clean Photo ({shotW}×{shotH} PNG, No UI)", _btnActiveStyle, GUILayout.Height(28)))
-                    StartCoroutine(CaptureCleanScreenshotRoutine());
+                _transparentShot = GUILayout.Toggle(_transparentShot, " Transparent PNG · selected actress only, no post-FX");
+                DrawCaptureControls(shotW, shotH);
 
                 // Composition Grid & Safe Aspect Frame Overlay
                 GUILayout.BeginHorizontal();
@@ -7542,9 +7586,12 @@ namespace AgaViewer.Viewer
                     if (_photoFx.BackgroundBokeh > 0.001f || _photoFx.FocusPeaking)
                     {
                         GUILayout.BeginHorizontal();
-                        _dofAutoFocus = GUILayout.Toggle(_dofAutoFocus, " Auto-Focus Actress");
                         _photoFx.FocusPeaking = GUILayout.Toggle(_photoFx.FocusPeaking, " Focus Guide");
+                        int mode = GUILayout.Toolbar(!_dofAutoFocus ? 0 : _dofFollowFace ? 2 : 1, FocusLabels);
+                        _dofAutoFocus = mode != 0;
+                        _dofFollowFace = mode == 2;
                         GUILayout.EndHorizontal();
+                        if (_dofFollowFace) DrawSliderWithReset("Face offset (m)", ref _dofFocusOffset, -0.3f, 0.3f, 0f);
 
                         if (!_dofAutoFocus)
                             DrawSliderWithReset("Focus Dist (m)", ref _dofManualFocusDist, 0.3f, 15f, _orbitCam != null ? _orbitCam.Distance : 2.6f);
@@ -8056,6 +8103,15 @@ namespace AgaViewer.Viewer
             if (Mathf.Abs(nextT - t) > 0.005f)
                 player.CurrentTime = nextT;
 
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("-1 frame", _btnStyle, GUILayout.Width(66))) player.StepSample(-1);
+            if (GUILayout.Button("+1 frame", _btnStyle, GUILayout.Width(66))) player.StepSample(1);
+            if (GUILayout.Button("In", _btnStyle, GUILayout.Width(40))) player.MarkPreview(true);
+            if (GUILayout.Button("Out", _btnStyle, GUILayout.Width(40))) player.MarkPreview(false);
+            if (GUILayout.Button("Clear", _resetBtnStyle, GUILayout.Width(52))) player.ClearPreview();
+            GUILayout.Label(player.PreviewRange ? $"Repeat {player.PreviewStart:F3} – {player.PreviewEnd:F3}s" : "Pose only", _smallLabelStyle);
+            GUILayout.EndHorizontal();
+
             GUILayout.EndArea();
         }
 
@@ -8248,38 +8304,6 @@ namespace AgaViewer.Viewer
             _isBusy = false;
         }
 
-        private IEnumerator CaptureCleanScreenshotRoutine()
-        {
-            GetTargetScreenshotSize(out int targetW, out int targetH);
-            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
-            string dir = Path.Combine(Application.dataPath, "..", "Screenshots");
-            Directory.CreateDirectory(dir);
-            string file = Path.Combine(dir, $"aga_photo_{stamp}_{targetW}x{targetH}.png");
-            // Never overwrite an earlier photo taken in the same instant.
-            for (int k = 2; File.Exists(file); k++)
-                file = Path.Combine(dir, $"aga_photo_{stamp}_{targetW}x{targetH}_{k}.png");
-
-            yield return new WaitForEndOfFrame();
-
-            string err = null;
-            if (_supersampler != null && _supersampler.CaptureHighResPng(file, targetW, targetH, out int aw, out int ah, out err))
-            {
-                _statusText = $"Saved {aw}×{ah} clean photo: {file}";
-            }
-            else
-            {
-                // Fallback to Unity ScreenCapture if offscreen RT allocation fails on low-VRAM GPUs
-                _hidingForScreenshot = true;
-                yield return new WaitForEndOfFrame();
-                ScreenCapture.CaptureScreenshot(file, _screenshotResMode == 0 ? 1 : 2);
-                yield return null;
-                _hidingForScreenshot = false;
-                _statusText = string.IsNullOrEmpty(err)
-                    ? $"Saved clean photo: {file}"
-                    : $"Saved fallback photo ({err}): {file}";
-            }
-        }
-
         private void OnApplicationQuit()
         {
             if (_autoSaveScene)
@@ -8288,6 +8312,7 @@ namespace AgaViewer.Viewer
 
         private void OnDestroy()
         {
+            ExitSolo();
             Time.timeScale = 1f;
             if (_overlayPixelTex != null) Destroy(_overlayPixelTex);
             _assetDownloader?.Dispose();

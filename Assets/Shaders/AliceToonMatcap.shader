@@ -267,6 +267,7 @@ Shader "AgaViewer/Alice_Toon_Line_01_Matcap_Home"
             float _Cutoff;
             float _AgaForceOpaque;
             float _AgaGlobalOutlineScale;
+            float _AgaConsistentOutlines;
             float _AgaStyleMode;
 
             struct appdata
@@ -296,7 +297,10 @@ Shader "AgaViewer/Alice_Toon_Line_01_Matcap_Home"
                     float3 worldNormal = UnityObjectToWorldNormal(v.normal);
                     float camDist = distance(_WorldSpaceCameraPos.xyz, worldPos);
                     float styleWidthMul = (_AgaStyleMode > 0.5) ? 0.72 : 1.0;
-                    worldPos += worldNormal * (_OutlineWidth * rMask * globalScale * styleWidthMul * clamp(camDist * 0.42, 0.35, 1.9));
+                    float scale = _AgaConsistentOutlines > 0.5
+                        ? abs(UnityWorldToClipPos(worldPos).w) * (0.42 * 3.1716) / max(abs(UNITY_MATRIX_P._m11), 0.001)
+                        : clamp(camDist * 0.42, 0.35, 1.9);
+                    worldPos += worldNormal * (_OutlineWidth * rMask * globalScale * styleWidthMul * scale);
                 }
                 o.pos = UnityWorldToClipPos(worldPos);
                 o.uv = TRANSFORM_TEX(v.uv, _MainTex);

@@ -883,73 +883,19 @@ namespace AgaViewer.Viewer
         /// Renders the 3D scene directly to a crisp high-resolution offscreen RenderTexture (with PhotoPostFx
         /// and MSAA, without IMGUI or subpixel jitter) and saves it as a lossless PNG file.
         /// </summary>
-        public bool CaptureHighResPng(string outputPath, int targetWidth, int targetHeight, out int actualW, out int actualH, out string error)
+        internal System.Threading.Tasks.Task CaptureHighResPng(string outputPath, int width, int height, Transform cutout)
         {
-            actualW = 0;
-            actualH = 0;
-            error = null;
-
-            if (_mainCam == null)
-            {
-                error = "Main Camera is unavailable.";
-                return false;
-            }
-
-            int maxDim = Mathf.Min(SystemInfo.maxTextureSize, 8192);
-            actualW = Mathf.Clamp(targetWidth, 64, maxDim);
-            actualH = Mathf.Clamp(targetHeight, 64, maxDim);
-
-            RenderTexture prevCamRT = _mainCam.targetTexture;
-            RenderTexture prevActive = RenderTexture.active;
-            RenderTexture shotRT = null;
-            Texture2D tex = null;
-
+            if (_mainCam == null) throw new InvalidOperationException("Main camera unavailable.");
             if (_dlaa != null) _dlaa.SuppressForCapture = true;
-
             try
             {
-                int aa = Mathf.Clamp(Mathf.Max(4, _msaaLevel), 1, 8);
-                if ((long)actualW * actualH > 3840L * 2160L)
-                    aa = 1;
-                shotRT = new RenderTexture(actualW, actualH, 24, RenderTextureFormat.ARGB32)
-                {
-                    name = "AgaViewerHighResShotRT",
-                    antiAliasing = aa,
-                    filterMode = FilterMode.Bilinear
-                };
-                shotRT.Create();
-
-                _mainCam.targetTexture = shotRT;
-                _mainCam.Render();
-
-                RenderTexture.active = shotRT;
-                tex = new Texture2D(actualW, actualH, TextureFormat.RGB24, false);
-                tex.ReadPixels(new Rect(0, 0, actualW, actualH), 0, 0, false);
-                tex.Apply(false, false);
-
-                byte[] pngBytes = tex.EncodeToPNG();
-                string dir = Path.GetDirectoryName(outputPath);
-                if (!string.IsNullOrEmpty(dir))
-                    Directory.CreateDirectory(dir);
-                File.WriteAllBytes(outputPath, pngBytes);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                error = ex.Message;
-                return false;
+                int aa = (long)width * height > 3840L * 2160L ? 1 : Mathf.Clamp(_msaaLevel, 4, 8);
+                using var shot = new PhotoCapture(_mainCam);
+                return shot.RenderAndSave(outputPath, width, height, aa, cutout);
             }
             finally
             {
                 if (_dlaa != null) _dlaa.SuppressForCapture = false;
-                _mainCam.targetTexture = prevCamRT;
-                RenderTexture.active = prevActive;
-                if (tex != null) Destroy(tex);
-                if (shotRT != null)
-                {
-                    shotRT.Release();
-                    Destroy(shotRT);
-                }
             }
         }
 

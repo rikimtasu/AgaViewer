@@ -610,6 +610,8 @@ namespace PhysBone
             if (_nodes.Count == 0)
                 return;
 
+            // A long screenshot render during timestop must not reset the frozen pose.
+            if (Time.timeScale == 0f) return;
             // Reset chains cleanly after heavy frame hitches (e.g. stage AssetBundle load) so skirts/hair never explode
             if (Time.unscaledDeltaTime > 0.25f)
             {

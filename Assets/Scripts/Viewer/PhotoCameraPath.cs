@@ -149,7 +149,7 @@ namespace AgaViewer.Viewer
             EvaluateAt(NormalizedTime);
         }
 
-        private void EvaluateAt(float t)
+        internal void EvaluateAt(float t)
         {
             int count = Nodes.Count;
             if (count < 2 || _cam == null) return;

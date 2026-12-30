@@ -25,6 +25,7 @@ namespace AgaViewer.Viewer
 
         private BoneState _neck;
         private BoneState _head;
+        public Transform Head => _head.Bone;
         private Camera _cam;
 
         public void Bind(Transform characterRoot)
